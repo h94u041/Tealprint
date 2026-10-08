@@ -1,0 +1,180 @@
+import { useEffect, useState } from "react";
+import { PickFolder } from "../bindings/tealprint/desktop/core";
+import type { CoreClient, ProjectSetup, Skeleton } from "./api/client";
+
+// Setting up one project (spec 3.5): what TealPrint found in the folder, the
+// steps before construction can start, and the project's own settings.
+
+export default function ProjectPanel(props: {
+  client: CoreClient;
+  skeleton: Skeleton | null;
+  onChanged: () => void; // name or folder changed: reload the project list
+  onRemoved: () => void;
+  onBuildBlueprint: () => void;
+}) {
+  const { client, skeleton } = props;
+  const [setup, setSetup] = useState<ProjectSetup | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [name, setName] = useState("");
+  const [test, setTest] = useState("");
+  const [ignore, setIgnore] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const load = (s: ProjectSetup) => {
+    setSetup(s);
+    setName(s.project.name);
+    setTest(s.project.testCommand ?? "");
+    setIgnore((s.project.ignore ?? []).join(", "));
+  };
+
+  useEffect(() => {
+    setSetup(null);
+    setConfirmRemove(false);
+    client.setup().then(load).catch((e) => setError(String(e)));
+  }, [client]);
+
+  const act = async (fn: () => Promise<ProjectSetup | void>, changed = false) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await fn();
+      if (next) load(next);
+      if (changed) props.onChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!setup) return <div className="loading">{error ?? "檢查專案資料夾…"}</div>;
+  const { project, readiness: r, tests } = setup;
+  const hasBlueprint = skeleton?.nodes.some((n) => n.type === "Block") ?? false;
+
+  return (
+    <div className="detail project">
+      <h2>專案設定</h2>
+      {error && <div className="error">{error}</div>}
+
+      <h3>開始施工前</h3>
+      <ol className="steps">
+        <li className={r.ready ? "done" : "todo"}>
+          <b>Git</b>：
+          {!r.gitInstalled
+            ? "這台電腦沒有安裝 Git，請先安裝（git-scm.com）"
+            : r.ready
+              ? `已就緒${r.changed ? `（${r.changed} 個檔案還沒 commit，施工前會自動記下）` : ""}`
+              : r.gitRepo
+                ? "是 Git repo，但還沒有任何 commit"
+                : "這個資料夾還不是 Git repo"}
+          {r.gitInstalled && !r.ready && (
+            <div className="row">
+              <button className="primary" disabled={busy} onClick={() => act(() => client.gitInit())}>
+                {r.gitRepo ? "建立第一次 commit" : "初始化 Git 並建立第一次 commit"}
+              </button>
+              <div className="hint">施工前的快照與撤回都靠 Git。不會改寫已有的歷史{!r.gitRepo ? "；沒有 .gitignore 時會自動略過 node_modules、dist 等資料夾" : ""}。</div>
+            </div>
+          )}
+        </li>
+        <li className={tests.length || project.noTests ? "done" : "todo"}>
+          <b>測試</b>：{project.noTests ? "不執行測試" : tests.length ? <code>{tests.join(" ")}</code> : "找不到測試指令（施工後不會自動測試）"}
+          {!project.testCommand && tests.length > 0 && <span className="hint">（自動偵測）</span>}
+        </li>
+        <li className={hasBlueprint ? "done" : "todo"}>
+          <b>積木圖</b>：{hasBlueprint ? "已建立" : "還沒有"}
+          {!hasBlueprint && (
+            <div className="row">
+              <button onClick={props.onBuildBlueprint}>
+                到「工作」建立積木圖
+              </button>
+            </div>
+          )}
+        </li>
+      </ol>
+
+      <h3>資料夾</h3>
+      <dl>
+        <dt>位置</dt>
+        <dd className="path">{project.root}</dd>
+        <dt>語言</dt>
+        <dd>{r.languages.length ? r.languages.join("、") : "沒有認出來"}</dd>
+        <dt>略過</dt>
+        <dd>{[...r.ignored, ...(project.ignore ?? [])].join("、") || "—"}</dd>
+      </dl>
+      {!project.selfHost && (
+        <div className="row">
+          <button
+            disabled={busy}
+            onClick={() =>
+              act(async () => {
+                const folder = await PickFolder();
+                if (folder) return client.updateProject({ root: folder });
+              }, true)
+            }
+            title="資料夾搬家或改名後，重新指到新的位置；歷史都保留"
+          >
+            更換資料夾位置
+          </button>
+        </div>
+      )}
+
+      <h3>設定</h3>
+      <div className="form">
+        <label>
+          名稱
+          <input value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <label>
+          測試指令（留空＝自動偵測）
+          <input value={test} placeholder={r.testCommand.join(" ") || "例如 npm test"} disabled={project.noTests} onChange={(e) => setTest(e.target.value)} />
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={!!project.noTests} onChange={(e) => act(() => client.updateProject({ noTests: e.target.checked }))} /> 這個專案不執行測試
+        </label>
+        <label>
+          另外略過的資料夾（名稱，用逗號分開）
+          <input value={ignore} placeholder="例如 assets, tmp" onChange={(e) => setIgnore(e.target.value)} />
+        </label>
+        <div className="row">
+          <button
+            disabled={busy}
+            onClick={() =>
+              act(
+                () =>
+                  client.updateProject({
+                    name,
+                    testCommand: test,
+                    ignore: ignore
+                      .split(/[,，、\s]+/)
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  }),
+                name !== project.name,
+              )
+            }
+          >
+            儲存
+          </button>
+        </div>
+      </div>
+
+      {!project.selfHost && (
+        <>
+          <h3>移除專案</h3>
+          <p className="hint">只是從清單拿掉，積木圖與紀錄都保留；之後再新增同一個資料夾就會回來。不會動到你的原始碼。</p>
+          {confirmRemove ? (
+            <div className="row">
+              <button className="danger" disabled={busy} onClick={() => act(() => client.removeProject().then(props.onRemoved))}>
+                確定移除
+              </button>
+              <button onClick={() => setConfirmRemove(false)}>取消</button>
+            </div>
+          ) : (
+            <button onClick={() => setConfirmRemove(true)}>從清單移除</button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

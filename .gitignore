@@ -1,0 +1,9 @@
+/bin/
+*.exe
+/.data/
+desktop/bin/
+desktop/.task/
+desktop/frontend/node_modules/
+desktop/frontend/dist/
+desktop/frontend/bindings/
+desktop/build/windows/nsis/MicrosoftEdgeWebview2Setup.exe
