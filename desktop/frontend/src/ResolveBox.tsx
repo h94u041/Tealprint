@@ -24,6 +24,8 @@ export default function ResolveBox({ client, skeleton, node, findings, onRequest
   const [error, setError] = useState<string | null>(null);
 
   const unowned = node.origin === "unowned";
+  // Marked changes that are no longer in the code (spec 9).
+  const gone = findings.filter((f) => f.kind === "mark_missing" && f.path);
   const label = node.name ?? node.id;
   // Blocks on the blueprint (not other unowned code) that can take this code.
   const blueprint = skeleton.nodes.filter((n) => n.type === "Block" && !n.origin && n.id !== node.id);
@@ -43,7 +45,13 @@ export default function ResolveBox({ client, skeleton, node, findings, onRequest
     }
   };
 
-  const options: { key: string; text: string }[] = unowned
+  const options: { key: string; text: string }[] = gone.length
+    ? [
+        { key: "accept", text: "接受現在的程式碼（記成這個積木的改動）" },
+        { key: "ai", text: "交給 AI 把改動補回來" },
+        { key: "own", text: "我自己說明" },
+      ]
+    : unowned
     ? [
         { key: "keep", text: "這是一個功能，保留下來" },
         { key: "merge", text: "它屬於現有的功能" },
@@ -51,13 +59,15 @@ export default function ResolveBox({ client, skeleton, node, findings, onRequest
         { key: "own", text: "我自己說明" },
       ]
     : [
-        { key: "planned", text: "還沒做，標成「只有圖紙」" },
+        { key: "planned", text: "還沒做，標成還不存在（虛線）" },
         { key: "bind", text: "程式碼在別的位置" },
         { key: "ai", text: "交給 AI 補上這段程式碼" },
         { key: "own", text: "我自己說明" },
       ];
 
-  const aiText = unowned
+  const aiText = gone.length
+    ? `「${label}」標記的改動不在程式碼裡了：${gone.map((f) => f.message).join("；")}。請檢查並把應該有的改動補回來；如果現在的寫法才是對的，請說明並重新標記。`
+    : unowned
     ? `「${label}」的程式碼不在積木圖上。請判斷它屬於哪個功能，提出整理積木圖的提案（不需要改程式碼的話 items 留空）。`
     : `「${label}」在積木圖上標成已施工，但找不到對應的程式碼：${findings.map((f) => f.message).join("；")}。請補上這段功能。`;
 
@@ -114,7 +124,7 @@ export default function ResolveBox({ client, skeleton, node, findings, onRequest
         <div className="form">
           <div className="hint">積木保留在圖紙上，之後再施工。</div>
           <button className="primary" disabled={busy} onClick={() => run(() => client.resolve(node.id, { action: "planned" }))}>
-            標成只有圖紙
+            標成還不存在（虛線）
           </button>
         </div>
       )}
@@ -123,6 +133,20 @@ export default function ResolveBox({ client, skeleton, node, findings, onRequest
           <input value={path} placeholder="專案裡的路徑，例如 src/combat" onChange={(e) => setPath(e.target.value)} />
           <button className="primary" disabled={busy || !path.trim()} onClick={() => run(() => client.resolve(node.id, { action: "bind", path: path.trim() }))}>
             對應過去
+          </button>
+        </div>
+      )}
+      {choice === "accept" && (
+        <div className="form">
+          <div className="hint">把這些檔案現在的內容記成「{label}」的改動（你的施工標記）。之後就以現在的內容為準。</div>
+          <button
+            className="primary"
+            disabled={busy}
+            onClick={() => run(async () => {
+              for (const p of [...new Set(gone.map((f) => f.path!))]) await client.resolve(node.id, { action: "accept", path: p });
+            })}
+          >
+            接受
           </button>
         </div>
       )}
@@ -148,7 +172,7 @@ export default function ResolveBox({ client, skeleton, node, findings, onRequest
 }
 
 /** Finding kinds this window can handle; the others stay in the drift panel. */
-const RESOLVABLE = new Set(["missing_code", "constructed_without_code"]);
+const RESOLVABLE = new Set(["missing_code", "constructed_without_code", "mark_missing"]);
 
 /** Findings that need the user, per block id; unowned code counts as one. */
 export function issuesByBlock(skeleton: Skeleton | null, findings: DriftFinding[]): Map<string, DriftFinding[]> {

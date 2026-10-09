@@ -60,12 +60,21 @@ func desired() ([]nodeSpec, []edgeSpec) {
 		}
 		for _, l := range a.leaves {
 			lk := ak + "." + l.key
-			attrs := map[string]any{"name": l.name, "description": l.description, "status": l.status, "spec": l.spec}
-			if len(l.missing) > 0 {
-				attrs["missing"] = l.missing
+			// Code makes it exist; without code it is dashed (spec 9).
+			status := graph.StatusPlanned
+			if len(l.binds)+len(l.shares) > 0 {
+				status = graph.StatusConstructed
 			}
-			nodes = append(nodes, nodeSpec{lk, "Block", attrs})
+			nodes = append(nodes, nodeSpec{lk, "Block", map[string]any{"name": l.name, "description": l.description, "status": status, "spec": l.spec}})
 			edges = append(edges, edgeSpec{"contains", ak, lk, nil})
+			// What it still lacks: dashed blocks inside it, each one can be built.
+			for _, todo := range l.todo {
+				tk := lk + "/" + todo
+				nodes = append(nodes, nodeSpec{tk, "Block", map[string]any{
+					"name": todo, "description": "「" + l.name + "」還沒做的部分", "status": graph.StatusPlanned, "spec": l.spec,
+				}})
+				edges = append(edges, edgeSpec{"contains", lk, tk, nil})
+			}
 			for _, p := range l.binds {
 				edges = append(edges, edgeSpec{"binds", lk, artifact(p), nil})
 			}

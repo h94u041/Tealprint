@@ -28,6 +28,7 @@ const (
 	PartialWithoutMissing  = "partial_without_missing"
 	UndeclaredDependency   = "undeclared_dependency" // code imports across feature areas without a depends_on
 	UnusedDependency       = "unused_dependency"     // declared depends_on that built code never uses
+	MarkMissing            = "mark_missing"          // a change marked to a block is no longer in the code (internal/build)
 )
 
 // Code holds the facts a Resolver extracted from the project.
@@ -93,6 +94,18 @@ func Check(g *graph.Graph, code Code) Report {
 		}
 	}
 	return r
+}
+
+// Add puts more findings (for example from other checks) into the report.
+func (r *Report) Add(fs ...Finding) {
+	for _, f := range fs {
+		r.Findings = append(r.Findings, f)
+		if f.Severity == Error {
+			r.Errors++
+		} else {
+			r.Warnings++
+		}
+	}
 }
 
 type checker struct {

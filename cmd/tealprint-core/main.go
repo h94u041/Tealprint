@@ -254,13 +254,19 @@ func (p projects) Runtime(ctx context.Context, id string) (api.Runtime, error) {
 	return api.Runtime{
 		Engine: rt.Engine,
 		Types:  rt.Types,
-		Drift: func(context.Context) (any, error) {
+		Drift: func(ctx context.Context) (any, error) {
 			code, err := gocode.Scan(root, opts)
 			if err != nil {
 				return nil, err
 			}
 			var report drift.Report
 			rt.Projection.Read(func(g *graph.Graph, _ int64) { report = drift.Check(g, code) })
+			// Marked changes that are no longer in the code (spec 9).
+			fs, err := build.MarkFindings(ctx, rt.Engine.Log(), rt.Store, root)
+			if err != nil {
+				return nil, err
+			}
+			report.Add(fs...)
 			return report, nil
 		},
 	}, nil

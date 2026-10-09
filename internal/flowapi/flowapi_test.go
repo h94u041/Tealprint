@@ -300,3 +300,148 @@ func TestTheWholeLoop(t *testing.T) {
 		}
 	}
 }
+
+// scripted answers each planning call with the next response.
+type scripted struct {
+	mu    sync.Mutex
+	texts []string
+	calls int
+}
+
+func (p *scripted) Complete(context.Context, llm.Request) (llm.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t := p.texts[min(p.calls, len(p.texts)-1)]
+	p.calls++
+	return llm.Response{Text: t, Model: "fake"}, nil
+}
+
+// "施工" on a block (spec 13.1): the click is the approval. A clean proposal
+// is built at once; questions come first when there are any; a proposal that
+// reaches outside the block waits for an explicit approval.
+func TestBuildOnBlock(t *testing.T) {
+	root := gitRepo(t)
+	reg := types.NewRegistry()
+	st := memory.New()
+	en := engine.New(st, projection.New(reg), reg, capability.NewRegistry())
+	en.SetGuard(policy.Guard)
+	mk := func(payload any) engine.Command {
+		raw, _ := json.Marshal(payload)
+		return engine.Command{Type: engine.CreateNode, Payload: raw}
+	}
+	edge, _ := json.Marshal(map[string]any{"type": "binds", "from": "combat", "to": "art"})
+	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{
+		mk(map[string]any{"id": "combat", "type": "Block", "attrs": map[string]any{"name": "戰鬥", "status": "planned"}}),
+		mk(map[string]any{"id": "ui", "type": "Block", "attrs": map[string]any{"name": "介面", "status": "planned"}}),
+		mk(map[string]any{"id": "art", "type": "Artifact", "attrs": map[string]any{"path": "src/combat"}}),
+		{Type: engine.CreateEdge, Payload: edge},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	proposal := func(items, questions string) string {
+		return `{"goal": "施工", "risk": "low", "items": ` + items + `, "newBlocks": [], "newDependencies": [],
+			"doneWhen": ["可以用"], "questions": ` + questions + `, "gaps": []}`
+	}
+	one := `[{"block": "B1", "degree": "small", "summary": "做出來", "targetStatus": "constructed"}]`
+	both := `[{"block": "B1", "degree": "small", "summary": "做出來", "targetStatus": "constructed"},
+		{"block": "B2", "degree": "small", "summary": "也改", "targetStatus": "constructed"}]`
+	pl := &scripted{texts: []string{
+		proposal(one, `[{"text": "這個建議已經過時：要照原本的設計嗎？", "options": ["照原本", "改成新的"]}]`),
+		proposal(one, `[]`),
+		proposal(both, `[]`),
+	}}
+
+	s := api.New(oneProject{api.Runtime{Engine: en, Types: reg}}, "user")
+	project := build.Project{ID: "p", Root: root, Engine: en, Objects: st}
+	flowapi.Mount(s, flowapi.Deps{
+		Project:    func(context.Context, string) (build.Project, error) { return project, nil },
+		Planner:    pl,
+		Runner:     &build.Runner{Builder: builder{root}, Tokens: s, MCPURL: func(string) string { return "" }},
+		Background: context.Background(),
+	})
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	call := func(method, path string, body any) (int, map[string]any) {
+		var buf bytes.Buffer
+		if body != nil {
+			json.NewEncoder(&buf).Encode(body)
+		}
+		req, _ := http.NewRequest(method, srv.URL+"/v1/projects/p"+path, &buf)
+		req.Header.Set("Authorization", "Bearer user")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	changeSets := func() []map[string]any {
+		_, raw := call("GET", "/flow", nil)
+		var out []map[string]any
+		for _, x := range raw["changeSets"].([]any) {
+			out = append(out, x.(map[string]any))
+		}
+		return out
+	}
+	attrs := func(n map[string]any) map[string]any { return n["attrs"].(map[string]any) }
+	waitFor := func(what string, ok func([]map[string]any) bool) []map[string]any {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if cs := changeSets(); ok(cs) {
+				return cs
+			}
+		}
+		t.Fatalf("timed out waiting for %s: %+v", what, changeSets())
+		return nil
+	}
+
+	// 施工 needs the block it is for.
+	if code, _ := call("POST", "/requests", map[string]any{"text": "施工", "build": true}); code != http.StatusBadRequest {
+		t.Fatalf("build without scope: %d", code)
+	}
+
+	// 1. An outdated suggestion: 施工 becomes a question first.
+	if code, _ := call("POST", "/requests", map[string]any{"text": "施工「戰鬥」", "scope": []string{"combat"}, "build": true}); code != 200 {
+		t.Fatalf("request: %d", code)
+	}
+	cs := waitFor("the question", func(cs []map[string]any) bool { return len(cs) == 1 })
+	if attrs(cs[0])["status"] != policy.StatusWaiting {
+		t.Fatalf("with a question the proposal must wait: %v", attrs(cs[0])["status"])
+	}
+	_, raw := call("GET", "/flow", nil)
+	q := raw["questions"].([]any)[0].(map[string]any)
+	call("POST", "/questions/"+q["id"].(string)+"/answer", map[string]string{"answer": "照原本"})
+
+	// 2. Answered and sent: that is 施工. The re-plan is approved and built without another click.
+	if code, _ := call("POST", "/changesets/"+cs[0]["id"].(string)+"/replan", nil); code != 200 {
+		t.Fatal("replan failed")
+	}
+	cs = waitFor("the construction", func(cs []map[string]any) bool {
+		return len(cs) == 2 && (attrs(cs[0])["status"] == policy.StatusBuilt || attrs(cs[0])["status"] == policy.StatusFailed)
+	})
+	if attrs(cs[0])["status"] != policy.StatusBuilt {
+		t.Fatalf("施工 did not build: %v %v", attrs(cs[0])["status"], attrs(cs[0])["error"])
+	}
+
+	// 3. A proposal reaching outside the block waits, with the reason on it.
+	if code, _ := call("POST", "/requests", map[string]any{"text": "施工「介面」", "scope": []string{"ui"}, "build": true}); code != 200 {
+		t.Fatal("second request failed")
+	}
+	cs = waitFor("the held proposal", func(cs []map[string]any) bool { return len(cs) == 3 && attrs(cs[0])["held"] != nil })
+	if attrs(cs[0])["status"] != policy.StatusProposed || !strings.Contains(fmt.Sprint(attrs(cs[0])["held"]), "以外") {
+		t.Fatalf("outside the block must wait for approval: %v / %v", attrs(cs[0])["status"], attrs(cs[0])["held"])
+	}
+
+	// 4. An ordinary request is never approved by itself.
+	pl.texts = []string{proposal(one, `[]`)}
+	if code, _ := call("POST", "/requests", map[string]any{"text": "看看就好", "scope": []string{"combat"}}); code != 200 {
+		t.Fatal("plain request failed")
+	}
+	cs = waitFor("the plain proposal", func(cs []map[string]any) bool { return len(cs) == 4 })
+	time.Sleep(200 * time.Millisecond)
+	if st := attrs(changeSets()[0])["status"]; st != policy.StatusProposed {
+		t.Fatalf("a plain request must wait for approval, got %v", st)
+	}
+}

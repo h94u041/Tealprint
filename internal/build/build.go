@@ -381,6 +381,9 @@ func (r *Runner) run(ctx context.Context, p Project, csID string) (Result, error
 		if code, err := p.Scan(); err == nil {
 			var report drift.Report
 			p.Engine.Projection().Read(func(g *graph.Graph, _ int64) { report = drift.Check(g, code) })
+			if fs, err := MarkFindings(ctx, p.Engine.Log(), p.Objects, p.Root); err == nil {
+				report.Add(fs...)
+			}
 			res.Drift = DriftSummary{Errors: report.Errors, Warnings: report.Warnings}
 		}
 	}

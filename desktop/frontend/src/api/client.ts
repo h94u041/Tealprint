@@ -201,7 +201,7 @@ export interface BlockMark {
   changeSet?: string;
   goal: string;
   mark: {
-    op: "add" | "modify" | "delete" | "command" | "install" | "uninstall";
+    op: "add" | "modify" | "delete" | "command" | "install" | "uninstall" | "baseline";
     path?: string;
     command?: string;
     exitCode?: number;
@@ -500,7 +500,7 @@ export class CoreClient {
   }
 
   /** Applies the user's choice for a drift finding on a block. */
-  resolve(blockId: string, r: { action: "keep" | "merge" | "planned" | "bind"; name?: string; into?: string; path?: string }) {
+  resolve(blockId: string, r: { action: "keep" | "merge" | "planned" | "bind" | "accept"; name?: string; into?: string; path?: string }) {
     return this.post(`/blocks/${encodeURIComponent(blockId)}/resolve`, r);
   }
 
@@ -559,6 +559,11 @@ export class CoreClient {
   /** A request; scope locks it to blocks (the AI works on them only); images go with it. */
   request(text: string, scope?: string[], images?: ImageIn[]) {
     return this.post<{ request: string }>("/requests", { text, ...(scope?.length ? { scope } : {}), ...(images?.length ? { images } : {}) });
+  }
+
+  /** 施工 on a block: the click is the approval; questions come first when there are any. */
+  buildBlock(text: string, block: string) {
+    return this.post<{ request: string }>("/requests", { text, scope: [block], build: true });
   }
 
   /** Talks to the builder while it works. */

@@ -11,7 +11,7 @@ import { IconChevron, IconSparkle, IconWarning, StatusDot } from "./Icons";
 // an overview, "let the AI work on this", then foldable sections. The detail
 // is loaded when the tab opens (the third loading layer, spec 13.3).
 
-const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "只有圖紙" };
+const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "還不存在（虛線）" };
 const ACTOR: Record<string, string> = { user: "你", "tealprint-agent": "施工者", "claude-code": "Claude Code", "tealprint-ai": "TealPrint AI", seed: "TealPrint 同步" };
 
 export default function BlockEditor(props: {
@@ -23,6 +23,8 @@ export default function BlockEditor(props: {
   onOpenWork: () => void;
   onHighlight: (blocks: string[]) => void;
   onSelectBlock: (id: string) => void;
+  /** 施工 on a block that does not exist yet (dashed): the click is the approval. */
+  onBuild: (id: string) => void;
 }) {
   const { id, client, skeleton, issues } = props;
   const [detail, setDetail] = useState<NodeDetail | null>(null);
@@ -78,7 +80,7 @@ export default function BlockEditor(props: {
           </div>
           <div>
             <span className="fact-key">程式碼</span>
-            {code.length ? code.map((c) => c.path + (c.shared ? "（共用）" : "")).join("、") : inner.length ? "見內部功能" : "還沒有（只有圖紙）"}
+            {code.length ? code.map((c) => c.path + (c.shared ? "（共用）" : "")).join("、") : inner.length ? "見內部功能" : "還沒有（還不存在）"}
           </div>
           {self?.missing && self.missing.length > 0 && (
             <div>
@@ -88,6 +90,18 @@ export default function BlockEditor(props: {
           )}
         </div>
       </div>
+
+      {isBlock && self?.status === "planned" && (
+        <div className="be-build">
+          <div>
+            <b>這個功能還不存在（虛線）。</b>
+            <div className="hint">按「施工」就是批准：TealPrint 先規劃，如果建議已經過時或有問題，會先用問題問你，回答完就開始施工；牽涉其他功能、大幅修改或高風險時，仍然會等你批准。</div>
+          </div>
+          <button className="vsc-button" onClick={() => props.onBuild(id)}>
+            施工
+          </button>
+        </div>
+      )}
 
       {isBlock && !self?.origin && <WorkOnBlock name={name} onSend={(text) => props.onRequest(text, [id])} />}
 
@@ -111,6 +125,11 @@ export default function BlockEditor(props: {
                   {issues.has(n.id) && (
                     <button className="be-warn" onClick={() => setHandling(handling === n.id ? null : n.id)} title="需要你處理">
                       <IconWarning size={12} /> 處理
+                    </button>
+                  )}
+                  {n.status === "planned" && (
+                    <button className="be-build-small" onClick={() => props.onBuild(n.id)} title="還不存在：施工（按了就是批准）">
+                      施工
                     </button>
                   )}
                   <span className="be-state">{STATUS_TEXT[n.status ?? "planned"]}</span>

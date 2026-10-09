@@ -3,6 +3,8 @@ package build_test
 import (
 	"context"
 	"errors"
+	"sort"
+	"strings"
 	"testing"
 
 	"tealprint/internal/build"
@@ -127,5 +129,76 @@ func TestEmptyBlueprintAdoptsNothing(t *testing.T) {
 	}
 	if n, _ := build.Adopt(context.Background(), p); n != 0 {
 		t.Fatalf("adopted %d blocks into an empty blueprint", n)
+	}
+}
+
+// Everything belongs to a block (spec 9): files that are not code go into the
+// default blocks by kind, file by file, so a folder of code next to them still
+// gets its own block and nothing has two owners.
+func TestFilesThatAreNotCodeGoIntoDefaultBlocks(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	write(t, dir, "src/combat/damage.ts", "x")
+	write(t, dir, "src/map/grid.ts", "x")
+	write(t, dir, "README.md", "# game")
+	write(t, dir, "package.json", "{}")
+	write(t, dir, ".gitignore", "dist/")
+	write(t, dir, "vite.config.ts", "export default {}")
+	write(t, dir, "assets/logo.png", "png")
+	write(t, dir, "src/audio/play.ts", "x")
+	write(t, dir, "src/audio/notes.txt", "todo")
+	p, en := setup(t, dir)
+
+	if _, err := build.Adopt(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range check(t, p).Findings {
+		if f.Kind == "unowned_file" || f.Kind == "multiple_owners" {
+			t.Errorf("after adopting: %s", f.Message)
+		}
+	}
+	owns := func(name string) []string {
+		var out []string
+		en.Projection().Read(func(g *graph.Graph, _ int64) {
+			for _, n := range g.Nodes() {
+				if n.Attrs["name"] != name {
+					continue
+				}
+				for _, e := range g.Edges() {
+					if e.Type == "binds" && e.From == n.ID {
+						a, _ := g.Node(e.To)
+						out = append(out, a.Attrs["path"].(string))
+					}
+				}
+			}
+		})
+		sort.Strings(out)
+		return out
+	}
+	if got := owns("設定積木"); strings.Join(got, ",") != ".gitignore,package.json,vite.config.ts" {
+		t.Errorf("settings = %v", got)
+	}
+	if got := owns("文件積木"); strings.Join(got, ",") != "README.md,src/audio/notes.txt" {
+		t.Errorf("docs = %v", got)
+	}
+	if got := owns("其他檔案"); strings.Join(got, ",") != "assets/logo.png" {
+		t.Errorf("other = %v", got)
+	}
+	// The code next to notes.txt is bound file by file, not as the whole folder.
+	if got := owns("未歸屬：src/audio"); strings.Join(got, ",") != "src/audio/play.ts" {
+		t.Errorf("audio code = %v", got)
+	}
+	area := byName(en, "專案檔案")
+	if area == nil || area.Attrs["origin"] != build.OriginDefaultArea || !byName(en, "設定積木").Provisional {
+		t.Fatalf("default area = %+v", area)
+	}
+
+	// A new file joins its default block; no new block.
+	write(t, dir, "CHANGELOG.md", "v1")
+	if n, _ := build.Adopt(ctx, p); n != 0 {
+		t.Fatalf("a new document made %d blocks", n)
+	}
+	if got := owns("文件積木"); len(got) != 3 {
+		t.Errorf("docs after a new file = %v", got)
 	}
 }

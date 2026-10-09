@@ -144,7 +144,9 @@ func Top(parents map[string]string, id string) string {
 
 // Statuses returns the status of every block: a leaf's own status, or for a
 // block with children, constructed when all leaves are constructed, planned
-// when all are planned, and partial otherwise.
+// when all are planned, and partial otherwise. A block with children that has
+// code of its own (its own status) counts itself as one of the parts: a
+// feature that exists with a dashed part still to build is partial.
 func (g *Graph) Statuses() map[string]string {
 	children := map[string][]string{}
 	for child, parent := range g.Parents() {
@@ -167,9 +169,18 @@ func (g *Graph) Statuses() map[string]string {
 			out[id] = s
 			return s
 		}
-		built, planned := 0, 0
+		parts := make([]string, 0, len(kids)+1)
+		if n, ok := g.Node(id); ok {
+			if v, _ := n.Attrs["status"].(string); v != "" {
+				parts = append(parts, v)
+			}
+		}
 		for _, k := range kids {
-			switch resolve(k, depth+1) {
+			parts = append(parts, resolve(k, depth+1))
+		}
+		built, planned := 0, 0
+		for _, p := range parts {
+			switch p {
 			case StatusConstructed:
 				built++
 			case StatusPlanned:
@@ -177,9 +188,9 @@ func (g *Graph) Statuses() map[string]string {
 			}
 		}
 		s := StatusPartial
-		if built == len(kids) {
+		if built == len(parts) {
 			s = StatusConstructed
-		} else if planned == len(kids) {
+		} else if planned == len(parts) {
 			s = StatusPlanned
 		}
 		out[id] = s

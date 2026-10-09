@@ -112,6 +112,9 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 		Scope []string `json:"scope"`
 		// Images go with the request.
 		Images []imageIn `json:"images"`
+		// Build is "施工" on a block: the click is the approval, so a clean
+		// proposal starts at once (spec 13.1). It needs a scope.
+		Build bool `json:"build"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.Text == "" {
 		api.WriteError(w, http.StatusBadRequest, errors.New("text is required"))
@@ -132,7 +135,11 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusBadRequest, err)
 		return
 	}
-	id, err := h.requestWith(r.Context(), r.PathValue("pid"), p, req.Text, req.Scope, images)
+	if req.Build && len(req.Scope) == 0 {
+		api.WriteError(w, http.StatusBadRequest, errors.New("施工 needs the block it is for (scope)"))
+		return
+	}
+	id, err := h.requestFull(r.Context(), r.PathValue("pid"), p, req.Text, req.Scope, images, req.Build)
 	if err != nil {
 		api.WriteError(w, status(err), err)
 		return
@@ -157,10 +164,54 @@ func (h handlers) plan(pid string, in plan.Input) {
 		if err != nil {
 			attrs = map[string]any{"status": "failed", "error": err.Error(), "errorCode": llm.Code(err)}
 		}
-		if d, ok := p.Engine.Projection().Detail(in.RequestID); ok {
+		d, ok := p.Engine.Projection().Detail(in.RequestID)
+		if ok {
 			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, d.Node.Revision, map[string]any{"id": in.RequestID, "attrs": attrs})})
 		}
+		if err == nil && ok && d.Node.Attrs["build"] == true {
+			h.buildNow(ctx, pid, p, cs)
+		}
 	}()
+}
+
+// buildNow approves a "施工" request's proposal when it is clean: the user's
+// click was the approval. Questions are answered first (the re-plan comes
+// back here); a proposal that reaches outside the block, is a major change or
+// is high risk waits for an explicit approval, with the reason on it.
+func (h handlers) buildNow(ctx context.Context, pid string, p build.Project, csID string) {
+	d, ok := p.Engine.Projection().Detail(csID)
+	if !ok || d.Node.Attrs["status"] != policy.StatusProposed {
+		return
+	}
+	if held := heldReason(d.Node.Attrs); held != "" {
+		p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, d.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": held}})})
+		return
+	}
+	needsBuild, err := build.Approve(ctx, p.Engine, csID)
+	if err != nil {
+		log.Printf("施工 %s: %v", csID, err)
+		return
+	}
+	if needsBuild {
+		h.build(pid, csID)
+	}
+}
+
+// heldReason says why a "施工" proposal still needs an explicit approval ("" if it does not).
+func heldReason(attrs map[string]any) string {
+	if attrs["major"] == true {
+		return "這是大幅修改，需要你批准"
+	}
+	if attrs["risk"] == "high" {
+		return "風險高，需要你批准"
+	}
+	items, _ := attrs["items"].([]any)
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok && m["outside"] == true {
+			return "牽涉這個積木以外的功能，需要你批准"
+		}
+	}
+	return ""
 }
 
 func (h handlers) build(pid, csID string) {
@@ -311,8 +362,16 @@ func (h handlers) requestIn(ctx context.Context, pid string, p build.Project, te
 
 // requestWith is a request with pictures; they are kept as objects.
 func (h handlers) requestWith(ctx context.Context, pid string, p build.Project, text string, scope []string, images []llm.Image) (string, error) {
+	return h.requestFull(ctx, pid, p, text, scope, images, false)
+}
+
+// requestFull also marks a "施工" request (buildNow approves its clean proposal).
+func (h handlers) requestFull(ctx context.Context, pid string, p build.Project, text string, scope []string, images []llm.Image, buildIt bool) (string, error) {
 	id := ids.New()
 	attrs := map[string]any{"name": text, "text": text, "status": "planning"}
+	if buildIt {
+		attrs["build"] = true
+	}
 	if len(scope) > 0 {
 		attrs["scope"] = scope
 	}

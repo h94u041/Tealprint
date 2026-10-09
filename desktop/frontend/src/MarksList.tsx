@@ -15,6 +15,7 @@ const OP: Record<BlockMark["mark"]["op"], { text: string; cls: string }> = {
   command: { text: "指令", cls: "command" },
   install: { text: "安裝", cls: "install" },
   uninstall: { text: "卸載", cls: "uninstall" },
+  baseline: { text: "接受現況", cls: "baseline" },
 };
 
 /** The human label of a change: the one given, or one made from it. */

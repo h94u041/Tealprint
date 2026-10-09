@@ -149,6 +149,12 @@ export const IconPanel = (p: P) => (
     <path d="M3 14h18" />
   </Svg>
 );
+export const IconSplit = (p: P) => (
+  <Svg {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="1.5" />
+    <path d="M12 4v16" />
+  </Svg>
+);
 export const IconAdd = (p: P) => (
   <Svg {...p}>
     <path d="M12 5v14M5 12h14" />

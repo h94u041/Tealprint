@@ -1439,3 +1439,77 @@ kbd {
 .progress ul.actions li {
   max-width: 100%;
 }
+
+/* Editor groups side by side (split editor) */
+.editor-groups {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+}
+.editor-group {
+  min-width: 0;
+}
+.editor-group:not(.focused) .tab.active {
+  color: var(--vsc-tab-fg);
+}
+.editor-group:not(.focused) .tab.active::before {
+  background: transparent;
+}
+.tab.dragging {
+  opacity: 0.5;
+}
+.drop-overlay {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 30;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--vsc-accent) 22%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--vsc-accent) 60%, transparent);
+  outline-offset: -1px;
+}
+.drop-overlay.left {
+  left: 0;
+  width: 50%;
+}
+.drop-overlay.right {
+  right: 0;
+  width: 50%;
+}
+.drop-overlay.center {
+  left: 0;
+  right: 0;
+}
+
+/* 施工 on a block that does not exist yet (dashed) */
+.be-build {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 16px;
+  padding: 10px 12px;
+  border: 1px dashed color-mix(in srgb, var(--teal) 70%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--teal) 6%, transparent);
+}
+.be-build > div {
+  flex: 1;
+  line-height: 1.5;
+}
+.be-build .vsc-button {
+  flex: none;
+  min-width: 80px;
+}
+.be-build-small {
+  background: transparent;
+  border: 1px dashed color-mix(in srgb, var(--teal) 70%, transparent);
+  color: var(--teal);
+  border-radius: 3px;
+  padding: 0 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.be-build-small:hover {
+  background: color-mix(in srgb, var(--teal) 12%, transparent);
+}

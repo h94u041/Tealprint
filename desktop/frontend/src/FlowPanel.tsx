@@ -265,6 +265,7 @@ function ChangeSetCard(props: {
         </>
       )}
       {(a.warnings ?? []).length > 0 && <div className="warn-box">{a.warnings.join("；")}</div>}
+      {a.held && <div className="warn-box">從積木按了「施工」，但{a.held}。</div>}
 
       {questions.map((q) => (
         <QuestionBox key={q.id} q={q} busy={busy} onAnswer={(ans) => act(() => client.answer(q.id, ans))} />
@@ -378,7 +379,7 @@ export function Ring({ value, size = 44 }: { value: number; size?: number }) {
   );
 }
 
-const MARK_OP: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除", command: "指令", install: "安裝", uninstall: "卸載" };
+const MARK_OP: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除", command: "指令", install: "安裝", uninstall: "卸載", baseline: "接受現況" };
 
 function BuildProgress({ events }: { events: ActionEvent[] }) {
   const { value, message } = latestProgress(events);

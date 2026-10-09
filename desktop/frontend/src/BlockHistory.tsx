@@ -35,7 +35,7 @@ const OPS: [string, string][] = [
   ["command", "›"],
 ];
 
-const OP_TEXT: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除", install: "安裝", uninstall: "卸載", command: "指令" };
+const OP_TEXT: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除", install: "安裝", uninstall: "卸載", command: "指令", baseline: "接受現況" };
 
 export default function BlockHistory(props: {
   client: CoreClient;

@@ -1,4 +1,4 @@
-import { type ReactNode, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Connection as getConnection, PickFolder } from "../bindings/tealprint/desktop/core";
 import { ActionEvent, CoreSession, DriftReport, Flow, ProjectInfo, Skeleton, SkeletonNode, StreamEvent } from "./api/client";
 import FlowPanel, { latestProgress, waitingOnUser } from "./FlowPanel";
@@ -10,6 +10,8 @@ import BlockEditor from "./workbench/BlockEditor";
 import Explorer from "./workbench/Explorer";
 import CommandPalette, { Command, PaletteMode, QuickItem } from "./workbench/CommandPalette";
 import { OutputPanel, ProblemsPanel, UsagePanel, Welcome } from "./workbench/Panels";
+import * as G from "./workbench/groups";
+import { Tab, tabKey } from "./workbench/groups";
 import {
   IconBell,
   IconBlocks,
@@ -28,6 +30,7 @@ import {
   IconSearch,
   IconSettingsFile,
   IconSidebar,
+  IconSplit,
   IconSync,
   IconTheme,
   IconWarning,
@@ -44,12 +47,10 @@ const BlockScene = lazy(() => import("./view3d/BlockScene"));
 const SettingsPanel = lazy(() => import("./SettingsPanel"));
 
 type Activity = "blocks" | "work" | "memory" | "project";
-type Tab = { kind: "graph" } | { kind: "welcome" } | { kind: "settings" } | { kind: "block"; id: string } | { kind: "session"; id: string };
 type PanelTab = "problems" | "output" | "usage";
 type Theme = "dark" | "light";
 
-const tabKey = (t: Tab) => ("id" in t ? `${t.kind}:${t.id}` : t.kind);
-const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "只有圖紙" };
+const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "還不存在（虛線）" };
 const LEVEL_TEXT: Record<string, string> = { strict: "嚴格", standard: "標準", trusted: "信任" };
 
 // Per-viewer conveniences (layout, theme, last project); the app works without them.
@@ -98,8 +99,11 @@ export default function App() {
   const [panel, setPanel] = useState<boolean>(load("panel", false));
   const [panelTab, setPanelTab] = useState<PanelTab>("problems");
   const [panelHeight, setPanelHeight] = useState<number>(load("panelHeight", 220));
-  const [tabs, setTabs] = useState<Tab[]>([{ kind: "graph" }]);
-  const [active, setActive] = useState<string>("graph");
+  // Editor groups side by side (VS Code's split editor); see workbench/groups.ts.
+  const [layout, setLayout] = useState<G.Layout>(G.single([{ kind: "graph" }]));
+  // A tab being dragged, and where it would land.
+  const [dragTab, setDragTab] = useState<string | null>(null);
+  const [dropAt, setDropAt] = useState<{ group: number; zone: "left" | "right" | "center" } | null>(null);
   const [palette, setPalette] = useState<{ mode: PaletteMode; items?: QuickItem[] } | null>(null);
 
   useEffect(() => {
@@ -114,22 +118,18 @@ export default function App() {
   useEffect(() => save("mode", mode), [mode]);
 
   // Tabs.
-  const openTab = useCallback((t: Tab) => {
-    const key = tabKey(t);
-    setTabs((list) => (list.some((x) => tabKey(x) === key) ? list : [...list, t]));
-    setActive(key);
-  }, []);
-  const closeTab = (key: string) => {
-    setTabs((list) => {
-      const i = list.findIndex((t) => tabKey(t) === key);
-      const next = list.filter((t) => tabKey(t) !== key);
-      if (key === active) setActive(next.length ? tabKey(next[Math.max(0, i - 1)]) : "");
-      return next;
-    });
-  };
-  const activeTab = tabs.find((t) => tabKey(t) === active) ?? null;
+  // The graph opens in the first group; a block's properties, conversations
+  // and settings open beside it on the right (the user's layout, 2026-10-09).
+  const openTab = useCallback((t: Tab) => setLayout((l) => G.open(l, t)), []);
+  const closeTab = (key: string) => setLayout((l) => G.close(l, key));
   const openBlock = (id: string) => openTab({ kind: "block", id });
-  const selected = activeTab?.kind === "block" ? activeTab.id : null;
+  const isOpen = (kind: Tab["kind"]) => layout.groups.some((g) => G.activeTab(g)?.kind === kind);
+  // The block shown in the 3D view as selected: the focused group's, else any group's.
+  const selected = (() => {
+    const shown = [G.activeTab(layout.groups[layout.focus]), ...layout.groups.map(G.activeTab)];
+    const b = shown.find((t) => t?.kind === "block");
+    return b && b.kind === "block" ? b.id : null;
+  })();
 
   const showActivity = (a: Activity) => {
     if (sidebar && activity === a) setSidebar(false);
@@ -174,7 +174,7 @@ export default function App() {
         const last = load<string | null>("lastProject", null);
         const pick = list.find((p) => p.id === last) ?? list.find((p) => p.selfHost) ?? list[0];
         if (pick) setProjectId(pick.id);
-        else setTabs([{ kind: "welcome" }]), setActive("welcome");
+        else setLayout(G.single([{ kind: "welcome" }]));
       })
       .catch((e) => setError(String(e)));
   }, []);
@@ -188,8 +188,7 @@ export default function App() {
     setFlow(null);
     setBuildEvents([]);
     setStreamLog([]);
-    setTabs([{ kind: "graph" }]);
-    setActive("graph");
+    setLayout(G.single([{ kind: "graph" }]));
   };
 
   const addProject = async () => {
@@ -318,13 +317,26 @@ export default function App() {
   useEffect(() => {
     if (!skeleton) return;
     const ids = new Set(skeleton.nodes.map((n) => n.id));
-    setTabs((list) => list.filter((t) => t.kind !== "block" || ids.has(t.id)));
+    setLayout((l) => G.retain(l, (t) => t.kind !== "block" || ids.has(t.id)));
   }, [skeleton]);
 
   const sendRequest = async (text: string, scope?: string[]) => {
     if (!client) return;
     try {
       await client.request(text, scope);
+      setActivity("work");
+      setSidebar(true);
+      await loadFlow();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+  // 施工 on a dashed block (spec 13.1): the click is the approval.
+  const buildBlock = async (id: string) => {
+    if (!client) return;
+    const name = names.get(id) ?? id;
+    try {
+      await client.buildBlock(`施工「${name}」：把這個還不存在的功能做出來。`, id);
       setActivity("work");
       setSidebar(true);
       await loadFlow();
@@ -417,11 +429,22 @@ export default function App() {
         setPanel((v) => !v);
       } else if (ctrl && e.key.toLowerCase() === "w") {
         e.preventDefault();
-        if (active) closeTab(active);
+        const g = layout.groups[layout.focus];
+        if (g?.active) closeTab(g.active);
       } else if (ctrl && e.key === "Tab") {
         e.preventDefault();
-        const i = tabs.findIndex((t) => tabKey(t) === active);
-        if (tabs.length) setActive(tabKey(tabs[(i + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length]));
+        setLayout((l) => G.cycle(l, e.shiftKey ? -1 : 1));
+      } else if (ctrl && e.key === "\\") {
+        // Split: the active tab moves to a new group on the right.
+        e.preventDefault();
+        const g = layout.groups[layout.focus];
+        if (g?.active) setLayout((l) => G.split(l, g.active, l.focus, "right"));
+      } else if (ctrl && !e.shiftKey && /^[1-4]$/.test(e.key)) {
+        const i = Number(e.key) - 1;
+        if (layout.groups[i]) {
+          e.preventDefault();
+          setLayout((l) => ({ ...l, focus: i }));
+        }
       } else if (ctrl && e.key === ",") {
         e.preventDefault();
         openTab({ kind: "settings" });
@@ -429,7 +452,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [tabs, active]);
+  }, [layout]);
 
   // Sash dragging for the side bar width and the panel height.
   const drag = (axis: "x" | "y") => (e: React.MouseEvent) => {
@@ -471,21 +494,49 @@ export default function App() {
   };
 
   // Breadcrumbs for a block: project › area › feature.
-  const crumbs = (() => {
-    if (activeTab?.kind !== "block") return null;
+  const crumbsOf = (tab: Tab | null) => {
+    if (tab?.kind !== "block") return null;
     const chain: SkeletonNode[] = [];
     const byId = new Map(skeleton?.nodes.map((n) => [n.id, n]) ?? []);
-    for (let cur = byId.get(activeTab.id), i = 0; cur && i < 32; cur = cur.parent ? byId.get(cur.parent) : undefined, i++) chain.unshift(cur);
+    for (let cur = byId.get(tab.id), i = 0; cur && i < 32; cur = cur.parent ? byId.get(cur.parent) : undefined, i++) chain.unshift(cur);
     return chain;
-  })();
+  };
+
+  // Dragging tabs between groups (drop on a tab, a tab bar, or an editor's
+  // edge to split it).
+  const endDrag = () => {
+    setDragTab(null);
+    setDropAt(null);
+  };
+  // The sash between groups i and i+1.
+  const groupsRef = useRef<HTMLDivElement>(null);
+  const resizeGroups = (i: number) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    let last = e.clientX;
+    const width = groupsRef.current?.getBoundingClientRect().width || window.innerWidth;
+    const onMove = (m: MouseEvent) => {
+      const dx = m.clientX - last;
+      last = m.clientX;
+      setLayout((l) => G.resize(l, i, dx / width));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.classList.remove("dragging");
+    };
+    document.body.classList.add("dragging");
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const hasBlocks = !!skeleton?.nodes.some((n) => n.type === "Block");
-  const sceneKept = hasBlocks && tabs.some((t) => t.kind === "graph");
-  const sceneShown = sceneKept && mode === "3d" && activeTab?.kind === "graph";
+  const graphGroup = layout.groups.findIndex((g) => g.tabs.some((t) => t.kind === "graph"));
+  const sceneKept = hasBlocks && graphGroup >= 0;
+  const sceneShown = sceneKept && mode === "3d" && G.activeTab(layout.groups[graphGroup])?.kind === "graph";
 
-  const editor = () => {
-    if (!activeTab) return <div className="editor-empty"><IconBlocks size={96} /><div>Ctrl+P 開啟積木 · Ctrl+Shift+P 命令選單</div></div>;
-    switch (activeTab.kind) {
+  const editor = (tab: Tab | null) => {
+    if (!tab) return <div className="editor-empty"><IconBlocks size={96} /><div>Ctrl+P 開啟積木 · Ctrl+Shift+P 命令選單</div></div>;
+    switch (tab.kind) {
       case "welcome":
         return (
           <Welcome
@@ -506,15 +557,16 @@ export default function App() {
         ) : null;
       case "block":
         return client ? (
-          <div className="editor-page wide" key={activeTab.id}>
+          <div className="editor-page wide" key={tab.id}>
             <BlockEditor
-              id={activeTab.id}
+              id={tab.id}
               client={client}
               skeleton={skeleton}
               issues={issues}
               onRequest={sendRequest}
               onHighlight={setHighlight}
               onSelectBlock={openBlock}
+              onBuild={buildBlock}
               onOpenWork={() => {
                 setActivity("work");
                 setSidebar(true);
@@ -524,7 +576,7 @@ export default function App() {
           </div>
         ) : null;
       case "session": {
-        const cs = flow?.changeSets.find((c) => c.id === activeTab.id);
+        const cs = flow?.changeSets.find((c) => c.id === tab.id);
         return client && session && flow && cs ? (
           <SessionView
             client={client}
@@ -533,7 +585,7 @@ export default function App() {
             flow={flow}
             names={names}
             version={version}
-            onClose={() => closeTab(active)}
+            onClose={() => closeTab(tabKey(tab))}
             onOpenBlock={openBlock}
             onHighlight={setHighlight}
             onChanged={loadFlow}
@@ -708,7 +760,7 @@ export default function App() {
           <button title="色彩主題" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
             <IconTheme size={22} />
           </button>
-          <button className={activeTab?.kind === "settings" ? "active" : ""} title="設定（Ctrl+,）" onClick={() => openTab({ kind: "settings" })}>
+          <button className={isOpen("settings") ? "active" : ""} title="設定（Ctrl+,）" onClick={() => openTab({ kind: "settings" })}>
             <IconGear size={24} />
           </button>
         </nav>
@@ -723,90 +775,154 @@ export default function App() {
         )}
 
         <div className="editor-column">
-          <div className="editor-group">
-            <div className="tabs-bar">
-              <div className="tabs-scroll">
-                {tabs.map((t) => {
-                  const key = tabKey(t);
-                  const { icon, title } = tabTitle(t);
-                  return (
+          {error && (
+            <div className="notification error">
+              <IconError size={14} /> {error}
+              <button onClick={() => setError(null)}>
+                <IconClose size={12} />
+              </button>
+            </div>
+          )}
+          <div className="editor-groups" ref={groupsRef}>
+            {layout.groups.map((g, gi) => {
+              const current = G.activeTab(g);
+              const crumbs = crumbsOf(current);
+              return (
+                <Fragment key={gi}>
+                  {gi > 0 && <div className="sash vertical" onMouseDown={resizeGroups(gi - 1)} />}
+                  <div
+                    className={`editor-group ${gi === layout.focus ? "focused" : ""}`}
+                    style={{ flex: `${layout.sizes[gi] ?? 1} 1 0` }}
+                    onMouseDownCapture={() => layout.focus !== gi && setLayout((l) => ({ ...l, focus: gi }))}
+                  >
                     <div
-                      key={key}
-                      className={`tab ${key === active ? "active" : ""}`}
-                      onClick={() => setActive(key)}
-                      onMouseDown={(e) => e.button === 1 && (e.preventDefault(), closeTab(key))}
-                      title={title}
+                      className="tabs-bar"
+                      onDragOver={(e) => dragTab && e.preventDefault()}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragTab) setLayout((l) => G.move(l, dragTab, gi));
+                        endDrag();
+                      }}
                     >
-                      <span className="tab-icon">{icon}</span>
-                      <span className="tab-title">{title}</span>
-                      <button
-                        className="tab-close"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          closeTab(key);
-                        }}
-                        title="關閉（Ctrl+W）"
-                      >
-                        <IconClose size={14} />
-                      </button>
+                      <div className="tabs-scroll">
+                        {g.tabs.map((t) => {
+                          const key = tabKey(t);
+                          const { icon, title } = tabTitle(t);
+                          return (
+                            <div
+                              key={key}
+                              className={`tab ${key === g.active ? "active" : ""} ${key === dragTab ? "dragging" : ""}`}
+                              draggable
+                              onDragStart={(e) => {
+                                e.dataTransfer.setData("text/plain", title);
+                                e.dataTransfer.effectAllowed = "move";
+                                setDragTab(key);
+                              }}
+                              onDragEnd={endDrag}
+                              onDragOver={(e) => dragTab && e.preventDefault()}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (dragTab) setLayout((l) => G.move(l, dragTab, gi, key));
+                                endDrag();
+                              }}
+                              onClick={() => setLayout((l) => G.activate(l, gi, key))}
+                              onMouseDown={(e) => e.button === 1 && (e.preventDefault(), closeTab(key))}
+                              title={title}
+                            >
+                              <span className="tab-icon">{icon}</span>
+                              <span className="tab-title">{title}</span>
+                              <button
+                                className="tab-close"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  closeTab(key);
+                                }}
+                                title="關閉（Ctrl+W）"
+                              >
+                                <IconClose size={14} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="tabs-actions">
+                        {current?.kind === "graph" && (
+                          <>
+                            <button className={mode === "3d" ? "on" : ""} onClick={() => setMode("3d")} title="立體">
+                              <IconCube size={16} />
+                            </button>
+                            <button className={mode === "2d" ? "on" : ""} onClick={() => setMode("2d")} title="平面（依依賴層級）">
+                              <IconLayers size={16} />
+                            </button>
+                          </>
+                        )}
+                        {g.tabs.length > 1 && layout.groups.length < G.MAX_GROUPS && (
+                          <button onClick={() => setLayout((l) => G.split(l, g.active, gi, "right"))} title="向右分割（Ctrl+\）：把這個分頁移到右邊的新群組">
+                            <IconSplit size={16} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  );
-                })}
-              </div>
-              {activeTab?.kind === "graph" && (
-                <div className="tabs-actions">
-                  <button className={mode === "3d" ? "on" : ""} onClick={() => setMode("3d")} title="立體">
-                    <IconCube size={16} />
-                  </button>
-                  <button className={mode === "2d" ? "on" : ""} onClick={() => setMode("2d")} title="平面（依依賴層級）">
-                    <IconLayers size={16} />
-                  </button>
-                </div>
-              )}
-            </div>
-            {crumbs && crumbs.length > 0 && (
-              <div className="breadcrumbs">
-                <span>{project?.name}</span>
-                {crumbs.map((n) => (
-                  <span key={n.id}>
-                    <span className="crumb-sep">›</span>
-                    <button onClick={() => openBlock(n.id)} onMouseEnter={() => setHighlight([n.id])} onMouseLeave={() => setHighlight([])}>
-                      {n.name}
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-            {error && (
-              <div className="notification error">
-                <IconError size={14} /> {error}
-                <button onClick={() => setError(null)}>
-                  <IconClose size={12} />
-                </button>
-              </div>
-            )}
-            <div className="editor-content">
-              {sceneKept && skeleton && (
-                // Kept mounted while its tab is open, like an editor that keeps
-                // its view state: the camera stays where you left it.
-                <section className="scene" aria-label="立體積木圖" hidden={!sceneShown}>
-                  <Suspense fallback={<div className="editor-message">載入立體畫面…</div>}>
-                    <BlockScene
-                      skeleton={skeleton}
-                      selected={selected}
-                      building={building}
-                      warnings={warnings}
-                      highlight={new Set(highlight.map(areaOf))}
-                      paused={!sceneShown}
-                      onSelect={(id) => id && openBlock(id)}
-                      onMove={move}
-                    />
-                  </Suspense>
-                  <div className="scene-hint">拖曳積木移動 · 拖曳空白處旋轉 · 滾輪縮放 · 右鍵平移 · 點積木開啟</div>
-                </section>
-              )}
-              {editor()}
-            </div>
+                    {crumbs && crumbs.length > 0 && (
+                      <div className="breadcrumbs">
+                        <span>{project?.name}</span>
+                        {crumbs.map((n) => (
+                          <span key={n.id}>
+                            <span className="crumb-sep">›</span>
+                            <button onClick={() => openBlock(n.id)} onMouseEnter={() => setHighlight([n.id])} onMouseLeave={() => setHighlight([])}>
+                              {n.name}
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div
+                      className="editor-content"
+                      onDragOver={(e) => {
+                        if (!dragTab) return;
+                        e.preventDefault();
+                        const r = e.currentTarget.getBoundingClientRect();
+                        const x = (e.clientX - r.left) / r.width;
+                        const zone = x < 0.3 ? "left" : x > 0.7 ? "right" : "center";
+                        if (dropAt?.group !== gi || dropAt.zone !== zone) setDropAt({ group: gi, zone });
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropAt(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const zone = dropAt?.group === gi ? dropAt.zone : "center";
+                        if (dragTab) setLayout((l) => (zone === "center" ? G.move(l, dragTab, gi) : G.split(l, dragTab, gi, zone)));
+                        endDrag();
+                      }}
+                    >
+                      {gi === graphGroup && sceneKept && skeleton && (
+                        // Kept mounted while its tab is open, like an editor that keeps
+                        // its view state: the camera stays where you left it.
+                        <section className="scene" aria-label="立體積木圖" hidden={!sceneShown}>
+                          <Suspense fallback={<div className="editor-message">載入立體畫面…</div>}>
+                            <BlockScene
+                              skeleton={skeleton}
+                              selected={selected}
+                              building={building}
+                              warnings={warnings}
+                              highlight={new Set(highlight.map(areaOf))}
+                              paused={!sceneShown}
+                              onSelect={(id) => id && openBlock(id)}
+                              onMove={move}
+                            />
+                          </Suspense>
+                          <div className="scene-hint">拖曳積木移動 · 拖曳空白處旋轉 · 滾輪縮放 · 右鍵平移 · 點積木開啟</div>
+                        </section>
+                      )}
+                      {editor(current)}
+                      {dragTab && dropAt?.group === gi && <div className={`drop-overlay ${dropAt.zone}`} />}
+                    </div>
+                  </div>
+                </Fragment>
+              );
+            })}
           </div>
 
           {panel && (

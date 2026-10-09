@@ -20,14 +20,26 @@ import (
 const (
 	OriginUnowned     = "unowned"      // one folder (or loose files) of such code
 	OriginUnownedArea = "unowned-area" // the area that holds them
+	// Files that are not code (settings, documents, other files) go into
+	// default blocks by kind under one area: everything belongs to a block.
+	OriginDefault     = "default"
+	OriginDefaultArea = "default-area"
 )
+
+// defaultBlocks name the default blocks for files that are not code, by kind.
+var defaultBlocks = map[string][2]string{
+	drift.KindSettings: {"設定積木", "建置、套件與工具的設定"},
+	drift.KindDocs:     {"文件積木", "說明、規格與筆記"},
+	drift.KindOther:    {"其他檔案", "還沒判斷用途的檔案（例如圖片、資料）。確定不影響功能的，可以改名為「無功能影響」；找沒用或多餘的檔案時從這裡開始。"},
+}
 
 func origin(n *graph.Node) string { s, _ := n.Attrs["origin"].(string); return s }
 
 // Adopt gives code no block owns a provisional block, one per folder, under
-// an area for code that is not on the blueprint yet. It does nothing on an
-// empty blueprint: drawing the first blueprint is the planner's job. It
-// returns how many blocks it made.
+// an area for code that is not on the blueprint yet; files that are not code
+// go into the default blocks (settings, documents, other files). It does
+// nothing on an empty blueprint: drawing the first blueprint is the planner's
+// job. It returns how many blocks it made.
 func Adopt(ctx context.Context, p Project) (int, error) {
 	if p.Scan == nil {
 		return 0, nil
@@ -40,10 +52,17 @@ func Adopt(ctx context.Context, p Project) (int, error) {
 	made := 0
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
 		area, artifacts, hasBlueprint := "", map[string]string{}, false
+		defaultArea, defaults := "", map[string]string{} // kind → block
 		for _, n := range g.Nodes() {
 			switch {
 			case n.Type == "Block" && origin(n) == OriginUnownedArea:
 				area = n.ID
+			case n.Type == "Block" && origin(n) == OriginDefaultArea:
+				defaultArea = n.ID
+			case n.Type == "Block" && origin(n) == OriginDefault:
+				if kind, _ := n.Attrs["kind"].(string); kind != "" {
+					defaults[kind] = n.ID
+				}
 			case n.Type == "Block" && origin(n) == "":
 				hasBlueprint = true
 			case n.Type == "Artifact":
@@ -57,16 +76,67 @@ func Adopt(ctx context.Context, p Project) (int, error) {
 		}
 		owners := drift.Owners(g, code.Files)
 		owned := map[string]bool{} // every folder that holds an owned file
+		hold := func(f string) {
+			for dir := filepath.ToSlash(filepath.Dir(f)); dir != "."; dir = filepath.ToSlash(filepath.Dir(dir)) {
+				owned[dir] = true
+			}
+			owned["."] = true
+		}
 		var free []string
+		byKind := map[string][]string{} // files that are not code, by kind
 		for _, f := range code.Files {
 			if _, ok := owners[f]; ok {
-				for dir := filepath.ToSlash(filepath.Dir(f)); dir != "."; dir = filepath.ToSlash(filepath.Dir(dir)) {
-					owned[dir] = true
-				}
-				owned["."] = true
+				hold(f)
+				continue
+			}
+			if !drift.IsCode(f) {
+				// A default block will own it file by file, so its folder is not free.
+				byKind[drift.FileKind(f)] = append(byKind[drift.FileKind(f)], f)
+				hold(f)
 				continue
 			}
 			free = append(free, f)
+		}
+		bind := func(block, path string) {
+			aid, ok := artifacts[path]
+			if !ok {
+				aid = ids.New()
+				artifacts[path] = aid
+				cmds = append(cmds, command(engine.CreateNode, 0, map[string]any{"id": aid, "type": "Artifact", "attrs": map[string]any{"name": path, "path": path, "resolver": "gocode"}}))
+			}
+			cmds = append(cmds, command(engine.CreateEdge, 0, map[string]any{"type": "binds", "from": block, "to": aid}))
+		}
+
+		// Files that are not code: into the default blocks, one by one.
+		kinds := make([]string, 0, len(byKind))
+		for k := range byKind {
+			kinds = append(kinds, k)
+		}
+		sort.Strings(kinds)
+		for _, kind := range kinds {
+			if defaultArea == "" {
+				defaultArea = ids.New()
+				cmds = append(cmds, command(engine.CreateNode, 0, map[string]any{"id": defaultArea, "type": "Block", "attrs": map[string]any{
+					"name": "專案檔案", "description": "不屬於任何功能、但專案擁有的東西：設定、文件與其他檔案。專案的一切都歸屬到積木。",
+					"origin": OriginDefaultArea,
+				}}))
+			}
+			block, ok := defaults[kind]
+			if !ok {
+				block = ids.New()
+				defaults[kind] = block
+				made++
+				cmds = append(cmds,
+					command(engine.CreateNode, 0, map[string]any{"id": block, "type": "Block", "attrs": map[string]any{
+						"name": defaultBlocks[kind][0], "description": defaultBlocks[kind][1],
+						"status": "constructed", "origin": OriginDefault, "kind": kind,
+					}}),
+					command(engine.CreateEdge, 0, map[string]any{"type": "contains", "from": defaultArea, "to": block}),
+				)
+			}
+			for _, f := range byKind[kind] {
+				bind(block, f)
+			}
 		}
 		if len(free) == 0 {
 			return
@@ -109,15 +179,6 @@ func Adopt(ctx context.Context, p Project) (int, error) {
 				"origin": OriginUnownedArea,
 			}}))
 		}
-		bind := func(block, path string) {
-			aid, ok := artifacts[path]
-			if !ok {
-				aid = ids.New()
-				artifacts[path] = aid
-				cmds = append(cmds, command(engine.CreateNode, 0, map[string]any{"id": aid, "type": "Artifact", "attrs": map[string]any{"name": path, "path": path, "resolver": "gocode"}}))
-			}
-			cmds = append(cmds, command(engine.CreateEdge, 0, map[string]any{"type": "binds", "from": block, "to": aid}))
-		}
 		for _, k := range keys {
 			gr := groups[k]
 			name := strings.TrimSuffix(k, "/*")
@@ -156,7 +217,7 @@ func Adopt(ctx context.Context, p Project) (int, error) {
 func adoptedConfirms(g *graph.Graph) []engine.Command {
 	var cmds []engine.Command
 	for _, n := range g.Nodes() {
-		if n.Type == "Block" && n.Provisional && (origin(n) == OriginUnowned || origin(n) == OriginUnownedArea) {
+		if o := origin(n); n.Type == "Block" && n.Provisional && (o == OriginUnowned || o == OriginUnownedArea || o == OriginDefault || o == OriginDefaultArea) {
 			cmds = append(cmds, command(engine.ConfirmNode, n.Revision, map[string]any{"id": n.ID}))
 		}
 	}
@@ -167,7 +228,8 @@ func adoptedConfirms(g *graph.Graph) []engine.Command {
 type Resolution struct {
 	// Action: "keep" (it is a feature: confirm, optionally rename and move
 	// into an area), "merge" (its code belongs to the block Into),
-	// "planned" (the code does not exist yet), "bind" (the code is at Path).
+	// "planned" (the code does not exist yet), "bind" (the code is at Path),
+	// "accept" (the file at Path as it is now belongs to the block).
 	Action string `json:"action"`
 	Name   string `json:"name,omitempty"`
 	Into   string `json:"into,omitempty"`
@@ -179,6 +241,10 @@ var ErrResolution = errors.New("無法處理")
 
 // Resolve applies the user's choice for a block.
 func Resolve(ctx context.Context, p Project, blockID string, r Resolution) error {
+	// "accept": the code as it is now is what the block owns (a baseline mark).
+	if r.Action == "accept" {
+		return AcceptCurrent(ctx, p, blockID, r.Path)
+	}
 	var cmds []engine.Command
 	var failure error
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {

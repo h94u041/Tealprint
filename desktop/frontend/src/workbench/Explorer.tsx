@@ -6,7 +6,7 @@ import { IconBlocks, IconChevron, IconCollapse, IconSparkle, IconSync, StatusDot
 // to their features. Colours tell the state the way Git decorations do; a
 // count shows what needs you; a spinner shows what is being built.
 
-const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "只有圖紙" };
+const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "還不存在（虛線）" };
 
 export default function Explorer(props: {
   projectName: string;
@@ -136,7 +136,7 @@ export default function Explorer(props: {
             <StatusDot status="partial" /> 部分施工 <span className="deco-letter partial">P</span>
           </div>
           <div>
-            <StatusDot status="planned" /> 只有圖紙
+            <StatusDot status="planned" /> 還不存在（虛線，可以施工）
           </div>
           <div>
             <StatusDot provisional /> <i>暫定（AI 提出，等你確認）</i>

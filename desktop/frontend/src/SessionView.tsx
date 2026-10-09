@@ -20,7 +20,7 @@ const COMMANDS: { name: string; args?: string; text: string }[] = [
   { name: "/help", text: "列出指令" },
 ];
 
-const OP_TEXT: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除", install: "安裝", uninstall: "卸載", command: "指令" };
+const OP_TEXT: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除", install: "安裝", uninstall: "卸載", command: "指令", baseline: "接受現況" };
 const STEP_TEXT: Record<string, boolean> = { snapshot: true, tests: true, retry: true, checks: true, done: true };
 
 export default function SessionView(props: {
