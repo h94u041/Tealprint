@@ -54,3 +54,44 @@ func TestErrorStatus(t *testing.T) {
 		t.Fatal("401 not reported")
 	}
 }
+
+func TestToolCalls(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.Write([]byte(`{"model":"m","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+			"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}],
+			"usage":{"prompt_tokens":1,"completion_tokens":2}}`))
+	}))
+	defer srv.Close()
+	p := openaicompat.New()
+	cfg := llm.Config{BaseURL: srv.URL, Model: "m", APIKey: "k"}
+	tools := []llm.Tool{{Name: "read_file", Description: "read", Schema: map[string]any{"type": "object", "properties": map[string]any{}}}}
+	msgs := []llm.Message{{Role: "user", Text: "hi"}}
+	resp, err := p.Complete(context.Background(), cfg, llm.Request{Messages: msgs, Tools: tools, MaxTokens: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "c1" || string(resp.ToolCalls[0].Input) != `{"path":"a.go"}` {
+		t.Fatalf("tool calls = %+v", resp.ToolCalls)
+	}
+	msgs = append(msgs,
+		llm.Message{Role: "assistant", ToolCalls: resp.ToolCalls},
+		llm.Message{Role: "user", Results: []llm.ToolResult{{CallID: "c1", Content: "package a"}}},
+	)
+	if _, err := p.Complete(context.Background(), cfg, llm.Request{Messages: msgs, Tools: tools, MaxTokens: 50}); err != nil {
+		t.Fatal(err)
+	}
+	sent := bodies[1]["messages"].([]any)
+	if a := sent[1].(map[string]any); a["tool_calls"] == nil || a["content"] != nil {
+		t.Errorf("assistant turn = %v", a)
+	}
+	if tm := sent[2].(map[string]any); tm["role"] != "tool" || tm["tool_call_id"] != "c1" || tm["content"] != "package a" {
+		t.Errorf("tool message = %v", tm)
+	}
+	if bodies[0]["max_tokens"] != float64(50) || bodies[0]["tools"] == nil {
+		t.Errorf("request = %v", bodies[0])
+	}
+}

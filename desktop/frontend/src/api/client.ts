@@ -162,7 +162,7 @@ export interface Readiness {
 }
 
 export interface ProjectSetup {
-  project: ProjectInfo & { testCommand?: string; noTests?: boolean; ignore?: string[] };
+  project: ProjectInfo & { testCommand?: string; noTests?: boolean; ignore?: string[]; handLevel?: string; allowedCommands?: string[] };
   readiness: Readiness;
   tests: string[];
 }
@@ -173,6 +173,159 @@ export interface PolicyPoint {
   default: string;
   effective: string;
   tightened?: string;
+}
+
+export interface Version {
+  id: string;
+  createdAt: string;
+  commit?: string;
+  dirty?: boolean;
+  status: "building" | "ready" | "failed";
+  step?: string;
+  error?: string;
+  log?: string;
+}
+
+export interface Versions {
+  running: string;
+  state: { repo?: string; installed?: string; current?: string; versions: Version[] };
+}
+
+/** One actual result of construction, tied to a block. */
+export interface BlockMark {
+  seq: number;
+  at: string;
+  actor: string;
+  /** Every block that contains this change (marked more than once when shared). */
+  blocks: string[];
+  changeSet?: string;
+  goal: string;
+  mark: {
+    op: "add" | "modify" | "delete" | "command" | "install" | "uninstall";
+    path?: string;
+    command?: string;
+    exitCode?: number;
+    note?: string;
+    detail?: string;
+    preview?: string;
+    of?: number;
+    /** A few words for people; empty: made from the change. */
+    label?: string;
+    /** Features outside the construction's locked scope this change reached. */
+    outside?: string[];
+    reverted?: boolean;
+    relabeled?: boolean;
+    /** A parameter change: taking it back sets the old value. */
+    parameter?: string;
+    from?: string;
+    to?: string;
+  };
+}
+
+/** An adjustable setting of a feature, tied to a value in the code. */
+export interface Parameter {
+  id: string;
+  block: string;
+  feature: string;
+  attrs: {
+    name: string;
+    key?: string;
+    kind: "color" | "number" | "integer" | "boolean" | "choice" | "text";
+    path: string;
+    template: string;
+    value: string;
+    group?: string;
+    unit?: string;
+    note?: string;
+    min?: number;
+    max?: number;
+    step?: number;
+    options?: string[];
+  };
+  current: string;
+  problem: string;
+  provisional: boolean;
+  revision: number;
+}
+
+export interface ParameterDecl {
+  name: string;
+  label: string;
+  kind: string;
+  path: string;
+  line: string;
+  value: string;
+  group?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+  options?: string[];
+}
+
+/** A block's change history as a git-style graph. */
+export interface HistoryLane {
+  id: string;
+  name: string;
+  depth: number;
+}
+
+export interface HistoryChange {
+  seq: number;
+  op: string;
+  path?: string;
+  command?: string;
+  label: string;
+  blocks: string[];
+  reverted?: boolean;
+  preview?: string;
+  detail?: string;
+}
+
+export interface HistoryEntry {
+  seq: number;
+  at: string;
+  actor: string;
+  kind: "construction" | "parameter" | "mark" | "revert" | "label" | "block";
+  title: string;
+  lanes: string[];
+  outside?: string[];
+  changeSet?: string;
+  status?: string;
+  counts?: Record<string, number>;
+  changes?: HistoryChange[];
+  reverted?: boolean;
+}
+
+/** A picture the user sends (base64 data). */
+export interface ImageIn {
+  mediaType: string;
+  data: string;
+}
+
+/** Tokens and estimated price of model calls. */
+export interface UsageSum {
+  calls: number;
+  tokens: { inputTokens: number; outputTokens: number; cacheRead?: number; cacheWrite?: number };
+  cost: number;
+  unknown: number;
+  byModel: Record<string, number>;
+}
+
+/** What taking a change back would involve. */
+export interface RevertCheck {
+  path?: string;
+  later?: string[];
+  shared?: string[];
+  cannot?: string;
+}
+
+/** A change in a block that other features contain too. */
+export interface SharedChange {
+  path?: string;
+  command?: string;
+  others: string[];
+  names: string[];
 }
 
 /** Calls that are not scoped to a project. */
@@ -226,6 +379,20 @@ export class CoreSession {
   /** Makes a preset the default model; apiKey omitted keeps the stored key. */
   usePreset(preset: string, apiKey?: string) {
     return this.call<LLMSettings>("PUT", "/v1/settings/llm/preset", { preset, apiKey: apiKey || undefined });
+  }
+
+  versions() {
+    return this.call<Versions>("GET", "/v1/versions");
+  }
+
+  /** Builds the next version of TealPrint from its own source, in the background. */
+  buildVersion() {
+    return this.call<Versions>("POST", "/v1/versions/build");
+  }
+
+  /** Chooses the version that runs after a restart; "" is the installed app. */
+  useVersion(id: string) {
+    return this.call<Versions>("PUT", "/v1/versions/current", { id });
   }
 
   testProvider(name: string) {
@@ -305,7 +472,15 @@ export class CoreClient {
   }
 
   /** Changes only the given settings. */
-  updateProject(patch: { name?: string; root?: string; testCommand?: string; noTests?: boolean; ignore?: string[] }) {
+  updateProject(patch: {
+    name?: string;
+    root?: string;
+    testCommand?: string;
+    noTests?: boolean;
+    ignore?: string[];
+    handLevel?: string;
+    allowedCommands?: string[];
+  }) {
     return this.send<ProjectSetup>("PATCH", "", patch);
   }
 
@@ -329,12 +504,104 @@ export class CoreClient {
     return this.post(`/blocks/${encodeURIComponent(blockId)}/resolve`, r);
   }
 
+  /** What construction really did to a block and the features in it. */
+  marks(blockId: string) {
+    return this.get<BlockMark[]>(`/blocks/${encodeURIComponent(blockId)}/marks`);
+  }
+
+  /** Marks an existing change with more blocks (it is contained by them too). */
+  markAgain(seq: number, blocks: string[]) {
+    return this.post(`/marks/${seq}/blocks`, { blocks });
+  }
+
+  /** What removing a block would take from other features. */
+  removalPreview(blockId: string) {
+    return this.get<{ shared: SharedChange[] }>(`/blocks/${encodeURIComponent(blockId)}/removal`);
+  }
+
+  /** Removes a block, or creates a question when other features contain parts of it. */
+  removeBlock(blockId: string) {
+    return this.post<{ removed: boolean; question: string; shared: SharedChange[] }>(`/blocks/${encodeURIComponent(blockId)}/remove`);
+  }
+
+  history(blockId: string) {
+    return this.get<{ lanes: HistoryLane[]; entries: HistoryEntry[] }>(`/blocks/${encodeURIComponent(blockId)}/history`);
+  }
+
+  parameters(blockId: string) {
+    return this.get<Parameter[]>(`/blocks/${encodeURIComponent(blockId)}/parameters`);
+  }
+
+  addParameter(blockId: string, d: ParameterDecl) {
+    return this.post<{ id: string }>(`/blocks/${encodeURIComponent(blockId)}/parameters`, d);
+  }
+
+  /** Changes the value in the code (recorded as a change to the block). */
+  setParameter(id: string, value: string) {
+    return this.send<{ value: string }>("PUT", `/parameters/${encodeURIComponent(id)}`, { value });
+  }
+
+  removeParameter(id: string) {
+    return this.send("DELETE", `/parameters/${encodeURIComponent(id)}`);
+  }
+
+  /** The full text of a stored object (a mark's diff or output). */
+  async objectText(hash: string) {
+    const resp = await fetch(`${this.base}/objects/${encodeURIComponent(hash)}`, { headers: { Authorization: `Bearer ${this.conn.token}` } });
+    if (!resp.ok) throw new Error(`${resp.status}`);
+    return resp.text();
+  }
+
   flow() {
     return this.get<Flow>("/flow");
   }
 
-  request(text: string) {
-    return this.post<{ request: string }>("/requests", { text });
+  /** A request; scope locks it to blocks (the AI works on them only); images go with it. */
+  request(text: string, scope?: string[], images?: ImageIn[]) {
+    return this.post<{ request: string }>("/requests", { text, ...(scope?.length ? { scope } : {}), ...(images?.length ? { images } : {}) });
+  }
+
+  /** Talks to the builder while it works. */
+  say(changeSet: string, text: string, images: ImageIn[]) {
+    return this.post(`/changesets/${changeSet}/messages`, { text, images });
+  }
+
+  /** Sets how hard the builder thinks, or its model ("" leaves it). */
+  tune(changeSet: string, effort: string, model: string) {
+    return this.send("PUT", `/changesets/${changeSet}/session`, { effort, model });
+  }
+
+  usage(changeSet?: string) {
+    return this.get<UsageSum>(changeSet ? `/changesets/${changeSet}/usage` : "/usage");
+  }
+
+  /** A stored picture as a URL the page can show. */
+  async objectURL(hash: string) {
+    const resp = await fetch(`${this.base}/objects/${encodeURIComponent(hash)}`, { headers: { Authorization: `Bearer ${this.conn.token}` } });
+    if (!resp.ok) throw new Error(`${resp.status}`);
+    return URL.createObjectURL(await resp.blob());
+  }
+
+  /** Names a change in your own words. */
+  labelMark(seq: number, label: string, note: string) {
+    return this.post(`/marks/${seq}/label`, { label, note });
+  }
+
+  revertCheck(seq: number) {
+    return this.get<RevertCheck>(`/marks/${seq}/revert`);
+  }
+
+  /** Takes one change back; without confirm, a change that affects more answers needsConfirm. */
+  async revertMark(seq: number, confirm: boolean): Promise<{ ok: boolean; needsConfirm?: boolean; check: RevertCheck }> {
+    const resp = await fetch(`${this.base}/marks/${seq}/revert`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.conn.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 409 && data.check) return { ok: false, needsConfirm: true, check: data.check };
+    if (!resp.ok) throw new Error(data.error ?? `${resp.status}`);
+    return data;
   }
 
   approve(id: string) {
@@ -349,6 +616,11 @@ export class CoreClient {
     return this.post(`/changesets/${id}/confirm`);
   }
 
+  /** Stops the builder now; the construction can then be undone. */
+  stop(id: string) {
+    return this.post(`/changesets/${id}/stop`);
+  }
+
   undo(id: string) {
     return this.post(`/changesets/${id}/undo`);
   }
@@ -358,7 +630,7 @@ export class CoreClient {
   }
 
   answer(questionId: string, answer: string) {
-    return this.post(`/questions/${questionId}/answer`, { answer });
+    return this.post<{ ok: boolean; request?: string }>(`/questions/${questionId}/answer`, { answer });
   }
 
   memory() {

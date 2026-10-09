@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"tealprint/capabilities/builder/claudecode"
+	"tealprint/capabilities/builder/agent"
 	"tealprint/capabilities/llm/anthropic"
 	"tealprint/capabilities/llm/openaicompat"
 	"tealprint/capabilities/resolver/gocode"
@@ -29,6 +29,7 @@ import (
 	"tealprint/internal/events"
 	"tealprint/internal/flowapi"
 	"tealprint/internal/graph"
+	"tealprint/internal/hands"
 	"tealprint/internal/llm"
 	"tealprint/internal/mcpserver"
 	"tealprint/internal/policy"
@@ -36,7 +37,11 @@ import (
 	"tealprint/internal/projectapi"
 	"tealprint/internal/seed"
 	"tealprint/internal/store"
+	"tealprint/internal/versions"
 )
+
+// version is set at build time (-X main.version=...) for TealPrint's own builds.
+var version = "dev"
 
 func main() {
 	if err := run(); err != nil {
@@ -50,7 +55,12 @@ func run() error {
 	selfRepo := flag.String("repo", "", "TealPrint's own source folder; registers it as a self-hosted project")
 	syncBlueprint := flag.Bool("sync-blueprint", true, "bring self-hosted projects to the current blueprint at startup (keeps user settings)")
 	parentPID := flag.Int("parent-pid", 0, "exit when this process exits (set by the desktop app)")
+	check := flag.Bool("check", false, "verify that this build can read every project's event log, then exit")
 	flag.Parse()
+
+	if *check {
+		return checkProjects(*home)
+	}
 
 	if host, _, err := net.SplitHostPort(*addr); err != nil || !net.ParseIP(host).IsLoopback() {
 		return fmt.Errorf("refusing to listen on %q: only loopback addresses are allowed", *addr)
@@ -59,6 +69,9 @@ func run() error {
 	// The desktop app passes the user token through the environment so it never
 	// touches the disk; standalone runs get a fresh one printed once.
 	userToken := os.Getenv("TEALPRINT_USER_TOKEN")
+	// Read once and gone: nothing this process starts (the builder's commands,
+	// a project's tests) can find the user's token in its environment.
+	os.Unsetenv("TEALPRINT_USER_TOKEN")
 	if userToken == "" {
 		userToken = api.NewToken()
 		fmt.Printf("user token: %s\n", userToken)
@@ -70,6 +83,10 @@ func run() error {
 	}
 	if *selfRepo != "" {
 		if err := registerSelf(reg, *home, *selfRepo); err != nil {
+			return err
+		}
+		// Builds of the next version start from this folder (spec 14).
+		if _, err := versions.Update(*home, func(s *versions.State) error { s.Repo = *selfRepo; return nil }); err != nil {
 			return err
 		}
 	}
@@ -116,10 +133,20 @@ func run() error {
 		}
 		root, opts := rt.Info.Root, scanOptions(rt.Info)
 		return build.Project{ID: id, Root: root, Engine: rt.Engine, Objects: rt.Store,
-			Scan: func() (drift.Code, error) { return gocode.Scan(root, opts) }}, nil
+			Scan: func() (drift.Code, error) { return gocode.Scan(root, opts) },
+			// The project's rules for the builder's hands.
+			Hands: hands.Settings{Level: rt.Info.HandLevel, Allowed: rt.Info.AllowedCommands, Root: root, Home: *home},
+			Remember: func(command string) error {
+				_, err := reg.Update(id, func(p *project.Info) error {
+					p.AllowedCommands = append(p.AllowedCommands, command)
+					return nil
+				})
+				return err
+			},
+		}, nil
 	}
 	runner := &build.Runner{
-		Builder: &claudecode.Builder{},
+		Builder: &agent.Builder{LLM: gateway}, // the built-in coding agent, on the model set for "build"
 		Tokens:  server,
 		MCPURL:  func(id string) string { return "http://" + *addr + "/v1/projects/" + id + "/mcp" },
 		// The user's test command for the project, or the detected one.
@@ -145,6 +172,7 @@ func run() error {
 		Safety:     policy.SafetyNet{BlockRollback: false}, // spec 8 not built yet: the policy tightens itself
 		Background: ctx,
 	})
+	mountVersions(server, *home, func(id string) bool { _, busy := runner.Active(id); return busy }, reg)
 	projectapi.Mount(server, projectapi.Deps{Registry: reg, Active: func(id string) bool { _, busy := runner.Active(id); return busy }})
 	mcpserver.Mount(server, mcpserver.Deps{Project: buildProject, Active: runner.Active})
 	srv := &http.Server{Addr: *addr, Handler: api.WithCORS(server.Handler(), api.DefaultOrigins), ReadHeaderTimeout: 10 * time.Second}
@@ -265,10 +293,4 @@ func dirExists(p string) bool {
 	return err == nil && st.IsDir()
 }
 
-func defaultHome() string {
-	base, err := os.UserConfigDir()
-	if err != nil {
-		base = "."
-	}
-	return filepath.Join(base, "TealPrint")
-}
+func defaultHome() string { return versions.DefaultHome() }

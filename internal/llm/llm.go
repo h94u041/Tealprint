@@ -22,15 +22,61 @@ const (
 	TaskMemory = "memory" // memory consolidation
 	TaskTerms  = "terms"  // term (definition) drift judgement
 	TaskTest   = "test"   // connection test
+	TaskBuild  = "build"  // the built-in coding agent
 )
 
 // KnownTasks lists the routable tasks for settings screens.
-var KnownTasks = []string{TaskPlan, TaskMemory, TaskTerms}
+var KnownTasks = []string{TaskPlan, TaskBuild, TaskMemory, TaskTerms}
 
 // Message is one turn of a conversation.
 type Message struct {
 	Role string `json:"role"` // "user" or "assistant"
 	Text string `json:"text"`
+	// ToolCalls are what an assistant turn asked to run.
+	ToolCalls []ToolCall `json:"toolCalls,omitempty"`
+	// Results answer the previous turn's tool calls (a user turn).
+	Results []ToolResult `json:"results,omitempty"`
+	// Images go with the text (screenshots, designs, photos).
+	Images []Image `json:"images,omitempty"`
+	// Native is the provider's own form of an assistant turn, resent unchanged
+	// when the same provider continues the conversation (Claude's thinking
+	// blocks must come back exactly as they were).
+	Native any `json:"-"`
+}
+
+// Image is a picture for the model: PNG, JPEG, GIF or WebP.
+type Image struct {
+	MediaType string `json:"mediaType"`
+	Data      []byte `json:"-"`
+	// Object is the stored copy's hash, for records and the conversation view.
+	Object string `json:"object,omitempty"`
+}
+
+// ImageTypes are the picture types models accept, by file extension.
+var ImageTypes = map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+
+// Tool is a function the model may call.
+type Tool struct {
+	Name        string
+	Description string
+	// Schema is the JSON schema of the input object.
+	Schema map[string]any
+}
+
+// ToolCall is the model asking to run a tool.
+type ToolCall struct {
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+}
+
+// ToolResult answers one ToolCall.
+type ToolResult struct {
+	CallID  string `json:"callId"`
+	Content string `json:"content"`
+	IsError bool   `json:"isError,omitempty"`
+	// Images are pictures the tool returned (an image file it read).
+	Images []Image `json:"images,omitempty"`
 }
 
 // Request is a provider-neutral completion request.
@@ -43,12 +89,19 @@ type Request struct {
 	Effort string
 	// Schema, when set, asks for JSON output matching this JSON schema.
 	Schema map[string]any
+	// Tools the model may call; the caller runs them and continues the conversation.
+	Tools []Tool
+	// Model overrides the routed model for this call ("" keeps it).
+	Model string
 }
 
 // Usage is token accounting for one call.
 type Usage struct {
 	InputTokens  int64 `json:"inputTokens"`
 	OutputTokens int64 `json:"outputTokens"`
+	// Prompt cache: tokens read from it (cheap) and written to it.
+	CacheRead  int64 `json:"cacheRead,omitempty"`
+	CacheWrite int64 `json:"cacheWrite,omitempty"`
 }
 
 // Response is a provider-neutral completion result.
@@ -58,6 +111,10 @@ type Response struct {
 	Model      string `json:"model"`
 	StopReason string `json:"stopReason"`
 	Usage      Usage  `json:"usage"`
+	// ToolCalls the model wants run before it continues.
+	ToolCalls []ToolCall `json:"toolCalls,omitempty"`
+	// Native is the provider's own form of this turn (see Message.Native).
+	Native any `json:"-"`
 	// RawRequest and RawResponse are the wire bodies, kept for the
 	// distillation record (spec 6). They never contain the API key.
 	RawRequest  []byte `json:"-"`
@@ -327,6 +384,9 @@ func (g *Gateway) call(ctx context.Context, ps ProviderSettings, model string, r
 	}
 	if err != nil {
 		return Response{}, err
+	}
+	if req.Model != "" {
+		model = req.Model
 	}
 	if model == "" {
 		model = ps.Model

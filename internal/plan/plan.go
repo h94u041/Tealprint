@@ -40,6 +40,11 @@ type Input struct {
 	Answers   []Answer
 	// Files are the project's source files (repo-relative), for binding new blocks.
 	Files []string
+	// Images go with the request (screenshots, designs).
+	Images []llm.Image
+	// Scope locks the request to these blocks (and the features inside them):
+	// the AI works on them only; anything it touches elsewhere is flagged.
+	Scope []string
 }
 
 // Proposal is the LLM's answer, validated.
@@ -61,6 +66,8 @@ type Item struct {
 	Degree       string `json:"degree"`
 	Summary      string `json:"summary"`
 	TargetStatus string `json:"targetStatus"`
+	// Outside is a block beyond the request's locked scope (a simple warning).
+	Outside bool `json:"outside,omitempty"`
 }
 
 // NewBlock is a feature the proposal adds.
@@ -145,9 +152,32 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 		names                   = map[string]string{} // block id -> name
 		listing                 strings.Builder
 		glossary, memo, unowned strings.Builder
+		locked                  = map[string]bool{} // the scope and everything inside it
+		lockedLines             []string
 	)
 	en.Projection().Read(func(g *graph.Graph, _ int64) {
 		describe(g, refs, names, &listing)
+		if len(in.Scope) > 0 {
+			parents := g.Parents()
+			for _, n := range g.Nodes() {
+				for cur, i := n.ID, 0; cur != "" && i < 64; i++ {
+					for _, s := range in.Scope {
+						if cur == s {
+							locked[n.ID] = true
+						}
+					}
+					cur = parents[cur]
+				}
+			}
+			for code, id := range refs {
+				for _, s := range in.Scope {
+					if id == s {
+						lockedLines = append(lockedLines, fmt.Sprintf("%s「%s」", code, names[id]))
+					}
+				}
+			}
+			sort.Strings(lockedLines)
+		}
 		for _, n := range g.Nodes() {
 			if n.Type == "Definition" {
 				fmt.Fprintf(&glossary, "- %s：%s\n", n.Attrs["name"], n.Attrs["meaning"])
@@ -168,6 +198,9 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 
 	var prompt strings.Builder
 	fmt.Fprintf(&prompt, "## 需求\n%s\n\n", in.Text)
+	if len(lockedLines) > 0 {
+		fmt.Fprintf(&prompt, "## 鎖定範圍\n這次只針對 %s（以及它裡面的功能）。items 盡量只列這些積木；真的必須改到其他積木時才列，並在 doneWhen 之外用一句話說明為什麼（使用者會看到提示）。\n\n", strings.Join(lockedLines, "、"))
+	}
 	if len(in.Answers) > 0 {
 		prompt.WriteString("## 已回答的問題\n")
 		for _, a := range in.Answers {
@@ -183,7 +216,7 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 	resp, err := c.Complete(ctx, llm.Request{
 		Task:      llm.TaskPlan,
 		System:    system,
-		Messages:  []llm.Message{{Role: "user", Text: prompt.String()}},
+		Messages:  []llm.Message{{Role: "user", Text: prompt.String(), Images: in.Images}},
 		MaxTokens: 32000,
 		Effort:    "high", // planning is intelligence-sensitive
 		Schema:    Schema,
@@ -198,6 +231,15 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 		return "", fmt.Errorf("plan: the model's answer is not valid JSON: %w", err)
 	}
 	warnings := validate(&p, refs, names, in.Files)
+	// A locked request: items beyond the scope are kept, with a simple warning.
+	if len(locked) > 0 {
+		for i := range p.Items {
+			if !locked[p.Items[i].Block] {
+				p.Items[i].Outside = true
+				warnings = append(warnings, fmt.Sprintf("牽涉其他功能塊「%s」（不在這次鎖定的範圍內）", p.Items[i].Name))
+			}
+		}
+	}
 
 	csID := ids.New()
 	degrees := make([]string, 0, len(p.Items))
@@ -217,7 +259,7 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 		"name": p.Goal, "goal": p.Goal, "risk": p.Risk, "status": status,
 		"items": p.Items, "newBlocks": p.NewBlocks, "newDependencies": p.NewDependencies,
 		"doneWhen": p.DoneWhen, "warnings": warnings, "indirect": indirect,
-		"major": policy.Major(degrees, false), "request": in.RequestID,
+		"major": policy.Major(degrees, false), "request": in.RequestID, "scope": in.Scope,
 		"model": resp.Model, "provider": resp.Provider,
 	}
 	cmds := []engine.Command{

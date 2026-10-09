@@ -199,3 +199,45 @@ func TestListingFoldsLargeProjects(t *testing.T) {
 		t.Fatalf("listing covers %d of %d files", total, len(files))
 	}
 }
+
+// A request locked to a block: the planner is told, and items beyond it are flagged.
+func TestLockedScope(t *testing.T) {
+	en, st := setup(t)
+	raw, _ := json.Marshal(map[string]any{"id": "ui", "type": "Block", "attrs": map[string]any{"name": "介面", "status": "constructed"}})
+	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: raw}}); err != nil {
+		t.Fatal(err)
+	}
+	// First call only learns the codes; the second answers with them.
+	probe := &scripted{answer: `{"goal":"g","risk":"low","items":[],"newBlocks":[],"newDependencies":[],"doneWhen":[],"questions":[],"gaps":[]}`}
+	plan.Propose(context.Background(), probe, en, st, plan.Input{RequestID: "req", Text: "x", Scope: []string{"area"}})
+	code := func(name string) string {
+		for _, line := range strings.Split(probe.prompt, "\n") {
+			if i := strings.Index(line, " "+name); i > 0 && strings.HasPrefix(strings.TrimLeft(line, "- "), "B") {
+				f := strings.Fields(strings.TrimLeft(line, "- "))
+				return f[0]
+			}
+		}
+		t.Fatalf("no code for %s in:\n%s", name, probe.prompt)
+		return ""
+	}
+	if !strings.Contains(probe.prompt, "## 鎖定範圍") || !strings.Contains(probe.prompt, "「戰鬥」") {
+		t.Fatalf("the prompt does not lock the scope:\n%s", probe.prompt)
+	}
+	answer := `{"goal":"暴擊","risk":"low","items":[
+	  {"block":"` + code("傷害計算") + `","degree":"small","summary":"加入暴擊","targetStatus":"constructed"},
+	  {"block":"` + code("介面") + `","degree":"small","summary":"顯示暴擊","targetStatus":"constructed"}],
+	  "newBlocks":[],"newDependencies":[],"doneWhen":[],"questions":[],"gaps":[]}`
+	csID, err := plan.Propose(context.Background(), &scripted{answer: answer}, en, st, plan.Input{RequestID: "req", Text: "x", Scope: []string{"area"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := en.Projection().Detail(csID)
+	items := d.Node.Attrs["items"].([]any)
+	inside, outside := items[0].(map[string]any), items[1].(map[string]any)
+	if inside["outside"] == true || outside["outside"] != true {
+		t.Fatalf("items = %v", items)
+	}
+	if w := fmt.Sprint(d.Node.Attrs["warnings"]); !strings.Contains(w, "牽涉其他功能塊「介面」") {
+		t.Errorf("warnings = %s", w)
+	}
+}

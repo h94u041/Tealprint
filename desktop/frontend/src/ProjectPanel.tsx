@@ -1,12 +1,20 @@
 import { useEffect, useState } from "react";
 import { PickFolder } from "../bindings/tealprint/desktop/core";
-import type { CoreClient, ProjectSetup, Skeleton } from "./api/client";
+import type { CoreClient, CoreSession, ProjectSetup, Skeleton } from "./api/client";
+import VersionsPanel from "./VersionsPanel";
 
 // Setting up one project (spec 3.5): what TealPrint found in the folder, the
 // steps before construction can start, and the project's own settings.
 
+const LEVELS = [
+  { key: "strict", name: "嚴格", text: "只有讀取不問；建置、測試、任何會改東西的指令都先問你" },
+  { key: "standard", name: "標準", text: "讀取、建置、測試不問；安裝套件、連網路、不認得的指令先問你" },
+  { key: "trusted", name: "信任", text: "安裝或移除套件也不問；連網路與不認得的指令仍然先問你" },
+];
+
 export default function ProjectPanel(props: {
   client: CoreClient;
+  session: CoreSession;
   skeleton: Skeleton | null;
   onChanged: () => void; // name or folder changed: reload the project list
   onRemoved: () => void;
@@ -119,6 +127,37 @@ export default function ProjectPanel(props: {
         </div>
       )}
 
+      <h3>施工者的手</h3>
+      <p className="hint">施工者的每個指令都先經過 TealPrint：會改 Git 歷史、碰專案以外或 TealPrint 自己的資料、讀密鑰的指令一律拒絕；下面決定其他指令要不要先問你。</p>
+      <div className="levels">
+        {LEVELS.map((l) => (
+          <label key={l.key} className={(project.handLevel || "standard") === l.key ? "on" : ""}>
+            <input
+              type="radio"
+              name="hand-level"
+              checked={(project.handLevel || "standard") === l.key}
+              onChange={() => act(() => client.updateProject({ handLevel: l.key }))}
+            />{" "}
+            <b>{l.name}</b> <span className="hint">{l.text}</span>
+          </label>
+        ))}
+      </div>
+      {(project.allowedCommands ?? []).length > 0 && (
+        <>
+          <div className="hint">你說過不用再問的指令：</div>
+          <ul className="allowed">
+            {(project.allowedCommands ?? []).map((c) => (
+              <li key={c}>
+                <code>{c}</code>
+                <button className="link" onClick={() => act(() => client.updateProject({ allowedCommands: (project.allowedCommands ?? []).filter((x) => x !== c) }))}>
+                  收回
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
       <h3>設定</h3>
       <div className="form">
         <label>
@@ -158,6 +197,8 @@ export default function ProjectPanel(props: {
           </button>
         </div>
       </div>
+
+      {project.selfHost && <VersionsPanel session={props.session} />}
 
       {!project.selfHost && (
         <>

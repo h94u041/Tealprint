@@ -29,7 +29,15 @@ const ACTIVE = new Set(["waiting_answers", "proposed", "approved", "building", "
 
 /** ChangeSets waiting on the user: answers, approval or a result to confirm. */
 export function waitingOnUser(flow: Flow | null): number {
-  return flow?.changeSets.filter((c) => ["waiting_answers", "proposed", "built", "failed"].includes(c.attrs.status)).length ?? 0;
+  const sets = flow?.changeSets.filter((c) => ["waiting_answers", "proposed", "built", "failed"].includes(c.attrs.status)).length ?? 0;
+  // A construction waiting for "may the builder run this?" is waiting on you too.
+  const commands = flow?.questions.filter((q) => q.attrs.status === "open" && q.attrs.kind === "command").length ?? 0;
+  return sets + loose(flow).length + commands;
+}
+
+/** Open questions that belong to no proposal, such as removing a block. */
+function loose(flow: Flow | null) {
+  return flow?.questions.filter((q) => q.attrs.status === "open" && !q.attrs.changeSet) ?? [];
 }
 
 /** The latest construction progress (0..1) of a ChangeSet's action events. */
@@ -46,12 +54,27 @@ export default function FlowPanel(props: {
   flow: Flow | null;
   buildEvents: ActionEvent[];
   reload: () => Promise<void>;
+  /** Light up blocks in the 3D view (empty: none). */
+  onHighlight: (blocks: string[]) => void;
+  /** Open the conversation of a construction. */
+  onOpenSession: (changeSet: string) => void;
 }) {
   const { client, skeleton, flow, buildEvents, reload } = props;
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showOld, setShowOld] = useState(false);
+  const [pictures, setPictures] = useState<{ mediaType: string; data: string }[]>([]);
+  const paste = (e: React.ClipboardEvent) => {
+    for (const it of Array.from(e.clipboardData.items)) {
+      const f = it.type.startsWith("image/") ? it.getAsFile() : null;
+      if (!f) continue;
+      e.preventDefault();
+      const reader = new FileReader();
+      reader.onload = () => setPictures((list) => [...list, { mediaType: f.type, data: String(reader.result).split(",")[1] ?? "" }]);
+      reader.readAsDataURL(f);
+    }
+  };
 
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -86,9 +109,30 @@ export default function FlowPanel(props: {
           value={text}
           placeholder={empty ? "例如：請掃描這個專案的程式碼，建立功能積木圖" : "說明你想做什麼。TealPrint 會先整理成提案給你看，不會直接動手。"}
           onChange={(e) => setText(e.target.value)}
+          onPaste={paste}
         />
+        {pictures.length > 0 && (
+          <div className="thumbs">
+            {pictures.map((p, i) => (
+              <span key={i} className="thumb">
+                <img src={`data:${p.mediaType};base64,${p.data}`} alt="" />
+                <button onClick={() => setPictures((list) => list.filter((_, j) => j !== i))}>✕</button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="row">
-          <button disabled={busy || !text.trim()} onClick={() => act(() => client.request(text.trim()).then(() => setText("")))}>
+          <button
+            disabled={busy || !text.trim()}
+            onClick={() =>
+              act(() =>
+                client.request(text.trim(), undefined, pictures).then(() => {
+                  setText("");
+                  setPictures([]);
+                }),
+              )
+            }
+          >
             送出需求
           </button>
           {empty && (
@@ -111,8 +155,19 @@ export default function FlowPanel(props: {
         </div>
       ))}
 
+      {loose(flow).length > 0 && (
+        <div className="card waiting_answers">
+          <div className="title">
+            <b>需要你回答的問題</b>
+          </div>
+          {loose(flow).map((q) => (
+            <QuestionBox key={q.id} q={q} busy={busy} onAnswer={(ans) => act(() => client.answer(q.id, ans))} />
+          ))}
+        </div>
+      )}
+
       {active.map((cs) => (
-        <ChangeSetCard key={cs.id} cs={cs} flow={flow} names={names} client={client} busy={busy} act={act} buildEvents={buildEvents} />
+        <ChangeSetCard key={cs.id} cs={cs} flow={flow} names={names} client={client} busy={busy} act={act} buildEvents={buildEvents} onHighlight={props.onHighlight} onOpenSession={props.onOpenSession} />
       ))}
       {active.length === 0 && planning.length === 0 && <p className="hint">目前沒有進行中的提案。</p>}
 
@@ -141,6 +196,8 @@ function ChangeSetCard(props: {
   busy: boolean;
   act: (fn: () => Promise<unknown>) => void;
   buildEvents: ActionEvent[];
+  onHighlight: (blocks: string[]) => void;
+  onOpenSession: (changeSet: string) => void;
 }) {
   const { cs, flow, names, client, busy, act } = props;
   const [confirmUndo, setConfirmUndo] = useState(false);
@@ -154,19 +211,28 @@ function ChangeSetCard(props: {
       <div className="title">
         <b>{a.goal}</b>
         <span className="state">{STATUS[a.status] ?? a.status}</span>
+        <button className="link" onClick={() => props.onOpenSession(cs.id)} title="施工的完整對話：施工者說了什麼、做了什麼；施工中可以插話、調整、停止">
+          對話
+        </button>
       </div>
       <div className="hint">
         風險：{a.risk}
         {a.major ? " · 重大變更" : ""}
         {cs.provisional ? " · AI 提出（暫定）" : ""}
       </div>
+      {(a.scope ?? []).length > 0 && (
+        <div className="hint" onMouseEnter={() => props.onHighlight(a.scope)} onMouseLeave={() => props.onHighlight([])}>
+          鎖定在「{a.scope.map((id: string) => names.get(id) ?? id).join("」「")}」
+        </div>
+      )}
 
       {(a.items ?? []).length > 0 && (
         <ul className="items">
           {a.items.map((it: any, i: number) => (
-            <li key={i}>
+            <li key={i} onMouseEnter={() => props.onHighlight([it.block])} onMouseLeave={() => props.onHighlight([])}>
               <span className="dot" style={{ borderColor: DEGREE[it.degree]?.color }} />
               <b>{it.name || names.get(it.block) || it.block}</b>：{it.summary}
+              {it.outside && <span className="chip warn" title="不在這次鎖定的範圍內">範圍外</span>}
               <span className="state" style={{ color: DEGREE[it.degree]?.color }}>
                 {DEGREE[it.degree]?.label}
               </span>
@@ -225,6 +291,13 @@ function ChangeSetCard(props: {
         </div>
       )}
       {building && <BuildProgress events={props.buildEvents} />}
+      {building && (
+        <div className="row">
+          <button className="danger" disabled={busy} onClick={() => act(() => client.stop(cs.id))} title="施工者的模型呼叫與指令立刻中止；之後可以撤回">
+            停止施工
+          </button>
+        </div>
+      )}
       {(a.status === "built" || a.status === "failed") && <BuildResult result={a.result ?? {}} />}
       {(a.status === "built" || a.status === "failed") && (
         <div className="row">
@@ -251,17 +324,25 @@ function ChangeSetCard(props: {
   );
 }
 
-function QuestionBox({ q, busy, onAnswer }: { q: FlowNode; busy: boolean; onAnswer: (a: string) => void }) {
+export function QuestionBox({ q, busy, onAnswer }: { q: FlowNode; busy: boolean; onAnswer: (a: string) => void }) {
   const [custom, setCustom] = useState("");
   const a = q.attrs;
-  const kind = a.kind === "gap" ? "積木圖缺少的東西" : a.kind === "promote" ? "記憶" : "需要你決定";
+  const kind =
+    a.kind === "gap" ? "積木圖缺少的東西" : a.kind === "promote" ? "記憶" : a.kind === "removal" ? "移除積木" : a.kind === "command" ? "施工者的手：要不要允許這個指令" : a.kind === "ask" ? "施工者問你（施工暫停等你回答）" : "需要你決定";
   return (
     <div className={`question ${a.status}`}>
       <div className="hint">
         {kind}
-        {q.actor === "claude-code" ? "（施工者提出）" : ""}
+        {q.actor === "claude-code" || q.actor === "tealprint-agent" ? "（施工者提出）" : ""}
       </div>
-      <div>{a.text}</div>
+      {a.kind === "command" ? (
+        <div>
+          施工者想執行：<code className="command">{a.command}</code>
+          <div className="hint">{String(a.text ?? "").replace(/^.*（(.*)）。要允許嗎？$/, "$1")}</div>
+        </div>
+      ) : (
+        <div>{a.text}</div>
+      )}
       {a.status === "answered" ? (
         <div className="answered">你的回答：{a.answer}</div>
       ) : (
@@ -297,20 +378,39 @@ export function Ring({ value, size = 44 }: { value: number; size?: number }) {
   );
 }
 
+const MARK_OP: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除", command: "指令", install: "安裝", uninstall: "卸載" };
+
 function BuildProgress({ events }: { events: ActionEvent[] }) {
   const { value, message } = latestProgress(events);
-  const recent = events.filter((e) => e.type === "ToolActionRecorded").slice(-6);
+  const recent = events
+    .filter((e) => e.type === "ToolActionRecorded" || e.type === "ChangeMarked" || (e.type === "HandGate" && e.payload.decision !== "allow"))
+    .slice(-8);
+  const denied = events.filter((e) => e.type === "HandGate" && e.payload.decision === "deny").length;
+  const marked = events.filter((e) => e.type === "ChangeMarked").length;
   return (
     <div className="progress">
       <Ring value={value} />
       <div>
         <div>{message ?? "準備施工…"}</div>
+        {marked > 0 && <div className="hint">已標記 {marked} 個改動到積木</div>}
+        {denied > 0 && <div className="hint">TealPrint 拒絕了 {denied} 個指令</div>}
         <ul className="actions">
-          {recent.map((e) => (
-            <li key={e.seq}>
-              {e.payload.tool ? <b>{e.payload.tool}</b> : null} {e.payload.summary}
-            </li>
-          ))}
+          {recent.map((e) =>
+            e.type === "HandGate" ? (
+              <li key={e.seq} className={e.payload.decision}>
+                {e.payload.decision === "deny" ? "✋ 拒絕" : e.payload.by === "user" ? `✋ 你回答「${e.payload.answer}」` : "✋ 問你"} {e.payload.command}
+              </li>
+            ) : e.type === "ChangeMarked" ? (
+              <li key={e.seq} className="marked">
+                ✎ {e.payload.label || `${MARK_OP[e.payload.op] ?? e.payload.op} ${e.payload.path || e.payload.command}`}
+                {(e.payload.outside ?? []).length > 0 && <span className="chip warn">牽涉「{e.payload.outside.join("」「")}」</span>}
+              </li>
+            ) : (
+              <li key={e.seq}>
+                {e.payload.tool ? <b>{e.payload.tool}</b> : null} {e.payload.summary}
+              </li>
+            ),
+          )}
         </ul>
       </div>
     </div>
@@ -329,6 +429,9 @@ function BuildResult({ result }: { result: Record<string, any> }) {
       </div>
       {(result.changedFiles ?? []).length > 0 && <div className="files">{result.changedFiles.join("、")}</div>}
       {outOfScope.length > 0 && <div className="warn-box">改到範圍外：{outOfScope.map(([f, b]) => `${f}（屬於 ${b}）`).join("、")}</div>}
+      {(result.touched ?? []).length > 0 && <div className="warn-box">這次施工牽涉到鎖定範圍外的功能：{result.touched.join("、")}</div>}
+      {result.marks > 0 && <div className="hint">每個改動都已標記到積木（{result.marks} 項），點積木可以看實際做了什麼。</div>}
+      {(result.unmarked ?? []).length > 0 && <div className="warn-box">沒有標記積木的變更：{result.unmarked.join("、")}</div>}
       {(result.unowned ?? []).length > 0 && <div className="warn-box">沒有歸屬的檔案：{result.unowned.join("、")}</div>}
       {result.adopted > 0 && (
         <div className="hint">已標成 {result.adopted} 個半透明的暫定積木（在「圖紙上沒有的程式碼」裡）；不處理而繼續施工，就會轉成確定。</div>

@@ -115,3 +115,113 @@ func TestNoCreditIsClassified(t *testing.T) {
 		t.Fatalf("err = %v, code %q", err, llm.Code(err))
 	}
 }
+
+func TestToolRoundTrip(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		send := func(event string, data map[string]any) {
+			raw, _ := json.Marshal(data)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+		}
+		send("message_start", map[string]any{"type": "message_start", "message": map[string]any{
+			"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": []any{},
+			"usage": map[string]any{"input_tokens": 3, "output_tokens": 0},
+		}})
+		send("content_block_start", map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
+		send("content_block_delta", map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "signature_delta", "signature": "sig-1"}})
+		send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+		send("content_block_start", map[string]any{"type": "content_block_start", "index": 1, "content_block": map[string]any{"type": "tool_use", "id": "call_1", "name": "read_file", "input": map[string]any{}}})
+		send("content_block_delta", map[string]any{"type": "content_block_delta", "index": 1, "delta": map[string]any{"type": "input_json_delta", "partial_json": `{"path":`}})
+		send("content_block_delta", map[string]any{"type": "content_block_delta", "index": 1, "delta": map[string]any{"type": "input_json_delta", "partial_json": `"a.go"}`}})
+		send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 1})
+		send("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "tool_use", "stop_sequence": nil, "stop_details": nil}, "usage": map[string]any{"output_tokens": 9}})
+		send("message_stop", map[string]any{"type": "message_stop"})
+	}))
+	defer srv.Close()
+	cfg := llm.Config{BaseURL: srv.URL, Model: anthropic.DefaultModel, APIKey: "sk-test"}
+	tools := []llm.Tool{{Name: "read_file", Description: "read", Schema: map[string]any{
+		"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"},
+	}}}
+	msgs := []llm.Message{{Role: "user", Text: "look at a.go"}}
+	resp, err := anthropic.New().Complete(context.Background(), cfg, llm.Request{Messages: msgs, MaxTokens: 100, Tools: tools})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "read_file" || string(resp.ToolCalls[0].Input) != `{"path":"a.go"}` {
+		t.Fatalf("tool calls = %+v", resp.ToolCalls)
+	}
+	tool := bodies[0]["tools"].([]any)[0].(map[string]any)
+	if tool["name"] != "read_file" || tool["input_schema"].(map[string]any)["required"].([]any)[0] != "path" {
+		t.Fatalf("tool sent = %v", tool)
+	}
+
+	msgs = append(msgs,
+		llm.Message{Role: "assistant", ToolCalls: resp.ToolCalls, Native: resp.Native},
+		llm.Message{Role: "user", Results: []llm.ToolResult{{CallID: "call_1", Content: "package a"}}},
+	)
+	if _, err := anthropic.New().Complete(context.Background(), cfg, llm.Request{Messages: msgs, MaxTokens: 100, Tools: tools}); err != nil {
+		t.Fatal(err)
+	}
+	sent := bodies[1]["messages"].([]any)
+	assistant := sent[1].(map[string]any)["content"].([]any)
+	if assistant[0].(map[string]any)["type"] != "thinking" || assistant[0].(map[string]any)["signature"] != "sig-1" {
+		t.Errorf("the thinking block did not come back unchanged: %v", assistant)
+	}
+	result := sent[2].(map[string]any)["content"].([]any)[0].(map[string]any)
+	if result["type"] != "tool_result" || result["tool_use_id"] != "call_1" {
+		t.Errorf("tool result = %v", result)
+	}
+}
+
+func TestImagesAndCaching(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		send := func(event string, data map[string]any) {
+			raw, _ := json.Marshal(data)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+		}
+		send("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": "m", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": []any{},
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 0, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 50}}})
+		send("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil, "stop_details": nil}, "usage": map[string]any{"output_tokens": 3}})
+		send("message_stop", map[string]any{"type": "message_stop"})
+	}))
+	defer srv.Close()
+	png := llm.Image{MediaType: "image/png", Data: []byte{0x89, 'P', 'N', 'G'}}
+	resp, err := anthropic.New().Complete(context.Background(), llm.Config{BaseURL: srv.URL, Model: anthropic.DefaultModel, APIKey: "k"}, llm.Request{
+		System: "sys", MaxTokens: 100,
+		Tools: []llm.Tool{{Name: "read_file", Schema: map[string]any{"type": "object", "properties": map[string]any{}}}},
+		Messages: []llm.Message{
+			{Role: "user", Text: "看這張圖", Images: []llm.Image{png}},
+			{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Name: "read_file", Input: json.RawMessage(`{}`)}}},
+			{Role: "user", Results: []llm.ToolResult{{CallID: "c1", Content: "logo.png", Images: []llm.Image{png}}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Usage.CacheRead != 900 || resp.Usage.CacheWrite != 50 {
+		t.Errorf("usage = %+v", resp.Usage)
+	}
+	if body["cache_control"] == nil {
+		t.Error("an agent loop must cache the conversation")
+	}
+	if sys := body["system"].([]any)[0].(map[string]any); sys["cache_control"] == nil {
+		t.Error("the system prompt must be cached")
+	}
+	msgs := body["messages"].([]any)
+	first := msgs[0].(map[string]any)["content"].([]any)[0].(map[string]any)
+	if first["type"] != "image" || first["source"].(map[string]any)["media_type"] != "image/png" {
+		t.Errorf("user image = %v", first)
+	}
+	result := msgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)
+	inner := result["content"].([]any)
+	if result["type"] != "tool_result" || len(inner) != 2 || inner[1].(map[string]any)["type"] != "image" {
+		t.Errorf("tool result with an image = %v", result)
+	}
+}

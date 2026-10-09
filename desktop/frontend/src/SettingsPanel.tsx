@@ -40,6 +40,7 @@ const KIND_TEXT: Record<string, string> = {
 
 const TASK_TEXT: Record<string, string> = {
   plan: "需求變成提案",
+  build: "施工（寫程式）",
   memory: "記憶整理",
   terms: "名詞判斷",
 };

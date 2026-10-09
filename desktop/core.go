@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+
+	"tealprint/internal/versions"
 )
 
 const defaultCoreAddr = "127.0.0.1:7477"
@@ -40,6 +42,12 @@ func StartCore() (*Core, error) {
 	addr := envOr("TEALPRINT_CORE_ADDR", defaultCoreAddr)
 	c := &Core{conn: Connection{BaseURL: "http://" + addr}}
 
+	// Started by another version that is quitting: let its core stop first.
+	if os.Getenv("TEALPRINT_HANDOFF") != "" {
+		for deadline := time.Now().Add(15 * time.Second); healthy(c.conn.BaseURL) && time.Now().Before(deadline); {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
 	if healthy(c.conn.BaseURL) {
 		c.conn.Token = os.Getenv("TEALPRINT_USER_TOKEN")
 		if c.conn.Token == "" {
@@ -55,7 +63,14 @@ func StartCore() (*Core, error) {
 	c.conn.Token = newToken()
 	c.conn.StartedByApp = true
 	args := []string{"-addr", addr, "-parent-pid", strconv.Itoa(os.Getpid())}
-	if root := repoRoot(bin); root != "" {
+	root := repoRoot(bin)
+	if root == "" {
+		// A version built by TealPrint lives outside the source folder.
+		if st, err := versions.Load(versions.DefaultHome()); err == nil {
+			root = st.Repo
+		}
+	}
+	if root != "" {
 		args = append(args, "-repo", root) // self-hosting: TealPrint manages its own source as a project
 	}
 	c.cmd = exec.Command(bin, args...)
@@ -79,6 +94,23 @@ func StartCore() (*Core, error) {
 
 // Connection returns the core address and the user token for the frontend's API client.
 func (c *Core) Connection() Connection { return c.conn }
+
+// Version is this build's version ("dev" when built by hand).
+func (c *Core) Version() string { return version }
+
+// Restart starts the version the user chose (or the installed app) and quits
+// this one. The new app waits for this core to stop.
+func (c *Core) Restart() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := handOver(versions.Target(versions.DefaultHome(), exe)); err != nil {
+		return err
+	}
+	application.Get().Quit()
+	return nil
+}
 
 // PickFolder lets the user choose a project's source folder. It returns "" when cancelled.
 func (c *Core) PickFolder() (string, error) {

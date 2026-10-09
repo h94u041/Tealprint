@@ -78,10 +78,23 @@ func Guard(actor, command string, n *graph.Node, attrs map[string]any) error {
 		if _, ok := attrs["objected"]; ok {
 			return fmt.Errorf("%w: only the user can object to a memory", engine.ErrForbidden)
 		}
+		if _, ok := attrs["removal"]; ok {
+			return fmt.Errorf("%w: only the user can remove a block", engine.ErrForbidden)
+		}
 
 	case engine.RemoveNode:
 		if !user && flowTypes[n.Type] {
 			return fmt.Errorf("%w: only the user can remove a %s", engine.ErrForbidden, n.Type)
+		}
+		// A block goes only through the removal check: changes it shares with
+		// other features are found first and asked about (spec 7, marks).
+		// TealPrint's own provisional blocks for unowned code, and the seed's
+		// blueprint sync, are exempt.
+		if n.Type == "Block" && actor != events.ActorSeed {
+			origin, _ := n.Attrs["origin"].(string)
+			if origin != "unowned" && origin != "unowned-area" && n.Attrs["removal"] != "checked" {
+				return fmt.Errorf("%w: 移除積木要先檢查有沒有被其他功能包含的改動（請用「移除積木」）", engine.ErrForbidden)
+			}
 		}
 	}
 	return nil
@@ -151,11 +164,12 @@ var defaults = []Point{
 	{Key: "out_of_scope", Name: "越界修改", Default: Notify},
 	{Key: "external", Name: "外部修改的歸屬", Default: Always},
 	{Key: "rollback", Name: "回滾（含依賴範圍）", Default: AlwaysLocked},
+	{Key: "remove_shared", Name: "移除含共用改動的積木", Default: AlwaysLocked},
 	{Key: "focus", Name: "會影響 Focus 或手動設定的改動", Default: AlwaysLocked},
 	{Key: "ai_note", Name: "AI 筆記晉升", Default: Never},
 	{Key: "fact", Name: "工程事實晉升", Default: IfMajor},
 	{Key: "schedule", Name: "排程判斷（平行化）", Default: Notify},
-	{Key: "commands", Name: "Claude Code 執行指令", Default: Never},
+	{Key: "commands", Name: "施工者執行指令（依專案的施工者權限：危險的一律拒絕，安裝、網路、不認得的指令問你）", Default: IfMajor},
 	{Key: "retry", Name: "實作錯誤自動重試", Default: Notify},
 	{Key: "background", Name: "背景工作（常駐時）", Default: Always},
 	{Key: "migration", Name: "匯入、版本遷移、穩定版升級", Default: Always},

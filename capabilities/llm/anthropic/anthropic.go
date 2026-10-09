@@ -4,6 +4,7 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +51,6 @@ func (*Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request) 
 		Model:        sdk.Model(cfg.Model),
 		MaxTokens:    req.MaxTokens,
 		OutputConfig: sdk.BetaOutputConfigParam{Effort: sdk.BetaOutputConfigEffort(effort)},
-		// A safety refusal is re-served by a fallback model inside the same call.
 	}
 	if hasFallback(cfg.Model) {
 		// A safety refusal is re-served by a fallback model inside the same call.
@@ -59,19 +59,58 @@ func (*Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request) 
 	}
 	if req.System != "" {
 		params.System = []sdk.BetaTextBlockParam{{Text: req.System}}
+		if len(req.Tools) > 0 {
+			// An agent loop resends the same system prompt and tools every turn:
+			// cache them (explicit point), and the growing conversation (automatic).
+			params.System[0].CacheControl = sdk.NewBetaCacheControlEphemeralParam()
+			params.CacheControl = sdk.NewBetaCacheControlEphemeralParam()
+		}
 	}
 	if req.Schema != nil {
 		params.OutputConfig.Format = sdk.BetaJSONOutputFormatParam{Schema: req.Schema}
 	}
+	for _, t := range req.Tools {
+		schema := sdk.BetaToolInputSchemaParam{Properties: t.Schema["properties"], ExtraFields: map[string]any{}}
+		if req, ok := t.Schema["required"].([]string); ok {
+			schema.Required = req
+		}
+		for k, v := range t.Schema {
+			if k != "properties" && k != "required" && k != "type" {
+				schema.ExtraFields[k] = v
+			}
+		}
+		params.Tools = append(params.Tools, sdk.BetaToolUnionParam{OfTool: &sdk.BetaToolParam{
+			Name: t.Name, Description: sdk.String(t.Description), InputSchema: schema,
+		}})
+	}
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "user":
-			params.Messages = append(params.Messages, sdk.NewBetaUserMessage(sdk.NewBetaTextBlock(m.Text)))
+			var blocks []sdk.BetaContentBlockParamUnion
+			for _, r := range m.Results {
+				blocks = append(blocks, toolResult(r))
+			}
+			for _, img := range m.Images {
+				blocks = append(blocks, sdk.NewBetaImageBlock(base64Image(img)))
+			}
+			if m.Text != "" {
+				blocks = append(blocks, sdk.NewBetaTextBlock(m.Text))
+			}
+			params.Messages = append(params.Messages, sdk.NewBetaUserMessage(blocks...))
 		case "assistant":
-			params.Messages = append(params.Messages, sdk.BetaMessageParam{
-				Role:    sdk.BetaMessageParamRoleAssistant,
-				Content: []sdk.BetaContentBlockParamUnion{sdk.NewBetaTextBlock(m.Text)},
-			})
+			// Our own earlier turn goes back exactly as it came, thinking included.
+			if native, ok := m.Native.(sdk.BetaMessageParam); ok {
+				params.Messages = append(params.Messages, native)
+				continue
+			}
+			var blocks []sdk.BetaContentBlockParamUnion
+			if m.Text != "" {
+				blocks = append(blocks, sdk.NewBetaTextBlock(m.Text))
+			}
+			for _, c := range m.ToolCalls {
+				blocks = append(blocks, sdk.NewBetaToolUseBlock(c.ID, c.Input, c.Name))
+			}
+			params.Messages = append(params.Messages, sdk.BetaMessageParam{Role: sdk.BetaMessageParamRoleAssistant, Content: blocks})
 		default:
 			return llm.Response{}, fmt.Errorf("anthropic: unknown role %q", m.Role)
 		}
@@ -100,9 +139,10 @@ func (*Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request) 
 	}
 
 	resp := llm.Response{
-		Model:       string(msg.Model),
-		StopReason:  string(msg.StopReason),
-		Usage:       llm.Usage{InputTokens: msg.Usage.InputTokens, OutputTokens: msg.Usage.OutputTokens},
+		Model:      string(msg.Model),
+		StopReason: string(msg.StopReason),
+		Usage: llm.Usage{InputTokens: msg.Usage.InputTokens, OutputTokens: msg.Usage.OutputTokens,
+			CacheRead: msg.Usage.CacheReadInputTokens, CacheWrite: msg.Usage.CacheCreationInputTokens},
 		RawRequest:  rawReq,
 		RawResponse: []byte(msg.RawJSON()),
 	}
@@ -112,11 +152,19 @@ func (*Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request) 
 	}
 	var text strings.Builder
 	for _, block := range msg.Content {
-		if t, ok := block.AsAny().(sdk.BetaTextBlock); ok {
-			text.WriteString(t.Text)
+		switch block.Type {
+		case "text":
+			text.WriteString(block.Text)
+		case "tool_use":
+			input := block.Input
+			if !json.Valid(input) {
+				input = json.RawMessage("{}")
+			}
+			resp.ToolCalls = append(resp.ToolCalls, llm.ToolCall{ID: block.ID, Name: block.Name, Input: input})
 		}
 	}
 	resp.Text = text.String()
+	resp.Native = msg.ToParam()
 	if msg.StopReason == "max_tokens" && req.Schema != nil {
 		return resp, errors.New("anthropic: output was cut off at max_tokens; the JSON is incomplete")
 	}
@@ -131,4 +179,24 @@ func hasFallback(model string) bool {
 		}
 	}
 	return false
+}
+
+func base64Image(img llm.Image) sdk.BetaBase64ImageSourceParam {
+	return sdk.BetaBase64ImageSourceParam{Data: base64.StdEncoding.EncodeToString(img.Data), MediaType: sdk.BetaBase64ImageSourceMediaType(img.MediaType)}
+}
+
+// toolResult is a tool's answer: its text, and any pictures it returned.
+func toolResult(r llm.ToolResult) sdk.BetaContentBlockParamUnion {
+	if len(r.Images) == 0 {
+		return sdk.NewBetaToolResultBlock(r.CallID, r.Content, r.IsError)
+	}
+	block := sdk.BetaToolResultBlockParam{ToolUseID: r.CallID, IsError: sdk.Bool(r.IsError)}
+	if r.Content != "" {
+		block.Content = append(block.Content, sdk.BetaToolResultBlockParamContentUnion{OfText: &sdk.BetaTextBlockParam{Text: r.Content}})
+	}
+	for _, img := range r.Images {
+		src := base64Image(img)
+		block.Content = append(block.Content, sdk.BetaToolResultBlockParamContentUnion{OfImage: &sdk.BetaImageBlockParam{Source: sdk.BetaImageBlockParamSourceUnion{OfBase64: &src}}})
+	}
+	return sdk.BetaContentBlockParamUnion{OfToolResult: &block}
 }

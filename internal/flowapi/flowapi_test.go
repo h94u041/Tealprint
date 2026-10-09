@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -55,6 +57,7 @@ func (b builder) Name() string { return "fake" }
 func (b builder) Build(_ context.Context, job build.Job, on func(build.Action)) (build.Outcome, error) {
 	on(build.Action{Kind: "tool", Tool: "Write", Summary: "src/combat/crit.ts"})
 	os.WriteFile(filepath.Join(b.root, "src", "combat", "crit.ts"), []byte("export const crit = 2;\n"), 0o644)
+	on(build.Action{Kind: "mark", Blocks: []string{"combat"}, Mark: &build.Mark{Op: build.OpAdd, Path: "src/combat/crit.ts", Detail: "export const crit = 2;"}})
 	return build.Outcome{Summary: "done"}, nil
 }
 
@@ -217,7 +220,72 @@ func TestTheWholeLoop(t *testing.T) {
 		t.Errorf("block status = %v", d.Node.Attrs["status"])
 	}
 
-	// 6. Memory and policy.
+	// 6. The block shows what was really done to it.
+	get := func(path string) []byte {
+		req, _ := http.NewRequest("GET", srv.URL+"/v1/projects/p"+path, nil)
+		req.Header.Set("Authorization", "Bearer user")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return body
+	}
+	var marks []map[string]any
+	json.Unmarshal(get("/blocks/combat/marks"), &marks)
+	if len(marks) != 1 || marks[0]["goal"] != "支援暴擊" || marks[0]["mark"].(map[string]any)["path"] != "src/combat/crit.ts" {
+		t.Fatalf("marks = %v", marks)
+	}
+	if got := string(get("/objects/" + marks[0]["mark"].(map[string]any)["detail"].(string))); got != "export const crit = 2;" {
+		t.Errorf("mark detail = %q", got)
+	}
+
+	// 7. Marked again to another block, the change is shared: removing combat asks first.
+	mk2, _ := json.Marshal(map[string]any{"id": "ui", "type": "Block", "attrs": map[string]any{"name": "介面", "status": "planned"}})
+	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: mk2}}); err != nil {
+		t.Fatal(err)
+	}
+	seq := int64(marks[0]["seq"].(float64))
+	if code, _ := call("POST", fmt.Sprintf("/marks/%d/blocks", seq), "user", map[string]any{"blocks": []string{"ui"}}); code != 200 {
+		t.Fatalf("mark again: %d", code)
+	}
+	if code, _ := call("POST", "/blocks/combat/remove", builderToken, nil); code != http.StatusForbidden {
+		t.Fatalf("builder removed a block: %d", code)
+	}
+	code, out := call("POST", "/blocks/combat/remove", "user", nil)
+	if code != 200 || out["removed"] != false || out["question"] == "" {
+		t.Fatalf("remove combat = %d %v", code, out)
+	}
+	if code, _ := call("POST", "/questions/"+out["question"].(string)+"/answer", "user", map[string]string{"answer": build.RemovalKeep}); code != 200 {
+		t.Fatal("answer removal failed")
+	}
+	if _, ok := en.Projection().Detail("combat"); !ok {
+		t.Fatal("combat was removed although the user kept it")
+	}
+	if code, out := call("POST", "/blocks/ui/remove", "user", nil); code != 200 || out["removed"] != false {
+		t.Fatalf("ui shares the change with combat, so removing it asks too: %d %v", code, out)
+	}
+
+	// 8. CRUD over one change: label it, then take it back (shared: confirm first).
+	if code, _ := call("POST", fmt.Sprintf("/marks/%d/label", seq), "user", map[string]string{"label": "暴擊倍率", "note": "先用 2"}); code != 200 {
+		t.Fatalf("label: %d", code)
+	}
+	if code, out := call("POST", fmt.Sprintf("/marks/%d/revert", seq), "user", map[string]any{}); code != http.StatusConflict || out["check"] == nil {
+		t.Fatalf("revert a shared change without confirm = %d %v", code, out)
+	}
+	if code, out := call("POST", fmt.Sprintf("/marks/%d/revert", seq), "user", map[string]any{"confirm": true}); code != 200 {
+		t.Fatalf("revert = %d %v", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "src", "combat", "crit.ts")); err == nil {
+		t.Error("the reverted file is still there")
+	}
+	json.Unmarshal(get("/blocks/combat/marks"), &marks)
+	if m := marks[len(marks)-1]["mark"].(map[string]any); m["label"] != "暴擊倍率" || m["reverted"] != true {
+		t.Errorf("after label and revert: %v", m)
+	}
+
+	// 9. Memory and policy.
 	if code, _ := call("POST", "/memory", "user", map[string]any{"type": "FutureDirection", "text": "未來要支援 PvP", "blocks": []string{"combat"}}); code != 200 {
 		t.Fatal("add memory failed")
 	}

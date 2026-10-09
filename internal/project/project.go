@@ -40,6 +40,10 @@ type Info struct {
 	NoTests     bool   `json:"noTests,omitempty"`
 	// Ignore are extra folder names the scan never enters.
 	Ignore []string `json:"ignore,omitempty"`
+	// HandLevel is how much the builder may do without asking (hands.Levels;
+	// "" is standard); AllowedCommands are commands the user stopped being asked about.
+	HandLevel       string   `json:"handLevel,omitempty"`
+	AllowedCommands []string `json:"allowedCommands,omitempty"`
 }
 
 // Tests returns the project's test command: the user's, none, or detected.

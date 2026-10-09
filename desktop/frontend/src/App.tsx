@@ -1,47 +1,71 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Connection as getConnection, PickFolder } from "../bindings/tealprint/desktop/core";
-import { ActionEvent, CoreClient, CoreSession, DriftFinding, DriftReport, Flow, NodeDetail, ProjectInfo, Skeleton, SkeletonNode } from "./api/client";
+import { ActionEvent, CoreSession, DriftReport, Flow, ProjectInfo, Skeleton, SkeletonNode, StreamEvent } from "./api/client";
 import FlowPanel, { latestProgress, waitingOnUser } from "./FlowPanel";
 import MemoryPanel from "./MemoryPanel";
 import ProjectPanel from "./ProjectPanel";
-import ResolveBox, { issuesByBlock } from "./ResolveBox";
+import { issuesByBlock } from "./ResolveBox";
+import SessionView from "./SessionView";
+import BlockEditor from "./workbench/BlockEditor";
+import Explorer from "./workbench/Explorer";
+import CommandPalette, { Command, PaletteMode, QuickItem } from "./workbench/CommandPalette";
+import { OutputPanel, ProblemsPanel, UsagePanel, Welcome } from "./workbench/Panels";
+import {
+  IconBell,
+  IconBlocks,
+  IconBuild,
+  IconChat,
+  IconClose,
+  IconCube,
+  IconError,
+  IconGear,
+  IconHand,
+  IconLayers,
+  IconMemory,
+  IconPanel,
+  IconPlug,
+  IconProject,
+  IconSearch,
+  IconSettingsFile,
+  IconSidebar,
+  IconSync,
+  IconTheme,
+  IconWarning,
+  StatusDot,
+} from "./workbench/Icons";
 
-// Blocks are features, stacked by dependency layer with the core at the bottom
-// (spec 13.1). The 3D view is the default; the flat view reads the same skeleton.
+// The workbench, laid out like VS Code: title bar with the command centre,
+// activity bar, side bar (blocks, construction, memory, project), editor
+// tabs (the block graph, blocks, construction conversations, settings), the
+// bottom panel (problems, output, usage) and the status bar. Ctrl+Shift+P
+// opens the command palette; Ctrl+P opens a block by name.
 
 const BlockScene = lazy(() => import("./view3d/BlockScene"));
 const SettingsPanel = lazy(() => import("./SettingsPanel"));
 
-type Status = "constructed" | "partial" | "planned";
+type Activity = "blocks" | "work" | "memory" | "project";
+type Tab = { kind: "graph" } | { kind: "welcome" } | { kind: "settings" } | { kind: "block"; id: string } | { kind: "session"; id: string };
+type PanelTab = "problems" | "output" | "usage";
+type Theme = "dark" | "light";
 
-type Panel = "project" | "work" | "block" | "memory" | "drift" | "settings";
+const tabKey = (t: Tab) => ("id" in t ? `${t.kind}:${t.id}` : t.kind);
+const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "只有圖紙" };
+const LEVEL_TEXT: Record<string, string> = { strict: "嚴格", standard: "標準", trusted: "信任" };
 
-const PANELS: [Panel, string][] = [
-  ["project", "專案"],
-  ["work", "工作"],
-  ["block", "積木"],
-  ["memory", "記憶"],
-  ["drift", "比對"],
-  ["settings", "設定"],
-];
-
-const STATUS_TEXT: Record<Status, string> = { constructed: "已施工", partial: "部分施工", planned: "只有圖紙" };
-
-const LAST_PROJECT = "tealprint.lastProject";
-
-function remembered(): string | null {
+// Per-viewer conveniences (layout, theme, last project); the app works without them.
+function load<T>(key: string, fallback: T): T {
   try {
-    return localStorage.getItem(LAST_PROJECT);
+    const v = localStorage.getItem("tealprint." + key);
+    return v === null ? fallback : (JSON.parse(v) as T);
   } catch {
-    return null;
+    return fallback;
   }
 }
-
-function remember(id: string) {
+function save(key: string, value: unknown) {
   try {
-    localStorage.setItem(LAST_PROJECT, id);
+    localStorage.setItem("tealprint." + key, JSON.stringify(value));
   } catch {
-    // per-viewer convenience only
+    // not saved: fine
   }
 }
 
@@ -53,27 +77,79 @@ export default function App() {
   const [skeleton, setSkeleton] = useState<Skeleton | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [verified, setVerified] = useState<string>("");
-  const [mode, setMode] = useState<"3d" | "2d">("3d");
+  const [highlight, setHighlight] = useState<string[]>([]);
+  const [verified, setVerified] = useState<{ ok: boolean; text: string } | null>(null);
+  const [mode, setMode] = useState<"3d" | "2d">(load("mode", "3d"));
   const [drift, setDrift] = useState<DriftReport | null>(null);
   const [driftError, setDriftError] = useState<string | null>(null);
-  const [panel, setPanel] = useState<Panel>("work");
-  // Bumped on every core event; panels that read the flow or memory refetch.
   const [version, setVersion] = useState(0);
   const [flow, setFlow] = useState<Flow | null>(null);
   const [buildEvents, setBuildEvents] = useState<ActionEvent[]>([]);
+  const [streamLog, setStreamLog] = useState<(StreamEvent & { at: string })[]>([]);
+  const [handLevel, setHandLevel] = useState<string>("standard");
+  const [modelLabel, setModelLabel] = useState<string>("");
+  const [projectCost, setProjectCost] = useState<number | null>(null);
 
-  const select = (id: string | null) => {
-    setSelected(id);
-    if (id) setPanel("block");
+  // Layout (VS Code-like).
+  const [theme, setTheme] = useState<Theme>(load("theme", "dark"));
+  const [activity, setActivity] = useState<Activity>(load("activity", "blocks"));
+  const [sidebar, setSidebar] = useState<boolean>(load("sidebar", true));
+  const [sidebarWidth, setSidebarWidth] = useState<number>(load("sidebarWidth", 320));
+  const [panel, setPanel] = useState<boolean>(load("panel", false));
+  const [panelTab, setPanelTab] = useState<PanelTab>("problems");
+  const [panelHeight, setPanelHeight] = useState<number>(load("panelHeight", 220));
+  const [tabs, setTabs] = useState<Tab[]>([{ kind: "graph" }]);
+  const [active, setActive] = useState<string>("graph");
+  const [palette, setPalette] = useState<{ mode: PaletteMode; items?: QuickItem[] } | null>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    save("theme", theme);
+  }, [theme]);
+  useEffect(() => save("activity", activity), [activity]);
+  useEffect(() => save("sidebar", sidebar), [sidebar]);
+  useEffect(() => save("sidebarWidth", sidebarWidth), [sidebarWidth]);
+  useEffect(() => save("panel", panel), [panel]);
+  useEffect(() => save("panelHeight", panelHeight), [panelHeight]);
+  useEffect(() => save("mode", mode), [mode]);
+
+  // Tabs.
+  const openTab = useCallback((t: Tab) => {
+    const key = tabKey(t);
+    setTabs((list) => (list.some((x) => tabKey(x) === key) ? list : [...list, t]));
+    setActive(key);
+  }, []);
+  const closeTab = (key: string) => {
+    setTabs((list) => {
+      const i = list.findIndex((t) => tabKey(t) === key);
+      const next = list.filter((t) => tabKey(t) !== key);
+      if (key === active) setActive(next.length ? tabKey(next[Math.max(0, i - 1)]) : "");
+      return next;
+    });
+  };
+  const activeTab = tabs.find((t) => tabKey(t) === active) ?? null;
+  const openBlock = (id: string) => openTab({ kind: "block", id });
+  const selected = activeTab?.kind === "block" ? activeTab.id : null;
+
+  const showActivity = (a: Activity) => {
+    if (sidebar && activity === a) setSidebar(false);
+    else {
+      setActivity(a);
+      setSidebar(true);
+    }
   };
 
+  const opened = useRef<string | null>(null);
   const loadFlow = async () => {
     if (!client) return;
     const f = await client.flow();
     setFlow(f);
     const building = f.changeSets.find((c) => c.attrs.status === "approved" || c.attrs.status === "building");
+    // A construction that just started opens its conversation once.
+    if (building && opened.current !== building.id) {
+      opened.current = building.id;
+      openTab({ kind: "session", id: building.id });
+    }
     setBuildEvents(building ? await client.actions(building.id) : []);
   };
 
@@ -81,9 +157,7 @@ export default function App() {
   const move = async (node: SkeletonNode, x: number, z: number) => {
     if (!client) return;
     try {
-      await client.commands([
-        { type: "UpdateNode", expectedRevision: node.revision, payload: { id: node.id, attrs: { position: [round(x), round(z)] } } },
-      ]);
+      await client.commands([{ type: "UpdateNode", expectedRevision: node.revision, payload: { id: node.id, attrs: { position: [round(x), round(z)] } } }]);
     } catch (e) {
       setError(String(e).includes("conflict") ? "這個積木剛被別處改過，已重新載入" : String(e));
       throw e;
@@ -97,22 +171,25 @@ export default function App() {
         const list = await s.projects();
         setSession(s);
         setProjects(list);
-        const last = remembered();
+        const last = load<string | null>("lastProject", null);
         const pick = list.find((p) => p.id === last) ?? list.find((p) => p.selfHost) ?? list[0];
         if (pick) setProjectId(pick.id);
+        else setTabs([{ kind: "welcome" }]), setActive("welcome");
       })
       .catch((e) => setError(String(e)));
   }, []);
 
   const selectProject = (id: string) => {
-    remember(id);
+    save("lastProject", id);
     setProjectId(id);
     setSkeleton(null);
     setDrift(null);
-    setSelected(null);
-    setVerified("");
+    setVerified(null);
     setFlow(null);
     setBuildEvents([]);
+    setStreamLog([]);
+    setTabs([{ kind: "graph" }]);
+    setActive("graph");
   };
 
   const addProject = async () => {
@@ -120,18 +197,18 @@ export default function App() {
     try {
       const folder = await PickFolder();
       if (!folder) return;
-      const name = folder.split(/[\/]/).filter(Boolean).pop() ?? folder;
+      const name = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
       const created = await session.createProject(name, folder);
       setProjects(await session.projects());
       selectProject(created.id);
-      setPanel("project"); // check Git, tests and the blueprint first
+      setActivity("project"); // check Git, tests and the blueprint first
+      setSidebar(true);
     } catch (e) {
       setError(String(e));
     }
   };
 
   // Load the skeleton first, then follow the stream; refetch (debounced) on change.
-  // Domain events change the blueprint; action events only report construction.
   useEffect(() => {
     if (!client) return;
     let timer: number | undefined;
@@ -154,10 +231,12 @@ export default function App() {
         .catch((e) => setDriftError(String(e)));
     refresh();
     checkDrift();
-    client.verify().then((v) => setVerified(v.ok ? `${v.verified} 筆事件驗證通過` : `驗證失敗：${v.error}`));
+    client.verify().then((v) => setVerified({ ok: v.ok, text: v.ok ? `${v.verified} 筆事件驗證通過` : `驗證失敗：${v.error}` }));
     const stop = client.stream(
       0,
       (e) => {
+        const at = new Date().toLocaleTimeString("zh-TW", { hour12: false });
+        setStreamLog((log) => (log.length > 2000 ? [...log.slice(-1500), { ...e, at }] : [...log, { ...e, at }]));
         if (e.stream === "domain") domainChanged = true;
         window.clearTimeout(timer);
         timer = window.setTimeout(() => {
@@ -181,24 +260,47 @@ export default function App() {
     loadFlow().catch((e) => setError(String(e)));
   }, [client, version]);
 
+  // Status bar facts: the builder's permission level, the model, the cost so far.
+  useEffect(() => {
+    client
+      ?.setup()
+      .then((s) => setHandLevel(s.project.handLevel || "standard"))
+      .catch(() => {});
+    client
+      ?.usage()
+      .then((u) => setProjectCost(u.cost))
+      .catch(() => {});
+  }, [client, version]);
+  useEffect(() => {
+    session
+      ?.llmSettings()
+      .then((s) => {
+        const provider = s.routes.build?.provider || s.default;
+        const p = s.providers.find((x) => x.name === provider);
+        const preset = s.presets.find((x) => x.service === provider && x.model === p?.model);
+        setModelLabel(preset?.label ?? p?.model ?? (provider ? provider : "還沒設定模型"));
+      })
+      .catch(() => {});
+  }, [session, version]);
+
   // Feature areas under construction glow with their progress (spec 13.1).
+  const buildingCS = flow?.changeSets.find((c) => c.attrs.status === "approved" || c.attrs.status === "building") ?? null;
+  const { value: buildProgress } = latestProgress(buildEvents);
   const building = useMemo(() => {
     const out = new Map<string, number>();
-    const cs = flow?.changeSets.find((c) => c.attrs.status === "approved" || c.attrs.status === "building");
-    if (!cs || !skeleton) return out;
+    if (!buildingCS || !skeleton) return out;
     const parent = new Map(skeleton.nodes.map((n) => [n.id, n.parent]));
     const area = (id: string) => {
       for (let i = 0; i < 32 && parent.get(id); i++) id = parent.get(id)!;
       return id;
     };
-    const { value } = latestProgress(buildEvents);
-    for (const it of cs.attrs.items ?? []) out.set(area(it.block), value);
-    for (const id of cs.attrs.createdBlocks ?? []) out.set(area(id), value);
+    for (const it of buildingCS.attrs.items ?? []) out.set(area(it.block), buildProgress);
+    for (const id of buildingCS.attrs.createdBlocks ?? []) out.set(area(id), buildProgress);
     return out;
-  }, [flow, buildEvents, skeleton]);
+  }, [buildingCS, buildProgress, skeleton]);
   const waiting = waitingOnUser(flow);
 
-  // Drift findings you can handle, per block; the 3D view shows a ⚠ count per area (spec 9).
+  // Drift findings you can handle, per block (spec 9).
   const issues = useMemo(() => issuesByBlock(skeleton, drift?.findings ?? []), [skeleton, drift]);
   const areaOf = (id: string) => {
     const parent = new Map(skeleton?.nodes.map((n) => [n.id, n.parent]) ?? []);
@@ -210,305 +312,585 @@ export default function App() {
     for (const id of issues.keys()) out.set(areaOf(id), (out.get(areaOf(id)) ?? 0) + 1);
     return out;
   }, [issues, skeleton]);
-  // A choice that needs the AI becomes a request; you see the proposal first.
-  const sendRequest = async (text: string) => {
+  const names = useMemo(() => new Map(skeleton?.nodes.map((n) => [n.id, n.name ?? n.id]) ?? []), [skeleton]);
+
+  // A removed block's tab closes.
+  useEffect(() => {
+    if (!skeleton) return;
+    const ids = new Set(skeleton.nodes.map((n) => n.id));
+    setTabs((list) => list.filter((t) => t.kind !== "block" || ids.has(t.id)));
+  }, [skeleton]);
+
+  const sendRequest = async (text: string, scope?: string[]) => {
     if (!client) return;
     try {
-      await client.request(text);
-      setPanel("work");
+      await client.request(text, scope);
+      setActivity("work");
+      setSidebar(true);
       await loadFlow();
     } catch (e) {
       setError(String(e));
     }
   };
+  const buildBlueprint = () => sendRequest("請掃描這個專案的程式碼，依功能建立積木圖：功能區與裡面的功能，並把每個檔案歸屬到對應的功能。");
 
   const blocks = useMemo(() => skeleton?.nodes.filter((n) => n.type === "Block" && !n.parent) ?? [], [skeleton]);
   const layers = useMemo(() => {
     const byLayer = new Map<number, SkeletonNode[]>();
     for (const b of blocks) byLayer.set(b.layer, [...(byLayer.get(b.layer) ?? []), b]);
-    return [...byLayer.entries()].sort((a, b) => b[0] - a[0]); // top layer first, core at the bottom
+    return [...byLayer.entries()].sort((a, b) => b[0] - a[0]);
   }, [blocks]);
+  const project = projects.find((p) => p.id === projectId);
 
-  return (
-    <div className="app">
-      <header>
-        <span className="brand">TealPrint</span>
-        <select
-          className="project"
-          value={projectId ?? ""}
-          onChange={(e) => selectProject(e.target.value)}
-          aria-label="專案"
-        >
-          {projects.length === 0 && <option value="">還沒有專案</option>}
-          {projects.map((p) => (
-            <option key={p.id} value={p.id} title={p.root}>
-              {p.name}
-              {p.selfHost ? "（自我託管）" : ""}
-            </option>
-          ))}
-        </select>
-        <button className="pill" onClick={addProject} title="選擇一個原始碼資料夾，交給 TealPrint 管理">
-          ＋ 新增專案
-        </button>
-        <span className={connected ? "pill ok" : "pill"}>{connected ? "已連線" : "連線中…"}</span>
-        {skeleton && <span className="pill">事件 #{skeleton.seq}</span>}
-        {verified && <span className="pill">{verified}</span>}
-        <button
-          className={`pill check ${drift && drift.errors + drift.warnings === 0 ? "ok" : "warn"}`}
-          onClick={() => setPanel("drift")}
-          title="比對積木圖和實際程式碼"
-        >
-          {driftError ? "檢查無法執行" : !drift ? "檢查中…" : drift.errors + drift.warnings === 0 ? `積木與程式碼一致（${drift.files} 個檔案）` : `${drift.errors + drift.warnings} 個不一致`}
-        </button>
-        <span className="spacer" />
-        <div className="switch" role="group" aria-label="檢視方式">
-          <button className={mode === "3d" ? "on" : ""} onClick={() => setMode("3d")}>立體</button>
-          <button className={mode === "2d" ? "on" : ""} onClick={() => setMode("2d")}>平面</button>
-        </div>
-      </header>
-      {error && <div className="error">{error}</div>}
-      <main>
-        {mode === "3d" ? (
-          <section className="scene" aria-label="立體積木圖">
-            {projects.length === 0 && session ? (
-              <div className="loading">還沒有專案。按「＋ 新增專案」選擇一個原始碼資料夾。</div>
-            ) : skeleton && skeleton.nodes.every((n) => n.type !== "Block") ? (
-              <div className="loading">這個專案還沒有積木圖。在右邊「工作」按「建立積木圖」：AI 會掃描程式碼提出積木圖，你批准後才建立。</div>
-            ) : skeleton ? (
-              <Suspense fallback={<div className="loading">載入立體畫面…</div>}>
-                <BlockScene skeleton={skeleton} selected={selected} building={building} warnings={warnings} onSelect={select} onMove={move} />
-              </Suspense>
-            ) : (
-              !error && <div className="loading">載入骨架…</div>
-            )}
-            <div className="scene-hint">拖曳積木移動 · 拖曳空白處旋轉 · 滾輪縮放 · 右鍵平移</div>
-          </section>
-        ) : (
-        <section className="stack" aria-label="積木圖（依依賴層級堆疊）">
-          {!skeleton && !error && <div className="loading">載入骨架…</div>}
-          {layers.map(([layer, nodes]) => (
-            <div className="layer" key={layer}>
-              <span className="layer-label">L{layer}</span>
-              <div className="layer-blocks">
-                {nodes.map((n) => (
-                  <BlockCard key={n.id} node={n} selected={selected === n.id} building={building.has(n.id)} onSelect={() => select(n.id)} />
-                ))}
-              </div>
-            </div>
-          ))}
-        </section>
-        )}
-        <aside>
-          <nav className="tabs" role="tablist">
-            {PANELS.map(([key, label]) => (
-              <button key={key} role="tab" aria-selected={panel === key} className={panel === key ? "on" : ""} onClick={() => setPanel(key)}>
-                {label}
-                {key === "work" && waiting > 0 && <span className="badge" title="等你處理">{waiting}</span>}
-              </button>
-            ))}
-          </nav>
-          {panel === "settings" && session ? (
-            <Suspense fallback={<div className="loading">載入設定…</div>}>
-              <SettingsPanel session={session} />
-            </Suspense>
-          ) : !client ? (
-            <Legend />
-          ) : panel === "project" ? (
-            <ProjectPanel
-              client={client}
-              skeleton={skeleton}
-              onChanged={() => session?.projects().then(setProjects)}
-              onRemoved={async () => {
-                if (!session) return;
-                const list = await session.projects();
-                setProjects(list);
-                const next = list.find((p) => p.selfHost) ?? list[0];
-                if (next) selectProject(next.id);
-                else setProjectId(null);
-                setPanel("work");
-              }}
-              onBuildBlueprint={() => setPanel("work")}
-            />
-          ) : panel === "work" ? (
-            <FlowPanel client={client} skeleton={skeleton} flow={flow} buildEvents={buildEvents} reload={loadFlow} />
-          ) : panel === "memory" ? (
-            <MemoryPanel client={client} skeleton={skeleton} selected={selected} version={version} />
-          ) : panel === "drift" ? (
-            <DriftPanel report={drift} error={driftError} client={client} onSelect={(id) => select(areaOf(id))} />
-          ) : selected ? (
-            <DetailPanel id={selected} client={client} skeleton={skeleton} issues={issues} onRequest={sendRequest} />
-          ) : (
-            <Legend />
-          )}
-        </aside>
-      </main>
-    </div>
-  );
-}
+  // The palette: blocks by name, and commands.
+  const blockItems: QuickItem[] = useMemo(() => {
+    const parent = new Map(skeleton?.nodes.map((n) => [n.id, n.parent]) ?? []);
+    return (skeleton?.nodes ?? [])
+      .filter((n) => n.type === "Block")
+      .map((n) => ({
+        id: n.id,
+        label: n.name ?? n.id,
+        detail: [parent.get(n.id) ? names.get(parent.get(n.id)!) : "功能區", n.status ? STATUS_TEXT[n.status] : ""].filter(Boolean).join(" · "),
+        run: () => openBlock(n.id),
+      }));
+  }, [skeleton, names]);
+  const projectItems: QuickItem[] = projects.map((p) => ({ id: p.id, label: p.name, detail: p.root, run: () => selectProject(p.id) }));
+  const ask = (prompt: string, placeholder: string, onSubmit: (t: string) => void) => setPalette({ mode: { kind: "input", prompt, placeholder, onSubmit } });
 
-function BlockCard({ node, selected, building, onSelect }: { node: SkeletonNode; selected: boolean; building: boolean; onSelect: () => void }) {
-  return (
-    <button
-      className={`block ${node.provisional ? "provisional" : "confirmed"} ${node.status ?? ""} ${selected ? "selected" : ""} ${building ? "building" : ""}`}
-      onClick={onSelect}
-      title={node.id}
-    >
-      <span className="block-name">{node.name ?? node.id.slice(0, 8)}</span>
-      <span className="block-meta">rev {node.revision}</span>
-    </button>
-  );
-}
+  const commands: Command[] = [
+    { id: "graph", category: "檢視", label: "開啟積木圖", run: () => openTab({ kind: "graph" }) },
+    { id: "mode", category: "檢視", label: mode === "3d" ? "切換成平面積木圖" : "切換成立體積木圖", run: () => setMode(mode === "3d" ? "2d" : "3d") },
+    { id: "sidebar", category: "檢視", label: "顯示或隱藏側邊欄", keys: "Ctrl+B", run: () => setSidebar((v) => !v) },
+    { id: "panel", category: "檢視", label: "顯示或隱藏面板", keys: "Ctrl+J", run: () => setPanel((v) => !v) },
+    { id: "problems", category: "檢視", label: "顯示問題（積木與程式碼比對）", run: () => (setPanel(true), setPanelTab("problems")) },
+    { id: "output", category: "檢視", label: "顯示輸出（事件）", run: () => (setPanel(true), setPanelTab("output")) },
+    { id: "usage", category: "檢視", label: "顯示用量與花費", run: () => (setPanel(true), setPanelTab("usage")) },
+    { id: "explorer", category: "檢視", label: "顯示積木", run: () => (setActivity("blocks"), setSidebar(true)) },
+    { id: "work", category: "檢視", label: "顯示施工", run: () => (setActivity("work"), setSidebar(true)) },
+    { id: "memory", category: "檢視", label: "顯示工程記憶", run: () => (setActivity("memory"), setSidebar(true)) },
+    { id: "welcome", category: "說明", label: "歡迎與快捷鍵", run: () => openTab({ kind: "welcome" }) },
+    { id: "settings", category: "偏好", label: "開啟設定（AI 模型與 API key）", keys: "Ctrl+,", run: () => openTab({ kind: "settings" }) },
+    { id: "dark", category: "偏好", label: "色彩主題：深色（Dark Modern）", run: () => setTheme("dark") },
+    { id: "light", category: "偏好", label: "色彩主題：淺色（Light Modern）", run: () => setTheme("light") },
+    { id: "add", category: "專案", label: "新增專案…", run: addProject },
+    { id: "switch", category: "專案", label: "切換專案…", run: () => setPalette({ mode: { kind: "quick", prefix: "" }, items: projectItems }) },
+    { id: "projectSettings", category: "專案", label: "專案設定（Git、測試、施工者權限、版本）", run: () => (setActivity("project"), setSidebar(true)) },
+    { id: "open", category: "積木", label: "開啟積木…", keys: "Ctrl+P", run: () => setPalette({ mode: { kind: "quick", prefix: "" } }) },
+    { id: "adopt", category: "積木", label: "把沒有歸屬的檔案標成暫定積木", run: () => client?.adopt().then(() => setVersion((v) => v + 1)) },
+    { id: "request", category: "施工", label: "送出需求…", run: () => ask("送出需求：TealPrint 會先整理成提案，你批准後才施工", "說明你想做什麼", (t) => sendRequest(t)) },
+    { id: "blueprint", category: "施工", label: "建立積木圖", run: buildBlueprint },
+    ...(buildingCS
+      ? [
+          { id: "stop", category: "施工", label: "停止施工", run: () => client?.stop(buildingCS.id) },
+          { id: "conversation", category: "施工", label: "開啟目前施工的對話", run: () => openTab({ kind: "session", id: buildingCS.id }) },
+        ]
+      : []),
+    {
+      id: "constraint",
+      category: "記憶",
+      label: "記下一個限制…",
+      run: () => ask("工程限制：之後每次提案與施工都會遵守", "例如：核心資料不能依賴網路", (t) => client?.addMemory("Constraint", t, []).then(() => setVersion((v) => v + 1))),
+    },
+    {
+      id: "future",
+      category: "記憶",
+      label: "記下一個未來方向…",
+      run: () => ask("未來方向：做架構決策時會提醒", "例如：未來要支援多人連線", (t) => client?.addMemory("FutureDirection", t, []).then(() => setVersion((v) => v + 1))),
+    },
+  ];
 
-// Detail is the third loading layer: fetched only when a block is selected.
-function DetailPanel(props: {
-  id: string;
-  client: CoreClient;
-  skeleton: Skeleton | null;
-  issues: Map<string, DriftFinding[]>;
-  onRequest: (text: string) => void;
-}) {
-  const { id, client, skeleton, issues } = props;
-  const [detail, setDetail] = useState<NodeDetail | null>(null);
-  const [handling, setHandling] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const names = useRef(new Map<string, string>());
-  names.current = new Map(skeleton?.nodes.map((n) => [n.id, n.name ?? n.type]) ?? []);
-  const rev = skeleton?.nodes.find((n) => n.id === id)?.revision;
-
+  // Keyboard shortcuts, like VS Code's.
   useEffect(() => {
-    const abort = new AbortController();
-    setErr(null);
-    client
-      .node(id, abort.signal)
-      .then(setDetail)
-      .catch((e) => !abort.signal.aborted && setErr(String(e)));
-    return () => abort.abort();
-  }, [id, rev, client]);
+    const onKey = (e: KeyboardEvent) => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      if ((ctrl && e.shiftKey && e.key.toLowerCase() === "p") || e.key === "F1") {
+        e.preventDefault();
+        setPalette({ mode: { kind: "quick", prefix: ">" } });
+      } else if (ctrl && !e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setPalette({ mode: { kind: "quick", prefix: "" } });
+      } else if (ctrl && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebar((v) => !v);
+      } else if (ctrl && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        setPanel((v) => !v);
+      } else if (ctrl && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        if (active) closeTab(active);
+      } else if (ctrl && e.key === "Tab") {
+        e.preventDefault();
+        const i = tabs.findIndex((t) => tabKey(t) === active);
+        if (tabs.length) setActive(tabKey(tabs[(i + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length]));
+      } else if (ctrl && e.key === ",") {
+        e.preventDefault();
+        openTab({ kind: "settings" });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tabs, active]);
 
-  if (err) return <div className="error">{err}</div>;
-  if (!detail || detail.node.id !== id) return <div className="loading">載入細節…</div>;
-  const a = detail.node.attrs;
-  const status = skeleton?.nodes.find((n) => n.id === id)?.status as Status | undefined;
-  const inner = skeleton?.nodes.filter((n) => n.parent === id) ?? [];
-  const self = skeleton?.nodes.find((n) => n.id === id);
-  const resolve = (n: SkeletonNode) =>
-    skeleton && (
-      <ResolveBox client={client} skeleton={skeleton} node={n} findings={issues.get(n.id) ?? []} onRequest={props.onRequest} onDone={() => setHandling(null)} />
-    );
-  const pending = inner.filter((n) => issues.has(n.id)).length;
-  return (
-    <div className="detail">
-      <h2>{String(a.name ?? id)}</h2>
-      <p>{String(a.description ?? "")}</p>
-      {pending > 0 && <div className="warn-box">⚠ 有 {pending} 項需要你處理，按下面的 ⚠ 打開。</div>}
-      {self && issues.has(id) && resolve(self)}
-      <dl>
-        <dt>狀態</dt>
-        <dd>{status ? STATUS_TEXT[status] : "—"}</dd>
-        <dt>確認</dt>
-        <dd>{detail.node.provisional ? `暫定（${detail.node.actor}）` : "已確認"}</dd>
-        <dt>Revision</dt>
-        <dd>{detail.node.revision}</dd>
-      </dl>
-      {inner.length > 0 && (
-        <>
-          <h3>內部功能</h3>
-          <ul className="features">
-            {inner.map((n) => (
-              <li key={n.id} className={n.status}>
-                <span className="dot" /> {n.name}
-                {issues.has(n.id) && (
-                  <button className="warn-btn" onClick={() => setHandling(handling === n.id ? null : n.id)} title="需要你處理">
-                    ⚠
-                  </button>
-                )}
-                <span className="state">{STATUS_TEXT[(n.status ?? "planned") as Status]}</span>
-                {n.missing && n.missing.length > 0 && <div className="missing">還缺：{n.missing.join("、")}</div>}
-                {handling === n.id && resolve(n)}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-      <h3>建立在</h3>
-      <ul>
-        {detail.outgoing.filter((e) => e.type === "depends_on").map((e) => (
-          <li key={e.id}>
-            {names.current.get(e.to) ?? e.to}
-          </li>
-        ))}
-      </ul>
-      <h3>支撐</h3>
-      <ul>
-        {detail.incoming.filter((e) => e.type === "depends_on").map((e) => (
-          <li key={e.id}>{names.current.get(e.from) ?? e.from}</li>
-        ))}
-      </ul>
-      <h3>對應的程式碼</h3>
-      <ul className="code">
-        {detail.outgoing.filter((e) => e.type === "binds").map((e) => (
-          <li key={e.id}>{names.current.get(e.to) ?? e.to}</li>
-        ))}
-        {!detail.outgoing.some((e) => e.type === "binds") && <li className="hint">{inner.length > 0 ? "見內部功能" : "還沒有（只有圖紙）"}</li>}
-      </ul>
-    </div>
-  );
-}
+  // Sash dragging for the side bar width and the panel height.
+  const drag = (axis: "x" | "y") => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const start = axis === "x" ? e.clientX : e.clientY;
+    const from = axis === "x" ? sidebarWidth : panelHeight;
+    const onMove = (m: MouseEvent) => {
+      const d = (axis === "x" ? m.clientX : m.clientY) - start;
+      if (axis === "x") setSidebarWidth(Math.max(200, Math.min(640, from + d)));
+      else setPanelHeight(Math.max(100, Math.min(window.innerHeight - 200, from - d)));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.classList.remove("dragging");
+    };
+    document.body.classList.add("dragging");
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
-function DriftPanel(props: { report: DriftReport | null; error: string | null; client: CoreClient; onSelect: (block: string) => void }) {
-  const { report, error } = props;
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-  if (error) return <div className="error">{error}</div>;
-  if (!report) return <div className="loading">檢查中…</div>;
-  const unowned = report.findings.filter((f) => f.kind === "unowned_file").length;
-  const adopt = async () => {
-    setBusy(true);
-    try {
-      const r = await props.client.adopt();
-      setNote(r.adopted ? `標出了 ${r.adopted} 個暫定積木，在「圖紙上沒有的程式碼」裡` : "積木圖還是空的：請先到「工作」建立積木圖");
-    } catch (e) {
-      setNote(String(e));
-    } finally {
-      setBusy(false);
+  const tabTitle = (t: Tab) => {
+    switch (t.kind) {
+      case "graph":
+        return { icon: mode === "3d" ? <IconCube size={14} /> : <IconLayers size={14} />, title: "積木圖" };
+      case "welcome":
+        return { icon: <IconBlocks size={14} />, title: "歡迎" };
+      case "settings":
+        return { icon: <IconSettingsFile size={14} />, title: "設定" };
+      case "block": {
+        const n = skeleton?.nodes.find((x) => x.id === t.id);
+        return { icon: <StatusDot status={n?.status} provisional={n?.provisional} />, title: n?.name ?? "積木" };
+      }
+      case "session": {
+        const cs = flow?.changeSets.find((c) => c.id === t.id);
+        return { icon: <IconChat size={14} />, title: cs ? `對話：${cs.attrs.goal}` : "對話" };
+      }
     }
   };
-  return (
-    <div className="detail drift">
-      <h2>積木與程式碼比對</h2>
-      <p className="hint">
-        掃描 {report.files} 個檔案：{report.errors} 個錯誤、{report.warnings} 個警告。點有積木的項目可以打開它處理。
-      </p>
-      {unowned > 0 && (
-        <div className="row">
-          <button disabled={busy} onClick={adopt} title="每個資料夾一個半透明的暫定積木；不處理而繼續施工就會轉成確定">
-            把 {unowned} 個沒有歸屬的檔案標成暫定積木
-          </button>
-        </div>
-      )}
-      {note && <p className="hint">{note}</p>}
-      {report.findings.length === 0 && <p>每個檔案都有對應的功能積木，狀態與依賴也和程式碼一致。</p>}
-      <ul className="findings">
-        {report.findings.map((f, i) => (
-          <li key={i} className={`${f.severity} ${f.block ? "link-row" : ""}`} onClick={() => f.block && props.onSelect(f.block)}>
-            {f.message}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
 
-function Legend() {
+  // Breadcrumbs for a block: project › area › feature.
+  const crumbs = (() => {
+    if (activeTab?.kind !== "block") return null;
+    const chain: SkeletonNode[] = [];
+    const byId = new Map(skeleton?.nodes.map((n) => [n.id, n]) ?? []);
+    for (let cur = byId.get(activeTab.id), i = 0; cur && i < 32; cur = cur.parent ? byId.get(cur.parent) : undefined, i++) chain.unshift(cur);
+    return chain;
+  })();
+
+  const hasBlocks = !!skeleton?.nodes.some((n) => n.type === "Block");
+  const sceneKept = hasBlocks && tabs.some((t) => t.kind === "graph");
+  const sceneShown = sceneKept && mode === "3d" && activeTab?.kind === "graph";
+
+  const editor = () => {
+    if (!activeTab) return <div className="editor-empty"><IconBlocks size={96} /><div>Ctrl+P 開啟積木 · Ctrl+Shift+P 命令選單</div></div>;
+    switch (activeTab.kind) {
+      case "welcome":
+        return (
+          <Welcome
+            projects={projects}
+            onAdd={addProject}
+            onOpen={selectProject}
+            onPalette={() => setPalette({ mode: { kind: "quick", prefix: ">" } })}
+            onSettings={() => openTab({ kind: "settings" })}
+          />
+        );
+      case "settings":
+        return session ? (
+          <div className="editor-page">
+            <Suspense fallback={<div className="editor-message">載入設定…</div>}>
+              <SettingsPanel session={session} />
+            </Suspense>
+          </div>
+        ) : null;
+      case "block":
+        return client ? (
+          <div className="editor-page wide" key={activeTab.id}>
+            <BlockEditor
+              id={activeTab.id}
+              client={client}
+              skeleton={skeleton}
+              issues={issues}
+              onRequest={sendRequest}
+              onHighlight={setHighlight}
+              onSelectBlock={openBlock}
+              onOpenWork={() => {
+                setActivity("work");
+                setSidebar(true);
+                loadFlow().catch(() => {});
+              }}
+            />
+          </div>
+        ) : null;
+      case "session": {
+        const cs = flow?.changeSets.find((c) => c.id === activeTab.id);
+        return client && session && flow && cs ? (
+          <SessionView
+            client={client}
+            session={session}
+            cs={cs}
+            flow={flow}
+            names={names}
+            version={version}
+            onClose={() => closeTab(active)}
+            onOpenBlock={openBlock}
+            onHighlight={setHighlight}
+            onChanged={loadFlow}
+          />
+        ) : (
+          <div className="editor-message">載入對話…</div>
+        );
+      }
+      case "graph":
+        if (projects.length === 0 && session) return <Welcome projects={projects} onAdd={addProject} onOpen={selectProject} onPalette={() => setPalette({ mode: { kind: "quick", prefix: ">" } })} onSettings={() => openTab({ kind: "settings" })} />;
+        if (skeleton && skeleton.nodes.every((n) => n.type !== "Block"))
+          return (
+            <div className="editor-empty">
+              <IconBlocks size={96} />
+              <div>這個專案還沒有積木圖。</div>
+              <button className="vsc-button" onClick={buildBlueprint}>
+                建立積木圖
+              </button>
+              <div className="hint">AI 會掃描程式碼提出積木圖，你批准後才建立。</div>
+            </div>
+          );
+        if (!skeleton) return <div className="editor-message">{error ? "" : "載入積木圖…"}</div>;
+        // The 3D view stays mounted behind other tabs (see sceneKept below).
+        return mode === "3d" ? null : (
+          <section className="stack" aria-label="積木圖（依依賴層級堆疊）">
+            {layers.map(([layer, nodes]) => (
+              <div className="layer" key={layer}>
+                <span className="layer-label">L{layer}</span>
+                <div className="layer-blocks">
+                  {nodes.map((n) => (
+                    <button
+                      key={n.id}
+                      className={`block ${n.provisional ? "provisional" : "confirmed"} ${n.status ?? ""} ${building.has(n.id) ? "building" : ""} ${highlight.map(areaOf).includes(n.id) ? "lit" : ""}`}
+                      onClick={() => openBlock(n.id)}
+                    >
+                      <span className="block-name">{n.name ?? n.id.slice(0, 8)}</span>
+                      <span className="block-meta">
+                        {n.status ? STATUS_TEXT[n.status] : ""}
+                        {warnings.get(n.id) ? ` · ⚠ ${warnings.get(n.id)}` : ""}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </section>
+        );
+    }
+  };
+
+  const sidebarView = () => {
+    if (!client)
+      return (
+        <div className="view">
+          <div className="view-header">TealPrint</div>
+          <div className="view-empty">
+            還沒有開啟專案。
+            <button className="vsc-button" onClick={addProject}>
+              新增專案
+            </button>
+          </div>
+        </div>
+      );
+    switch (activity) {
+      case "blocks":
+        return (
+          <Explorer
+            projectName={project?.name ?? ""}
+            skeleton={skeleton}
+            issues={issues}
+            building={building}
+            activeBlock={selected}
+            onOpen={openBlock}
+            onHighlight={setHighlight}
+            onBuildBlueprint={buildBlueprint}
+          />
+        );
+      case "work":
+        return (
+          <div className="view">
+            <div className="view-header">施工</div>
+            <div className="view-body">
+              <FlowPanel
+                client={client}
+                skeleton={skeleton}
+                flow={flow}
+                buildEvents={buildEvents}
+                reload={loadFlow}
+                onHighlight={setHighlight}
+                onOpenSession={(id) => openTab({ kind: "session", id })}
+              />
+            </div>
+          </div>
+        );
+      case "memory":
+        return (
+          <div className="view">
+            <div className="view-header">工程記憶</div>
+            <div className="view-body">
+              <MemoryPanel client={client} skeleton={skeleton} selected={selected} version={version} />
+            </div>
+          </div>
+        );
+      case "project":
+        return (
+          <div className="view">
+            <div className="view-header">專案</div>
+            <div className="view-body">
+              <ProjectPanel
+                client={client}
+                session={session!}
+                skeleton={skeleton}
+                onChanged={() => session?.projects().then(setProjects)}
+                onRemoved={async () => {
+                  if (!session) return;
+                  const list = await session.projects();
+                  setProjects(list);
+                  const next = list.find((p) => p.selfHost) ?? list[0];
+                  if (next) selectProject(next.id);
+                  else setProjectId(null);
+                }}
+                onBuildBlueprint={() => (setActivity("work"), buildBlueprint())}
+              />
+            </div>
+          </div>
+        );
+    }
+  };
+
+  const activities: [Activity, string, ReactNode, number?][] = [
+    ["blocks", "積木（Ctrl+P 開啟積木）", <IconBlocks size={24} />, issues.size || undefined],
+    ["work", "施工", <IconBuild size={24} />, waiting || undefined],
+    ["memory", "工程記憶", <IconMemory size={24} />],
+    ["project", "專案", <IconProject size={24} />],
+  ];
+
   return (
-    <div className="legend">
-      <h3>說明</h3>
-      <p>每個積木是一項功能，依依賴層級堆疊，越核心越底層。點選積木看細節，拖曳可以移動擺放位置。</p>
-      <p>
-        <span className="swatch confirmed" /> 已施工　<span className="swatch partial" /> 部分施工　<span className="swatch planned" /> 只有圖紙　<span className="swatch provisional" /> 暫定
-      </p>
-      <p className="hint">施工中的積木會發光，旁邊的圓環順時鐘顯示進度。</p>
-      <p className="hint">📌 表示你手動擺放過，版面不會再移動它。</p>
+    <div className={`workbench ${buildingCS ? "busy" : ""}`}>
+      <div className="titlebar">
+        <span className="title-mark" title="TealPrint">
+          <IconCube size={16} />
+        </span>
+        <span className="title-menu">
+          <button onClick={() => setPalette({ mode: { kind: "quick", prefix: "" }, items: projectItems })}>專案</button>
+          <button onClick={() => setPalette({ mode: { kind: "quick", prefix: "> 檢視" } })}>檢視</button>
+          <button onClick={() => setPalette({ mode: { kind: "quick", prefix: "> 施工" } })}>施工</button>
+          <button onClick={() => openTab({ kind: "welcome" })}>說明</button>
+        </span>
+        <button className="command-center" onClick={() => setPalette({ mode: { kind: "quick", prefix: "" } })} title="搜尋積木（Ctrl+P），輸入 > 執行指令（Ctrl+Shift+P）">
+          <IconSearch size={14} />
+          <span>{project ? `TealPrint — ${project.name}` : "TealPrint"}</span>
+        </button>
+        <span className="title-actions">
+          <button className={sidebar ? "on" : ""} onClick={() => setSidebar((v) => !v)} title="切換側邊欄（Ctrl+B）">
+            <IconSidebar size={16} />
+          </button>
+          <button className={panel ? "on" : ""} onClick={() => setPanel((v) => !v)} title="切換面板（Ctrl+J）">
+            <IconPanel size={16} />
+          </button>
+        </span>
+      </div>
+
+      <div className="workbench-main">
+        <nav className="activitybar">
+          {activities.map(([key, label, icon, badge]) => (
+            <button key={key} className={sidebar && activity === key ? "active" : ""} title={label} onClick={() => showActivity(key)}>
+              {icon}
+              {badge ? <span className="activity-badge">{badge}</span> : null}
+            </button>
+          ))}
+          <span className="activity-spacer" />
+          <button title="色彩主題" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
+            <IconTheme size={22} />
+          </button>
+          <button className={activeTab?.kind === "settings" ? "active" : ""} title="設定（Ctrl+,）" onClick={() => openTab({ kind: "settings" })}>
+            <IconGear size={24} />
+          </button>
+        </nav>
+
+        {sidebar && (
+          <>
+            <aside className="sidebar" style={{ width: sidebarWidth }}>
+              {sidebarView()}
+            </aside>
+            <div className="sash vertical" onMouseDown={drag("x")} />
+          </>
+        )}
+
+        <div className="editor-column">
+          <div className="editor-group">
+            <div className="tabs-bar">
+              <div className="tabs-scroll">
+                {tabs.map((t) => {
+                  const key = tabKey(t);
+                  const { icon, title } = tabTitle(t);
+                  return (
+                    <div
+                      key={key}
+                      className={`tab ${key === active ? "active" : ""}`}
+                      onClick={() => setActive(key)}
+                      onMouseDown={(e) => e.button === 1 && (e.preventDefault(), closeTab(key))}
+                      title={title}
+                    >
+                      <span className="tab-icon">{icon}</span>
+                      <span className="tab-title">{title}</span>
+                      <button
+                        className="tab-close"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeTab(key);
+                        }}
+                        title="關閉（Ctrl+W）"
+                      >
+                        <IconClose size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              {activeTab?.kind === "graph" && (
+                <div className="tabs-actions">
+                  <button className={mode === "3d" ? "on" : ""} onClick={() => setMode("3d")} title="立體">
+                    <IconCube size={16} />
+                  </button>
+                  <button className={mode === "2d" ? "on" : ""} onClick={() => setMode("2d")} title="平面（依依賴層級）">
+                    <IconLayers size={16} />
+                  </button>
+                </div>
+              )}
+            </div>
+            {crumbs && crumbs.length > 0 && (
+              <div className="breadcrumbs">
+                <span>{project?.name}</span>
+                {crumbs.map((n) => (
+                  <span key={n.id}>
+                    <span className="crumb-sep">›</span>
+                    <button onClick={() => openBlock(n.id)} onMouseEnter={() => setHighlight([n.id])} onMouseLeave={() => setHighlight([])}>
+                      {n.name}
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {error && (
+              <div className="notification error">
+                <IconError size={14} /> {error}
+                <button onClick={() => setError(null)}>
+                  <IconClose size={12} />
+                </button>
+              </div>
+            )}
+            <div className="editor-content">
+              {sceneKept && skeleton && (
+                // Kept mounted while its tab is open, like an editor that keeps
+                // its view state: the camera stays where you left it.
+                <section className="scene" aria-label="立體積木圖" hidden={!sceneShown}>
+                  <Suspense fallback={<div className="editor-message">載入立體畫面…</div>}>
+                    <BlockScene
+                      skeleton={skeleton}
+                      selected={selected}
+                      building={building}
+                      warnings={warnings}
+                      highlight={new Set(highlight.map(areaOf))}
+                      paused={!sceneShown}
+                      onSelect={(id) => id && openBlock(id)}
+                      onMove={move}
+                    />
+                  </Suspense>
+                  <div className="scene-hint">拖曳積木移動 · 拖曳空白處旋轉 · 滾輪縮放 · 右鍵平移 · 點積木開啟</div>
+                </section>
+              )}
+              {editor()}
+            </div>
+          </div>
+
+          {panel && (
+            <>
+              <div className="sash horizontal" onMouseDown={drag("y")} />
+              <div className="panel" style={{ height: panelHeight }}>
+                <div className="panel-tabs">
+                  {(
+                    [
+                      ["problems", "問題", drift ? drift.errors + drift.warnings : 0],
+                      ["output", "輸出", 0],
+                      ["usage", "用量", 0],
+                    ] as [PanelTab, string, number][]
+                  ).map(([key, label, count]) => (
+                    <button key={key} className={panelTab === key ? "active" : ""} onClick={() => setPanelTab(key)}>
+                      {label}
+                      {count > 0 && <span className="panel-count">{count}</span>}
+                    </button>
+                  ))}
+                  <span className="panel-spacer" />
+                  <button className="panel-close" onClick={() => setPanel(false)} title="關閉面板（Ctrl+J）">
+                    <IconClose size={14} />
+                  </button>
+                </div>
+                <div className="panel-body">
+                  {panelTab === "problems" && <ProblemsPanel report={drift} error={driftError} client={client} names={names} onOpen={(id) => openBlock(id)} />}
+                  {panelTab === "output" && <OutputPanel events={streamLog} />}
+                  {panelTab === "usage" && <UsagePanel client={client} version={version} />}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      <footer className="statusbar">
+        <button className="status-remote" onClick={() => setPalette({ mode: { kind: "quick", prefix: ">" } })} title="命令選單（Ctrl+Shift+P）">
+          <IconCube size={13} /> TealPrint
+        </button>
+        <button onClick={() => setPalette({ mode: { kind: "quick", prefix: "" }, items: projectItems })} title={project?.root ?? "切換專案"}>
+          <IconProject size={13} /> {project?.name ?? "沒有專案"}
+          {project?.selfHost ? "（自我託管）" : ""}
+        </button>
+        <span className={`status-item ${connected ? "" : "warn"}`} title={connected ? "已連上核心" : "正在連線到核心"}>
+          <IconPlug size={13} /> {connected ? "已連線" : "連線中…"}
+        </span>
+        <button onClick={() => (setPanel(true), setPanelTab("problems"))} title="積木與程式碼比對">
+          <IconError size={13} /> {drift?.errors ?? 0} <IconWarning size={13} /> {drift?.warnings ?? 0}
+        </button>
+        {waiting > 0 && (
+          <button className="status-attention" onClick={() => (setActivity("work"), setSidebar(true))} title="等你處理的提案與問題">
+            <IconBell size={13} /> {waiting} 等你處理
+          </button>
+        )}
+        {buildingCS && (
+          <button onClick={() => openTab({ kind: "session", id: buildingCS.id })} title="打開施工對話">
+            <IconSync size={13} /> 施工中 {Math.round(buildProgress * 100)}%：{buildingCS.attrs.goal}
+          </button>
+        )}
+        <span className="status-spacer" />
+        {verified && (
+          <span className={`status-item ${verified.ok ? "" : "warn"}`} title={verified.text}>
+            {verified.ok ? "✓" : "⚠"} 事件 #{skeleton?.seq ?? 0}
+          </span>
+        )}
+        {client && (
+          <button onClick={() => (setActivity("project"), setSidebar(true))} title="施工者的手：每個指令先經過 TealPrint">
+            <IconHand size={13} /> 施工者權限：{LEVEL_TEXT[handLevel] ?? handLevel}
+          </button>
+        )}
+        <button onClick={() => openTab({ kind: "settings" })} title="施工用的模型">
+          {modelLabel || "模型"}
+        </button>
+        {projectCost !== null && (
+          <button onClick={() => (setPanel(true), setPanelTab("usage"))} title="這個專案的估計花費">
+            US${projectCost.toFixed(2)}
+          </button>
+        )}
+        <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title="切換深色／淺色">
+          <IconTheme size={13} />
+        </button>
+      </footer>
+
+      {palette && <CommandPalette mode={palette.mode} commands={commands} items={palette.items ?? blockItems} onClose={() => setPalette(null)} />}
     </div>
   );
 }

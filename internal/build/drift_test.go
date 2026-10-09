@@ -116,8 +116,14 @@ func TestEmptyBlueprintAdoptsNothing(t *testing.T) {
 	write(t, dir, "main.ts", "x")
 	p, en := setup(t, dir)
 	for _, id := range []string{"combat", "map"} {
+		// A raw removal is refused; blocks go through the removal check.
 		d, _ := en.Projection().Detail(id)
-		en.Execute(context.Background(), "user", []engine.Command{cmd(engine.RemoveNode, d.Node.Revision, map[string]any{"id": id})})
+		if _, err := en.Execute(context.Background(), "user", []engine.Command{cmd(engine.RemoveNode, d.Node.Revision, map[string]any{"id": id})}); err == nil {
+			t.Fatal("a block was removed without the removal check")
+		}
+		if q, _, err := build.RequestRemoval(context.Background(), p, id); err != nil || q != "" {
+			t.Fatalf("remove %s = (%q, %v)", id, q, err)
+		}
 	}
 	if n, _ := build.Adopt(context.Background(), p); n != 0 {
 		t.Fatalf("adopted %d blocks into an empty blueprint", n)

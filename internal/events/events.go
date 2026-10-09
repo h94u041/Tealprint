@@ -26,6 +26,7 @@ const (
 	ActorSeed       = "seed"
 	ActorTealPrint  = "tealprint-ai"
 	ActorClaudeCode = "claude-code"
+	ActorAgent      = "tealprint-agent" // the built-in coding agent
 )
 
 // Event is an immutable, persisted record.

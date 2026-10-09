@@ -11,6 +11,7 @@ import (
 
 	"tealprint/internal/api"
 	"tealprint/internal/build"
+	"tealprint/internal/hands"
 	"tealprint/internal/project"
 )
 
@@ -75,6 +76,9 @@ func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 		TestCommand *string   `json:"testCommand"`
 		NoTests     *bool     `json:"noTests"`
 		Ignore      *[]string `json:"ignore"`
+		HandLevel   *string   `json:"handLevel"`
+		// AllowedCommands replaces the list (to take commands back).
+		AllowedCommands *[]string `json:"allowedCommands"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		api.WriteError(w, http.StatusBadRequest, err)
@@ -97,6 +101,19 @@ func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.NoTests != nil {
 			p.NoTests = *req.NoTests
+		}
+		if req.HandLevel != nil {
+			ok := false
+			for _, l := range hands.Levels {
+				ok = ok || l == *req.HandLevel
+			}
+			if !ok {
+				return errors.New("施工者權限只能是 strict、standard 或 trusted")
+			}
+			p.HandLevel = *req.HandLevel
+		}
+		if req.AllowedCommands != nil {
+			p.AllowedCommands = *req.AllowedCommands
 		}
 		if req.Ignore != nil {
 			p.Ignore = nil

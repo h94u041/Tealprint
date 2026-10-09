@@ -1,6 +1,6 @@
 import { Canvas, ThreeEvent, useFrame } from "@react-three/fiber";
 import { Html, Line, OrbitControls } from "@react-three/drei";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import type { Skeleton, SkeletonNode } from "../api/client";
 import { Ring } from "../FlowPanel";
@@ -9,8 +9,25 @@ import { layout, Placed } from "./layout";
 // The 3D view only displays: every change goes back to the core through
 // onMove, and the next skeleton is the truth (spec 13.4).
 
-const LINE = new THREE.Color("#2de2e6");
+// The teal lines are TealPrint's own art; on the light theme they are darker to read.
+const PALETTES = {
+  dark: { line: new THREE.Color("#2de2e6"), lit: new THREE.Color("#ffd166") },
+  light: { line: new THREE.Color("#0b8f94"), lit: new THREE.Color("#d99a00") },
+};
+const Palette = createContext(PALETTES.dark);
 const SIZE: [number, number, number] = [2.4, 0.9, 1.4];
+
+// The scene follows the workbench theme (the --vsc-scene colour in theme.css).
+function useLightTheme() {
+  const read = () => document.documentElement.dataset.theme === "light";
+  const [light, setLight] = useState(read);
+  useEffect(() => {
+    const watch = new MutationObserver(() => setLight(read()));
+    watch.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => watch.disconnect();
+  }, []);
+  return light;
+}
 
 interface Props {
   skeleton: Skeleton;
@@ -19,11 +36,15 @@ interface Props {
   building: Map<string, number>;
   /** Drift findings to handle, counted per feature area (spec 9). */
   warnings: Map<string, number>;
+  /** Feature areas lit up because something about them is under the pointer. */
+  highlight: Set<string>;
+  /** Hidden behind another tab: stop drawing. */
+  paused?: boolean;
   onSelect: (id: string | null) => void;
   onMove: (node: SkeletonNode, x: number, z: number) => Promise<void>;
 }
 
-export default function BlockScene({ skeleton, selected, building, warnings, onSelect, onMove }: Props) {
+export default function BlockScene({ skeleton, selected, building, warnings, highlight, paused, onSelect, onMove }: Props) {
   const placed = useMemo(() => layout(skeleton), [skeleton]);
   const [dragging, setDragging] = useState(false);
   // Positions being dragged or waiting for the core to confirm the move.
@@ -44,12 +65,14 @@ export default function BlockScene({ skeleton, selected, building, warnings, onS
   const blocks = skeleton.nodes.filter((n) => n.type === "Block" && !n.parent);
   const deps = skeleton.edges.filter((e) => e.type === "depends_on" && placed.has(e.from) && placed.has(e.to));
   const topLayer = Math.max(0, ...blocks.map((b) => b.layer));
+  const light = useLightTheme();
 
   return (
-    <Canvas camera={{ position: [11, 9 + topLayer, 13], fov: 45 }} onPointerMissed={() => onSelect(null)}>
-      <color attach="background" args={["#06090f"]} />
+    <Canvas frameloop={paused ? "never" : "always"} camera={{ position: [11, 9 + topLayer, 13], fov: 45 }} onPointerMissed={() => onSelect(null)}>
+      <Palette.Provider value={light ? PALETTES.light : PALETTES.dark}>
+      <color attach="background" args={[light ? "#f3f4f6" : "#141414"]} />
       <ambientLight intensity={0.6} />
-      <gridHelper args={[60, 30, "#0f2a33", "#0b1820"]} position={[0, -0.5, 0]} />
+      <gridHelper key={light ? "light" : "dark"} args={light ? [60, 30, "#b9d6db", "#dde6e8"] : [60, 30, "#1d3238", "#222a2d"]} position={[0, -0.5, 0]} />
       {deps.map((e) => {
         const a = pos(e.from)!;
         const b = pos(e.to)!;
@@ -63,6 +86,7 @@ export default function BlockScene({ skeleton, selected, building, warnings, onS
           selected={selected === n.id}
           progress={building.get(n.id)}
           warnings={warnings.get(n.id) ?? 0}
+          lit={highlight.has(n.id)}
           onSelect={() => onSelect(n.id)}
           onDragState={setDragging}
           onDrag={(x, z) => setOverrides((m) => new Map(m).set(n.id, [x, z]))}
@@ -78,6 +102,7 @@ export default function BlockScene({ skeleton, selected, building, warnings, onS
         />
       ))}
       <OrbitControls makeDefault enabled={!dragging} target={[0, topLayer * 0.8, 0]} maxPolarAngle={Math.PI * 0.49} />
+      </Palette.Provider>
     </Canvas>
   );
 }
@@ -88,6 +113,7 @@ interface BlockProps {
   selected: boolean;
   progress?: number;
   warnings: number;
+  lit: boolean;
   onSelect: () => void;
   onDragState: (dragging: boolean) => void;
   onDrag: (x: number, z: number) => void;
@@ -95,12 +121,13 @@ interface BlockProps {
 }
 
 // A glass block: faint fill, state carried by the edge lines (spec 13.1).
-function Block({ node, at, selected, progress, warnings, onSelect, onDragState, onDrag, onDrop }: BlockProps) {
+function Block({ node, at, selected, progress, warnings, lit, onSelect, onDragState, onDrag, onDrop }: BlockProps) {
   const planned = node.status === "planned";
   const partial = node.status === "partial";
   const edges = useMemo(() => new THREE.EdgesGeometry(new THREE.BoxGeometry(...SIZE)), []);
   const drag = useRef<{ plane: THREE.Plane; offset: THREE.Vector3; start: THREE.Vector3; moved: boolean } | null>(null);
   const [hover, setHover] = useState(false);
+  const pal = useContext(Palette);
 
   const opacity = node.provisional ? 0.35 : planned ? 0.6 : partial ? 0.75 : 1;
   const lineWidth = selected ? 2.5 : hover ? 1.8 : 1.2;
@@ -147,18 +174,23 @@ function Block({ node, at, selected, progress, warnings, onSelect, onDragState, 
         onPointerOut={() => setHover(false)}
       >
         <boxGeometry args={SIZE} />
-        <meshBasicMaterial color={LINE} transparent opacity={planned ? 0.015 : selected ? 0.12 : 0.05} depthWrite={false} />
+        <meshBasicMaterial color={pal.line} transparent opacity={planned ? 0.015 : selected ? 0.12 : 0.05} depthWrite={false} />
       </mesh>
       <BlockEdges geometry={edges} dashed={planned} opacity={opacity} width={lineWidth} />
+      {lit && (
+        <group scale={1.06}>
+          <BlockEdges geometry={edges} dashed={false} opacity={1} width={3} color={pal.lit} />
+        </group>
+      )}
       {selected && (
         <mesh scale={1.08}>
           <boxGeometry args={SIZE} />
-          <meshBasicMaterial color={LINE} transparent opacity={0.06} depthWrite={false} side={THREE.BackSide} />
+          <meshBasicMaterial color={pal.line} transparent opacity={0.06} depthWrite={false} side={THREE.BackSide} />
         </mesh>
       )}
       {progress !== undefined && <BuildGlow />}
       <Html center position={[0, SIZE[1] / 2 + 0.35, 0]} style={{ pointerEvents: "none" }} zIndexRange={[10, 0]}>
-        <div className={`label ${planned ? "planned" : ""} ${partial ? "partial" : ""} ${node.provisional ? "provisional" : ""}`}>
+        <div className={`label ${planned ? "planned" : ""} ${partial ? "partial" : ""} ${node.provisional ? "provisional" : ""} ${lit ? "lit" : ""}`}>
           {progress !== undefined && <Ring value={progress} size={18} />}
           {node.name ?? node.id.slice(0, 8)}
           {partial && <span className="tag">部分</span>}
@@ -174,7 +206,8 @@ function Block({ node, at, selected, progress, warnings, onSelect, onDragState, 
   );
 }
 
-function BlockEdges({ geometry, dashed, opacity, width }: { geometry: THREE.EdgesGeometry; dashed: boolean; opacity: number; width: number }) {
+function BlockEdges({ geometry, dashed, opacity, width, color }: { geometry: THREE.EdgesGeometry; dashed: boolean; opacity: number; width: number; color?: THREE.Color }) {
+  const pal = useContext(Palette);
   const points = useMemo(() => {
     const arr = geometry.attributes.position.array as Float32Array;
     const out: [number, number, number][] = [];
@@ -185,7 +218,7 @@ function BlockEdges({ geometry, dashed, opacity, width }: { geometry: THREE.Edge
     <Line
       points={points}
       segments
-      color={LINE}
+      color={color ?? pal.line}
       lineWidth={width}
       transparent
       opacity={opacity}
@@ -198,6 +231,7 @@ function BlockEdges({ geometry, dashed, opacity, width }: { geometry: THREE.Edge
 
 // A pulsing shell around a block under construction.
 function BuildGlow() {
+  const pal = useContext(Palette);
   const inner = useRef<THREE.MeshBasicMaterial>(null);
   const outer = useRef<THREE.MeshBasicMaterial>(null);
   useFrame(({ clock }) => {
@@ -209,11 +243,11 @@ function BuildGlow() {
     <>
       <mesh>
         <boxGeometry args={SIZE} />
-        <meshBasicMaterial ref={inner} color={LINE} transparent depthWrite={false} />
+        <meshBasicMaterial ref={inner} color={pal.line} transparent depthWrite={false} />
       </mesh>
       <mesh scale={1.15}>
         <boxGeometry args={SIZE} />
-        <meshBasicMaterial ref={outer} color={LINE} transparent depthWrite={false} side={THREE.BackSide} />
+        <meshBasicMaterial ref={outer} color={pal.line} transparent depthWrite={false} side={THREE.BackSide} />
       </mesh>
     </>
   );
@@ -221,9 +255,10 @@ function BuildGlow() {
 
 // A dependency line with a slow current flowing toward the block it is built on.
 function Current({ from, to }: { from: [number, number, number]; to: [number, number, number] }) {
+  const pal = useContext(Palette);
   const ref = useRef<any>(null);
   useFrame((_, dt) => {
     if (ref.current) ref.current.material.dashOffset -= dt * 0.6;
   });
-  return <Line ref={ref} points={[from, to]} color={LINE} lineWidth={1} transparent opacity={0.45} dashed dashSize={0.3} gapSize={0.2} />;
+  return <Line ref={ref} points={[from, to]} color={pal.line} lineWidth={1} transparent opacity={0.45} dashed dashSize={0.3} gapSize={0.2} />;
 }

@@ -425,7 +425,7 @@ func (s *Server) newClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.Actor {
-	case events.ActorClaudeCode, events.ActorTealPrint:
+	case events.ActorClaudeCode, events.ActorAgent, events.ActorTealPrint:
 	default:
 		WriteError(w, http.StatusBadRequest, fmt.Errorf("cannot issue a token for actor %q", req.Actor))
 		return

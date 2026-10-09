@@ -31,6 +31,8 @@ var Services = []Service{
 		KeyURL: "https://console.anthropic.com/settings/keys", BillingURL: "https://console.anthropic.com/settings/billing"},
 	{Name: "openrouter", Label: "OpenRouter（一個 key 用多家模型）", Kind: "openai-compatible", BaseURL: "https://openrouter.ai/api/v1",
 		KeyURL: "https://openrouter.ai/settings/keys", BillingURL: "https://openrouter.ai/settings/credits"},
+	{Name: "openai", Label: "OpenAI（官方）", Kind: "openai-compatible", BaseURL: "https://api.openai.com/v1",
+		KeyURL: "https://platform.openai.com/api-keys", BillingURL: "https://platform.openai.com/settings/organization/billing"},
 }
 
 // Presets only list models that support strict JSON-schema output, which planning needs.
@@ -42,6 +44,9 @@ var Presets = []Preset{
 	{ID: "openrouter/gpt-6.1-sol", Label: "GPT-6.1 Sol", Service: "openrouter", Model: "openai/gpt-6.1-sol", Note: "OpenAI"},
 	{ID: "openrouter/gemini-3.8-flash", Label: "Gemini 3.8 Flash", Service: "openrouter", Model: "google/gemini-3.8-flash", Note: "Google，便宜快速"},
 	{ID: "openrouter/deepseek-v4.1-flash", Label: "DeepSeek V4.1 Flash", Service: "openrouter", Model: "deepseek/deepseek-v4.1-flash", Note: "最便宜"},
+	{ID: "openai/gpt-6-astra", Label: "GPT-6 Astra", Service: "openai", Model: "gpt-6-astra", Note: "最強、最貴"},
+	{ID: "openai/gpt-6.1-sol", Label: "GPT-6.1 Sol", Service: "openai", Model: "gpt-6.1-sol", Note: "均衡"},
+	{ID: "openai/gpt-6-luna", Label: "GPT-6 Luna", Service: "openai", Model: "gpt-6-luna", Note: "快速、便宜"},
 }
 
 // ErrNeedKey means a preset was chosen but its service has no key yet.
@@ -125,4 +130,46 @@ func HTTPFailure(status int, message string) error {
 
 func containsFold(s, sub string) bool {
 	return strings.Contains(strings.ToLower(s), sub)
+}
+
+// Price is a model's price in US dollars per million tokens.
+type Price struct {
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheRead  float64 `json:"cacheRead"`
+	CacheWrite float64 `json:"cacheWrite"`
+}
+
+// Prices are the presets' prices (Anthropic's price list; OpenRouter's public
+// list for the others, where a cache read is counted at the input price).
+var Prices = map[string]Price{
+	"claude-opus-5-5":              {Input: 4, Output: 20, CacheRead: 0.20, CacheWrite: 5},
+	"claude-sonnet-5-5":            {Input: 2, Output: 10, CacheRead: 0.20, CacheWrite: 2.5},
+	"claude-fable-5-1":             {Input: 10, Output: 50, CacheRead: 0.25, CacheWrite: 12.5},
+	"anthropic/claude-opus-5.5":    {Input: 4, Output: 20, CacheRead: 0.20, CacheWrite: 5},
+	"openai/gpt-6.1-sol":           {Input: 2, Output: 10, CacheRead: 2, CacheWrite: 2},
+	"google/gemini-3.8-flash":      {Input: 0.75, Output: 3.75, CacheRead: 0.75, CacheWrite: 0.75},
+	"deepseek/deepseek-v4.1-flash": {Input: 0.05, Output: 1.20, CacheRead: 0.05, CacheWrite: 0.05},
+	"gpt-6-astra":                  {Input: 10, Output: 50, CacheRead: 10, CacheWrite: 10},
+	"gpt-6.1-sol":                  {Input: 2, Output: 10, CacheRead: 2, CacheWrite: 2},
+	"gpt-6-luna":                   {Input: 0.10, Output: 0.50, CacheRead: 0.10, CacheWrite: 0.10},
+}
+
+// Cost estimates a call's price in dollars; known reports whether the model has a price.
+func Cost(model string, u Usage) (dollars float64, known bool) {
+	p, ok := Prices[model]
+	if !ok {
+		// Responses name dated versions (claude-opus-5-5-2026…): match the start.
+		for id, price := range Prices {
+			if strings.HasPrefix(model, id) {
+				p, ok = price, true
+			}
+		}
+	}
+	if !ok {
+		return 0, false
+	}
+	m := 1e6
+	return float64(u.InputTokens)*p.Input/m + float64(u.OutputTokens)*p.Output/m +
+		float64(u.CacheRead)*p.CacheRead/m + float64(u.CacheWrite)*p.CacheWrite/m, true
 }
