@@ -6,7 +6,9 @@ import MemoryPanel from "./MemoryPanel";
 import ProjectPanel from "./ProjectPanel";
 import { issuesByBlock } from "./ResolveBox";
 import SessionView from "./SessionView";
+import AskLevel from "./workbench/AskLevel";
 import BlockEditor from "./workbench/BlockEditor";
+import BlockChat from "./workbench/BlockChat";
 import DocEditor from "./workbench/DocEditor";
 import Explorer from "./workbench/Explorer";
 import CommandPalette, { Command, PaletteMode, QuickItem } from "./workbench/CommandPalette";
@@ -371,6 +373,24 @@ export default function App() {
       .catch(() => setBatches([]));
   }, [lineView, batchUnit, client, version]);
   const mismatched = useMemo(() => skeleton?.nodes.filter((n) => n.docMismatch) ?? [], [skeleton]);
+  // Focus (spec 5.4): the blocks just built and the ones you pointed at; temporary.
+  const [focus, setFocus] = useState<string[]>([]);
+  useEffect(() => {
+    if (!client) return setFocus([]);
+    client
+      .focus()
+      .then(setFocus)
+      .catch(() => setFocus([]));
+  }, [client, flow, version]);
+  const focused = useMemo(() => {
+    const parent = new Map(skeleton?.nodes.map((n) => [n.id, n.parent]) ?? []);
+    const out = new Set<string>();
+    for (let id of focus) {
+      out.add(id);
+      for (let i = 0; i < 32 && parent.get(id); i++) out.add((id = parent.get(id)!));
+    }
+    return out;
+  }, [focus, skeleton]);
   const openInScene = (id: string) => setOpenPath((p) => (p.length < MAX_OPEN && !p.includes(id) ? [...p, id] : p));
   const closeInScene = () => setOpenPath((p) => p.slice(0, -1));
   const issueCounts = useMemo(() => new Map([...issues.entries()].map(([id, f]) => [id, Math.max(1, f.length)])), [issues]);
@@ -379,7 +399,7 @@ export default function App() {
   useEffect(() => {
     if (!skeleton) return;
     const ids = new Set(skeleton.nodes.map((n) => n.id));
-    setLayout((l) => G.retain(l, (t) => t.kind !== "block" || ids.has(t.id)));
+    setLayout((l) => G.retain(l, (t) => (t.kind !== "block" && t.kind !== "chat") || ids.has(t.id)));
   }, [skeleton]);
 
   const sendRequest = async (text: string, scope?: string[]) => {
@@ -567,6 +587,10 @@ export default function App() {
       }
       case "doc":
         return { icon: <IconSettingsFile size={14} />, title: docNames.get(t.id) ?? "工作文檔" };
+      case "chat": {
+        const n = skeleton?.nodes.find((x) => x.id === t.id);
+        return { icon: <IconChat size={14} />, title: `積木對話：${n?.name ?? "積木"}` };
+      }
     }
   };
 
@@ -644,6 +668,8 @@ export default function App() {
               onHighlight={setHighlight}
               onSelectBlock={openBlock}
               onBuild={buildBlock}
+              onOpenDoc={(doc) => openTab({ kind: "doc", id: doc })}
+              onOpenChat={() => openTab({ kind: "chat", id: tab.id })}
               onOpenWork={() => {
                 setActivity("work");
                 setSidebar(true);
@@ -652,6 +678,25 @@ export default function App() {
             />
           </div>
         ) : null;
+      case "chat": {
+        const n = skeleton?.nodes.find((x) => x.id === tab.id);
+        return client ? (
+          <BlockChat
+            key={tab.id}
+            blockId={tab.id}
+            name={n?.name ?? tab.id}
+            client={client}
+            flow={flow}
+            version={version}
+            onOpenSession={(id) => openTab({ kind: "session", id })}
+            onOpenWork={() => {
+              setActivity("work");
+              setSidebar(true);
+              loadFlow().catch(() => {});
+            }}
+          />
+        ) : null;
+      }
       case "doc":
         return client ? (
           <div className="editor-page wide" key={tab.id}>
@@ -741,6 +786,7 @@ export default function App() {
             issues={issues}
             building={building}
             activeBlock={selected}
+            focused={focused}
             onOpen={openBlock}
             onHighlight={setHighlight}
             onBuildBlueprint={buildBlueprint}
@@ -813,6 +859,7 @@ export default function App() {
         <span className="title-mark" title="TealPrint">
           <IconCube size={16} />
         </span>
+        {client && <AskLevel client={client} version={flow} onOpenSettings={() => showActivity("memory")} />}
         <span className="title-menu">
           <button onClick={() => setPalette({ mode: { kind: "quick", prefix: "" }, items: projectItems })}>專案</button>
           <button onClick={() => setPalette({ mode: { kind: "quick", prefix: "> 檢視" } })}>檢視</button>
@@ -1002,6 +1049,7 @@ export default function App() {
                               onOpen={openInScene}
                               lineView={lineView}
                               batch={batches.find((b) => b.id === batchId)?.blocks}
+                              focus={focus}
                             />
                           </Suspense>
                           {openPath.length === 0 && (

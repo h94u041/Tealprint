@@ -1716,3 +1716,277 @@ kbd {
   color: #ff9f6b;
   border-color: #ff9f6b;
 }
+
+/* Rolling back one block */
+.rollback ul.rollback-marks {
+  list-style: none;
+  margin: 6px 0;
+  padding: 0;
+  font-size: 12px;
+}
+.rollback ul.rollback-marks li {
+  padding: 2px 0;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.rollback ul.rollback-marks li.kept {
+  opacity: 0.55;
+}
+.rollback .op {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid var(--line-dim);
+  color: var(--muted);
+}
+.rollback label.check {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  margin: 4px 0;
+}
+.rollback .row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.rollback button {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--line-dim);
+  border-radius: 2px;
+  padding: 3px 12px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+.rollback button.danger {
+  border-color: var(--c-del);
+  color: var(--c-del);
+}
+.rollback button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* 提問程度: four small circles at the top left (E10). */
+.ask-level {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.ask-level > button {
+  display: flex;
+  gap: 3px;
+  align-items: center;
+  background: transparent;
+  border: 0;
+  padding: 5px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.ask-level > button:hover,
+.ask-level > button.on {
+  background: var(--vsc-hover);
+}
+.ask-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--vsc-muted);
+  display: inline-block;
+}
+.ask-dot.filled {
+  background: var(--teal);
+  border-color: var(--teal);
+}
+.ask-menu {
+  position: absolute;
+  top: 30px;
+  left: 0;
+  z-index: 50;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  background: var(--vsc-widget);
+  border: 1px solid var(--vsc-border);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px var(--vsc-shadow);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  -webkit-app-region: no-drag;
+  --wails-draggable: no-drag;
+}
+.ask-menu-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--vsc-muted);
+  padding: 2px 6px 4px;
+}
+.ask-menu > button {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 8px;
+  align-items: center;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--vsc-fg);
+  padding: 5px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.ask-menu > button:hover:not(:disabled) {
+  background: var(--vsc-hover);
+}
+.ask-menu > button.current {
+  background: var(--vsc-selected);
+}
+.ask-menu > button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.ask-dots {
+  display: flex;
+  gap: 2px;
+}
+.ask-dots .ask-dot {
+  width: 6px;
+  height: 6px;
+}
+.ask-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ask-text {
+  color: var(--vsc-muted);
+}
+.ask-learned {
+  font-size: 12px;
+  padding: 4px 6px;
+  color: var(--teal);
+}
+.ask-menu .hint {
+  padding: 2px 6px;
+  font-size: 11px;
+}
+.ask-menu > button.ask-more {
+  display: block;
+  color: var(--vsc-link);
+  border-top: 1px solid var(--vsc-border);
+  border-radius: 0;
+  margin-top: 4px;
+  padding-top: 7px;
+}
+
+/* 比對文檔 (E4/E8). */
+.doc-compare .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.doc-sources {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  font-size: 13px;
+}
+.doc-sources li {
+  padding: 3px 0;
+}
+.doc-kind {
+  font-size: 11px;
+  color: var(--vsc-muted);
+  border: 1px solid var(--vsc-border);
+  border-radius: 3px;
+  padding: 0 4px;
+  margin-right: 6px;
+}
+.doc-excerpt {
+  white-space: pre-wrap;
+  font-family: var(--vsc-mono);
+  font-size: 12px;
+  background: var(--vsc-input);
+  border: 1px solid var(--vsc-border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin: 4px 0;
+  max-height: 240px;
+  overflow: auto;
+}
+.doc-check {
+  border-left: 3px solid var(--vsc-ok);
+  padding: 6px 10px;
+  font-size: 13px;
+  background: var(--vsc-widget);
+}
+.doc-check.bad {
+  border-left-color: var(--vsc-warning);
+}
+.doc-check ul {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+/* Focus (spec 5.4): a faint glow, nothing more. */
+.label.focus {
+  text-shadow:
+    0 0 6px color-mix(in srgb, var(--teal) 60%, transparent),
+    0 0 14px color-mix(in srgb, var(--teal) 45%, transparent);
+}
+.tree-row.focus .tree-label {
+  text-shadow: 0 0 8px color-mix(in srgb, var(--teal) 55%, transparent);
+}
+.tree-row.focus {
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--teal) 45%, transparent);
+}
+
+/* 積木對話 (E9). */
+.be-chat {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.block-chat .chat-text {
+  white-space: pre-wrap;
+}
+.msg.chat-proposal {
+  max-width: 92%;
+  border: 1px dashed var(--teal);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.msg.chat-proposal .bubble {
+  white-space: pre-wrap;
+  margin: 2px 0 6px;
+}
+.msg.chat-proposal .row,
+.block-chat .session-input .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.block-chat .session-input {
+  padding: 8px 16px 12px;
+  border-top: 1px solid var(--vsc-border);
+}
+.block-chat .session-input textarea {
+  flex: 1;
+  min-width: 0;
+  resize: vertical;
+  background: var(--vsc-input);
+  color: var(--vsc-fg);
+  border: 1px solid var(--vsc-input-border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font: inherit;
+}

@@ -151,6 +151,11 @@ type Point struct {
 	Default   Level  `json:"default"`
 	Effect    Level  `json:"effective"`
 	Tightened string `json:"tightened,omitempty"` // why the effective level is stricter
+	// Adjustable: the level here is what the flow reads, so you (and the
+	// answers you give) can move it. Other points are decided elsewhere;
+	// Governed says where.
+	Adjustable bool   `json:"adjustable,omitempty"`
+	Governed   string `json:"governed,omitempty"`
 }
 
 // SafetyNet says which safety features exist; missing ones tighten the policy.
@@ -158,21 +163,23 @@ type SafetyNet struct {
 	BlockRollback bool // spec 8
 }
 
+const notWired = "還沒接上提問程度（積木圖上的虛線）"
+
 var defaults = []Point{
-	{Key: "changeset", Name: "ChangeSet（施工前）", Default: IfMajor},
-	{Key: "result", Name: "施工結果", Default: IfMajor},
-	{Key: "out_of_scope", Name: "越界修改", Default: Notify},
-	{Key: "external", Name: "外部修改的歸屬", Default: Always},
+	{Key: "changeset", Name: "ChangeSet（施工前）", Default: IfMajor, Adjustable: true},
+	{Key: "result", Name: "施工結果", Default: IfMajor, Adjustable: true},
+	{Key: "out_of_scope", Name: "越界修改", Default: Notify, Governed: "施工超出界線時先問你；你的回答依情況種類學習"},
+	{Key: "external", Name: "外部修改的歸屬", Default: Always, Governed: "施工前每個積木問一題；你的回答依情況種類學習"},
 	{Key: "rollback", Name: "回滾（含依賴範圍）", Default: AlwaysLocked},
 	{Key: "remove_shared", Name: "移除含共用改動的積木", Default: AlwaysLocked},
 	{Key: "focus", Name: "會影響 Focus 或手動設定的改動", Default: AlwaysLocked},
-	{Key: "ai_note", Name: "AI 筆記晉升", Default: Never},
-	{Key: "fact", Name: "工程事實晉升", Default: IfMajor},
-	{Key: "schedule", Name: "排程判斷（平行化）", Default: Notify},
-	{Key: "commands", Name: "施工者執行指令（依專案的施工者權限：危險的一律拒絕，安裝、網路、不認得的指令問你）", Default: IfMajor},
-	{Key: "retry", Name: "實作錯誤自動重試", Default: Notify},
-	{Key: "background", Name: "背景工作（常駐時）", Default: Always},
-	{Key: "migration", Name: "匯入、版本遷移、穩定版升級", Default: Always},
+	{Key: "ai_note", Name: "AI 筆記晉升", Default: Never, Governed: notWired},
+	{Key: "fact", Name: "工程事實晉升", Default: IfMajor, Governed: notWired},
+	{Key: "schedule", Name: "排程判斷（平行化）", Default: Notify, Governed: notWired},
+	{Key: "commands", Name: "施工者執行指令", Default: IfMajor, Governed: "依專案設定的施工者權限：危險的一律拒絕，安裝、網路、不認得的指令問你"},
+	{Key: "retry", Name: "實作錯誤自動重試", Default: Notify, Governed: notWired},
+	{Key: "background", Name: "背景工作（常駐時）", Default: Always, Governed: notWired},
+	{Key: "migration", Name: "匯入、版本遷移、穩定版升級", Default: Always, Governed: notWired},
 }
 
 // Points returns every confirmation point with its effective level.

@@ -77,6 +77,7 @@ func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 		NoTests     *bool     `json:"noTests"`
 		Ignore      *[]string `json:"ignore"`
 		HandLevel   *string   `json:"handLevel"`
+		Builder     *string   `json:"builder"`
 		// AllowedCommands replaces the list (to take commands back).
 		AllowedCommands *[]string `json:"allowedCommands"`
 	}
@@ -114,6 +115,12 @@ func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.AllowedCommands != nil {
 			p.AllowedCommands = *req.AllowedCommands
+		}
+		if req.Builder != nil {
+			if *req.Builder != "" && *req.Builder != project.BuilderClaudeCode {
+				return errors.New("施工者只能是內建施工者（空白）或 claude-code")
+			}
+			p.Builder = *req.Builder
 		}
 		if req.Ignore != nil {
 			p.Ignore = nil

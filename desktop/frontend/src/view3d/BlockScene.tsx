@@ -53,6 +53,8 @@ interface Props {
   lineView?: LineView;
   /** The blocks of the batch shown (any level; drawn at the level in view). */
   batch?: string[];
+  /** The blocks in Focus (spec 5.4): a faint glow on them and on what contains them. */
+  focus?: string[];
 }
 
 export type LineView = "deps" | "batch" | "docs";
@@ -71,7 +73,7 @@ export interface Inside {
   openable: Set<string>;
 }
 
-export default function BlockScene({ skeleton, selected, building, warnings, highlight, paused, onSelect, onMove, openPath = [], inside = null, issueCounts, onOpen, lineView = "deps", batch }: Props) {
+export default function BlockScene({ skeleton, selected, building, warnings, highlight, paused, onSelect, onMove, openPath = [], inside = null, issueCounts, onOpen, lineView = "deps", batch, focus }: Props) {
   const base = useMemo(() => layout(skeleton), [skeleton]);
   // Lines other than dependencies change who sits where: a batch's blocks move
   // closer and onto one plane (spec 13.1).
@@ -80,6 +82,15 @@ export default function BlockScene({ skeleton, selected, building, warnings, hig
     for (let i = 0; i < 32 && parentOf.get(id); i++) id = parentOf.get(id)!;
     return id;
   };
+  // Focus glows on the block and on every block that contains it, so it shows at any level.
+  const focused = useMemo(() => {
+    const out = new Set<string>();
+    for (let id of focus ?? []) {
+      out.add(id);
+      for (let i = 0; i < 32 && parentOf.get(id); i++) out.add((id = parentOf.get(id)!));
+    }
+    return out;
+  }, [focus, parentOf]);
   const batchAreas = useMemo(() => new Set(lineView === "batch" ? (batch ?? []).map(areaOf) : []), [lineView, batch, parentOf]);
   const mismatchAreas = useMemo(
     () => new Set(lineView === "docs" ? skeleton.nodes.filter((n) => n.docMismatch).map((n) => areaOf(n.id)) : []),
@@ -162,6 +173,7 @@ export default function BlockScene({ skeleton, selected, building, warnings, hig
           at={room.at}
           selected={selected}
           highlight={highlight}
+          focused={focused}
           issueCounts={issueCounts}
           onSelect={onSelect}
           onOpen={onOpen}
@@ -185,6 +197,7 @@ export default function BlockScene({ skeleton, selected, building, warnings, hig
           progress={building.get(n.id)}
           warnings={warnings.get(n.id) ?? 0}
           lit={highlight.has(n.id)}
+          focus={!opened && focused.has(n.id)}
           onSelect={() => onSelect(n.id)}
           onDragState={setDragging}
           onDrag={(x, z) => setOverrides((m) => new Map(m).set(n.id, [x, z]))}
@@ -221,6 +234,8 @@ interface BlockProps {
   progress?: number;
   warnings: number;
   lit: boolean;
+  /** In Focus: a faint glow (spec 5.4). */
+  focus?: boolean;
   onSelect: () => void;
   onDragState: (dragging: boolean) => void;
   onDrag: (x: number, z: number) => void;
@@ -228,7 +243,7 @@ interface BlockProps {
 }
 
 // A glass block: faint fill, state carried by the edge lines (spec 13.1).
-function Block({ node, at, selected, progress, warnings, lit, onSelect, onDragState, onDrag, onDrop, faded, onOpen, scale = 1, ghost, tag }: BlockProps) {
+function Block({ node, at, selected, progress, warnings, lit, focus, onSelect, onDragState, onDrag, onDrop, faded, onOpen, scale = 1, ghost, tag }: BlockProps) {
   const planned = node.status === "planned";
   const partial = node.status === "partial";
   const edges = useMemo(() => new THREE.EdgesGeometry(new THREE.BoxGeometry(...SIZE)), []);
@@ -301,9 +316,10 @@ function Block({ node, at, selected, progress, warnings, lit, onSelect, onDragSt
           <meshBasicMaterial color={pal.line} transparent opacity={0.06} depthWrite={false} side={THREE.BackSide} />
         </mesh>
       )}
+      {focus && <FocusGlow />}
       {progress !== undefined && <BuildGlow />}
       <Html center position={[0, SIZE[1] / 2 + 0.35, 0]} style={{ pointerEvents: "none" }} zIndexRange={[10, 0]}>
-        <div className={`label ${planned ? "planned" : ""} ${partial ? "partial" : ""} ${node.provisional ? "provisional" : ""} ${lit ? "lit" : ""} ${faded ? "faded" : ""} ${ghost ? "ghost" : ""}`}>
+        <div className={`label ${planned ? "planned" : ""} ${partial ? "partial" : ""} ${node.provisional ? "provisional" : ""} ${lit ? "lit" : ""} ${focus ? "focus" : ""} ${faded ? "faded" : ""} ${ghost ? "ghost" : ""}`}>
           {progress !== undefined && <Ring value={progress} size={18} />}
           {node.name ?? node.id.slice(0, 8)}
           {partial && <span className="tag">部分</span>}
@@ -317,6 +333,23 @@ function Block({ node, at, selected, progress, warnings, lit, onSelect, onDragSt
         </div>
       </Html>
     </group>
+  );
+}
+
+// Focus: a faint, still halo around the block (the user asked for 淡淡的).
+function FocusGlow() {
+  const pal = useContext(Palette);
+  return (
+    <>
+      <mesh scale={1.12}>
+        <boxGeometry args={SIZE} />
+        <meshBasicMaterial color={pal.line} transparent opacity={0.07} depthWrite={false} side={THREE.BackSide} blending={THREE.AdditiveBlending} />
+      </mesh>
+      <mesh scale={1.24}>
+        <boxGeometry args={SIZE} />
+        <meshBasicMaterial color={pal.line} transparent opacity={0.035} depthWrite={false} side={THREE.BackSide} blending={THREE.AdditiveBlending} />
+      </mesh>
+    </>
   );
 }
 
@@ -415,6 +448,7 @@ function InsideBlocks(props: {
   at: Placed;
   selected: string | null;
   highlight: Set<string>;
+  focused: Set<string>;
   issueCounts?: Map<string, number>;
   onSelect: (id: string | null) => void;
   onOpen?: (id: string) => void;
@@ -446,6 +480,7 @@ function InsideBlocks(props: {
           selected={props.selected === n.id}
           warnings={props.issueCounts?.get(n.id) ?? 0}
           lit={props.highlight.has(n.id)}
+          focus={props.focused.has(n.id)}
           onSelect={() => props.onSelect(n.id)}
           onOpen={props.onOpen && inside.openable.has(n.id) ? () => props.onOpen!(n.id) : undefined}
           onDragState={() => {}}

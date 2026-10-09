@@ -1,6 +1,29 @@
 // The single client the UI uses to reach the core (spec 3.4: transport changes
 // stay inside this file). Everything goes through the /v1 HTTP API.
 
+export interface RollbackMark {
+  seq: number;
+  label: string;
+  op: string;
+  path?: string;
+  blocks: string[];
+  shared: boolean;
+  automatic: boolean;
+}
+
+export interface RollbackPlan {
+  block: string;
+  name: string;
+  marks: RollbackMark[];
+  batchMarks: RollbackMark[];
+  dependents: string[];
+}
+
+export interface RollbackResult {
+  reverted: number;
+  conflicts: { seq: number; label: string; path?: string; reason: string }[];
+}
+
 /** Blocks built from the same words of the user (spec 13.1). */
 export interface Batch {
   id: string;
@@ -14,7 +37,7 @@ export interface Batch {
 export interface DocView {
   id: string;
   name: string;
-  kind: "project" | "request";
+  kind: "project" | "request" | "block";
   path: string;
   status: "asking" | "writing" | "written" | "failed";
   version: number;
@@ -197,7 +220,7 @@ export interface Readiness {
 }
 
 export interface ProjectSetup {
-  project: ProjectInfo & { testCommand?: string; noTests?: boolean; ignore?: string[]; handLevel?: string; allowedCommands?: string[] };
+  project: ProjectInfo & { testCommand?: string; noTests?: boolean; ignore?: string[]; handLevel?: string; allowedCommands?: string[]; builder?: string };
   readiness: Readiness;
   tests: string[];
 }
@@ -208,6 +231,61 @@ export interface PolicyPoint {
   default: string;
   effective: string;
   tightened?: string;
+  /** The flow reads this level: you and your answers can move it. */
+  adjustable?: boolean;
+  /** Otherwise: what decides it. */
+  governed?: string;
+}
+
+/** One message of a block conversation (積木對話). */
+export interface ChatMessage {
+  seq: number;
+  role: "user" | "assistant" | "proposal" | "sent" | "error";
+  text: string;
+  /** A proposal to build right away (the click approves). */
+  build?: boolean;
+  /** The request a sent proposal became. */
+  request?: string;
+  proposal?: number;
+  at: string;
+}
+
+/** A piece of document a 比對文檔 reads. */
+export interface DocSource {
+  document?: string;
+  name: string;
+  path: string;
+  kind: "block" | "request" | "project-section";
+  excerpt?: string;
+}
+
+/** The result of 比對文檔, kept on the block. */
+export interface DocCheck {
+  at: string;
+  conforms: boolean;
+  summary: string;
+  mismatches: { text: string; source: string }[];
+  sources: DocSource[];
+  blockDoc?: string;
+  wrote?: boolean;
+}
+
+/** One change of a confirmation point's level: by you, or learned from your answers. */
+export interface PolicyChange {
+  seq: number;
+  point: string;
+  level: string;
+  by: "user" | "memory";
+  reason: string;
+  at: string;
+}
+
+export interface PolicyState {
+  points: PolicyPoint[];
+  changes: PolicyChange[];
+  majorBlockCount: number;
+  feedbackThreshold: number;
+  relaxAfter: number;
 }
 
 export interface Version {
@@ -514,6 +592,7 @@ export class CoreClient {
     noTests?: boolean;
     ignore?: string[];
     handLevel?: string;
+    builder?: string;
     allowedCommands?: string[];
   }) {
     return this.send<ProjectSetup>("PATCH", "", patch);
@@ -596,6 +675,16 @@ export class CoreClient {
     return this.post<{ request: string }>("/requests", { text, ...(scope?.length ? { scope } : {}), ...(images?.length ? { images } : {}) });
   }
 
+  /** What rolling a block back involves (spec 8). */
+  rollbackPlan(blockId: string) {
+    return this.get<RollbackPlan>(`/blocks/${encodeURIComponent(blockId)}/rollback`);
+  }
+
+  /** Rolls a block back: directly (segment by segment) or handed to the AI. */
+  rollback(blockId: string, r: { mode: "direct" | "ai"; shared: boolean; batch: boolean }) {
+    return this.post<RollbackResult | { request: string }>(`/blocks/${encodeURIComponent(blockId)}/rollback`, r);
+  }
+
   /** Same-batch lines: blocks built from the same words, by request or by message. */
   batches(unit: "request" | "message") {
     return this.get<Batch[]>(`/batches?unit=${unit}`);
@@ -604,6 +693,34 @@ export class CoreClient {
   /** Marks a feature as not conforming to the working document (reason), or conforming (""). */
   setConformance(blockId: string, reason: string) {
     return this.send<{ ok: boolean }>("PUT", `/blocks/${encodeURIComponent(blockId)}/conformance`, { reason });
+  }
+
+  /** A block's conversation and whether a turn is running. */
+  chat(blockId: string, signal?: AbortSignal) {
+    return this.get<{ messages: ChatMessage[]; busy: boolean }>(`/blocks/${encodeURIComponent(blockId)}/chat`, signal);
+  }
+
+  chatSay(blockId: string, text: string) {
+    return this.post<{ ok: boolean }>(`/blocks/${encodeURIComponent(blockId)}/chat`, { text });
+  }
+
+  chatStop(blockId: string) {
+    return this.post<{ ok: boolean }>(`/blocks/${encodeURIComponent(blockId)}/chat/stop`, {});
+  }
+
+  /** Sends a proposal from the conversation: a request locked to the block. */
+  chatSend(blockId: string, seq: number) {
+    return this.post<{ request: string }>(`/blocks/${encodeURIComponent(blockId)}/chat/${seq}/send`, {});
+  }
+
+  /** The documents 比對文檔 reads for a block, and its last comparison. */
+  blockDocs(blockId: string, signal?: AbortSignal) {
+    return this.get<{ sources: DocSource[]; check?: DocCheck }>(`/blocks/${encodeURIComponent(blockId)}/docs`, signal);
+  }
+
+  /** 比對文檔: one model call; the result and a provisional 不符文檔 mark land on the block. */
+  compareDoc(blockId: string) {
+    return this.post<DocCheck>(`/blocks/${encodeURIComponent(blockId)}/compare-doc`, {});
   }
 
   /** Working documents (spec 7): the project document and request documents. */
@@ -718,7 +835,20 @@ export class CoreClient {
   }
 
   policy() {
-    return this.get<{ points: PolicyPoint[]; majorBlockCount: number; feedbackThreshold: number }>("/policy");
+    return this.get<PolicyState>("/policy");
+  }
+
+  setPolicy(point: string, level: string) {
+    return this.send<PolicyState>("PUT", `/policy/${point}`, { level });
+  }
+
+  resetPolicy(point: string) {
+    return this.post<PolicyState>(`/policy/${point}/reset`);
+  }
+
+  /** The blocks in Focus now (spec 5.4): the last constructions and the blocks you pointed at. */
+  focus() {
+    return this.get<string[]>("/focus");
   }
 
   async actions(changeSet: string) {

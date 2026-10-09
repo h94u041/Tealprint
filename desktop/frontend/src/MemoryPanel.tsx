@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { CoreClient, MemoryItem, PolicyPoint, Skeleton } from "./api/client";
+import type { CoreClient, MemoryItem, PolicyState, Skeleton } from "./api/client";
+import { LEVELS } from "./workbench/AskLevel";
 
 // Engineering memory (spec 6): what you state is long-term right away; what
 // the AI notes is pending until it earns positive feedback.
@@ -25,15 +26,25 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
   const [text, setText] = useState("");
   const [attach, setAttach] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [points, setPoints] = useState<PolicyPoint[]>([]);
+  const [policy, setPolicy] = useState<PolicyState | null>(null);
+  const [policyErr, setPolicyErr] = useState<string | null>(null);
+  const points = policy?.points ?? [];
 
   useEffect(() => {
     client.memory().then(setItems).catch((e) => setError(String(e)));
   }, [client, version]);
 
   useEffect(() => {
-    client.policy().then((p) => setPoints(p.points)).catch(() => {});
-  }, [client]);
+    client.policy().then(setPolicy).catch(() => {});
+  }, [client, version]);
+
+  const changePolicy = (run: () => Promise<PolicyState>) => {
+    setPolicyErr(null);
+    run()
+      .then(setPolicy)
+      .catch((e) => setPolicyErr(String(e)));
+  };
+  const pointName = new Map(points.map((p) => [p.key, p.name]));
 
   const names = new Map(skeleton?.nodes.map((n) => [n.id, n.name ?? n.id]) ?? []);
   const selectedName = selected ? names.get(selected) : null;
@@ -106,16 +117,57 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
       )}
       {points.length > 0 && (
         <>
-          <h3>什麼時候會問你</h3>
+          <h3>確認點：什麼時候會問你</h3>
+          <div className="hint">
+            你可以手動調整；你的回答也會調整它：連續 {policy?.relaxAfter ?? 3} 次直接同意放寬一級（最多到事後提示），拒絕或撤回收緊一級。標著「固定」的一定每次問。
+          </div>
           <ul className="policy">
-            {points.map((p) => (
-              <li key={p.key}>
-                {p.name}
-                <span className="state">{LEVEL[p.effective] ?? p.effective}</span>
-                {p.tightened && <div className="hint">{p.tightened}</div>}
-              </li>
-            ))}
+            {points.map((p) => {
+              const locked = p.default === "always_fixed";
+              return (
+                <li key={p.key}>
+                  <div className="policy-row">
+                    <span>{p.name}</span>
+                    {locked ? (
+                      <span className="state">每次問（固定）</span>
+                    ) : !p.adjustable ? (
+                      <span className="state">{LEVEL[p.effective] ?? p.effective}</span>
+                    ) : (
+                      <select value={p.effective} disabled={!!p.tightened} onChange={(e) => changePolicy(() => client.setPolicy(p.key, e.target.value))}>
+                        {LEVELS.map((l) => (
+                          <option key={l.key} value={l.key}>
+                            {l.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {p.adjustable && p.effective !== p.default && !p.tightened && (
+                      <button className="link" title={`恢復預設：${LEVEL[p.default] ?? p.default}`} onClick={() => changePolicy(() => client.resetPolicy(p.key))}>
+                        恢復
+                      </button>
+                    )}
+                  </div>
+                  {p.tightened && <div className="hint">{p.tightened}</div>}
+                  {!locked && !p.adjustable && p.governed && <div className="hint">{p.governed}</div>}
+                </li>
+              );
+            })}
           </ul>
+          {policyErr && <div className="error-text">{policyErr}</div>}
+          <h3>學習紀錄</h3>
+          {policy && policy.changes.length === 0 ? (
+            <div className="hint">還沒有調整過。</div>
+          ) : (
+            <ul className="policy-history">
+              {policy?.changes.map((c) => (
+                <li key={c.seq}>
+                  <span className={`who ${c.by}`}>{c.by === "memory" ? "學到" : "你"}</span>
+                  {pointName.get(c.point) ?? c.point} → {LEVEL[c.level] ?? c.level}
+                  <span className="hint">（{c.reason}，{new Date(c.at).toLocaleString()}）</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </>
       )}
     </div>

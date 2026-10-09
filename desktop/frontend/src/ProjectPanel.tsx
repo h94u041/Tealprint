@@ -211,6 +211,18 @@ export default function ProjectPanel(props: {
       <h3>設定</h3>
       <div className="form">
         <label>
+          施工者
+          <select value={project.builder ?? ""} disabled={busy} onChange={(e) => act(() => client.updateProject({ builder: e.target.value }))}>
+            <option value="">內建施工者（用你設定的模型）</option>
+            <option value="claude-code">Claude Code（每個動作都經過 TealPrint 的規則）</option>
+          </select>
+        </label>
+        {project.builder === "claude-code" && (
+          <div className="hint">
+            Claude Code 的每個工具動作都先交給 TealPrint 判定（照上面「施工者的手」的權限），只能動專案裡的檔案，每個改動都要標記才能結束；用的是 Claude Code 自己的帳號或訂閱。
+          </div>
+        )}
+        <label>
           名稱
           <input value={name} onChange={(e) => setName(e.target.value)} />
         </label>

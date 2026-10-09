@@ -198,6 +198,10 @@ func Plan(g *graph.Graph) []engine.Command {
 func changedAttrs(have, want map[string]any) map[string]any {
 	diff := map[string]any{}
 	for _, k := range managedAttrs {
+		// Once a block was compared (比對文檔), its 不符文檔 mark is the comparison's.
+		if _, compared := have["docCheck"]; compared && k == "docMismatch" {
+			continue
+		}
 		w, inWant := want[k]
 		h, inHave := have[k]
 		switch {

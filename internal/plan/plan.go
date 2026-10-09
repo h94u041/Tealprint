@@ -61,11 +61,13 @@ type Proposal struct {
 
 // Item is a change to one existing block.
 type Item struct {
-	Block        string `json:"block"` // B-code from the model, block id after validation
-	Name         string `json:"name,omitempty"`
-	Degree       string `json:"degree"`
-	Summary      string `json:"summary"`
-	TargetStatus string `json:"targetStatus"`
+	Block   string `json:"block"` // B-code from the model, block id after validation
+	Name    string `json:"name,omitempty"`
+	Degree  string `json:"degree"`
+	Summary string `json:"summary"`
+	// TargetStatus is no longer asked of the model (statuses are derived);
+	// kept so older proposals still read.
+	TargetStatus string `json:"targetStatus,omitempty"`
 	// Outside is a block beyond the request's locked scope (a simple warning).
 	Outside bool `json:"outside,omitempty"`
 	// Minor is the planner's judgment that a change outside the locked scope
@@ -116,11 +118,10 @@ var Schema = func() map[string]any {
 		"risk": enum("low", "medium", "high"),
 		"items": arr(obj(map[string]any{
 			"block": str, "degree": enum("small", "notable", "major"), "summary": str,
-			"targetStatus": enum("unchanged", "partial", "constructed"), "minor": str,
+			"minor": str,
 		})),
 		"newBlocks": arr(obj(map[string]any{
 			"ref": str, "name": str, "description": str, "parent": str, "files": strs,
-			"status": enum("planned", "constructed"),
 		})),
 		"newDependencies": arr(obj(map[string]any{"from": str, "to": str})),
 		"doneWhen":        strs,
@@ -139,9 +140,8 @@ const system = `你是 TealPrint 的規劃者。TealPrint 是一個 AI 工程 ha
 - files：新積木對應的程式碼，只能用「檔案清單」或積木清單裡出現的路徑，或這些路徑所在的資料夾。
   檔案很多時用資料夾對應（例如 src/combat），不要逐一列檔案；清單裡寫成「資料夾/（N 個檔案）」的是整個資料夾。
   一個檔案只能屬於一個積木：同一個資料夾裡的檔案分屬不同功能時，才列個別檔案。
-- status：新積木對應的程式碼已經存在就填 constructed，否則填 planned。
+- 不要宣告積木的狀態：存在與否由 TealPrint 檢查程式碼得出（有對應的檔案就存在，沒有就是虛線）。
 - degree：small＝小幅修改、notable＝明顯修改、major＝重構、推翻或高風險。誠實標示，不要低估。
-- targetStatus：這次施工完成後，該積木應該是 unchanged、partial 或 constructed。
 - 需求有不只一種合理的理解時，不要自己選：在 questions 提出問題和選項。
 - 積木圖缺少需要的東西、而你不確定該怎麼補時，在 gaps 提出，並列出可能的做法。
 - 「相關記憶」裡的決策、限制、未來方向都要遵守；提案會違反時，在 questions 裡指出來。
@@ -419,8 +419,10 @@ func validate(p *Proposal, refs, names map[string]string, files []string) []stri
 			}
 		}
 		nb.Files = kept
-		if nb.Status == "constructed" && len(nb.Files) == 0 {
-			nb.Status = "planned"
+		// Never declared (spec 9): code that exists makes it exist; otherwise it is dashed.
+		nb.Status = "planned"
+		if len(nb.Files) > 0 {
+			nb.Status = "constructed"
 		}
 	}
 

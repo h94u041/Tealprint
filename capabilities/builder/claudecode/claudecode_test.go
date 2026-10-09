@@ -41,18 +41,28 @@ func TestParseStreamJSON(t *testing.T) {
 }
 
 func TestArgsAndMCPConfig(t *testing.T) {
-	args := strings.Join(claudecode.Args("cfg.json"), " ")
-	for _, want := range []string{"-p", "--output-format stream-json", "--permission-mode bypassPermissions", "--mcp-config cfg.json", "--strict-mcp-config"} {
+	args := strings.Join(claudecode.Args("settings.json", "cfg.json"), " ")
+	for _, want := range []string{"-p", "--output-format stream-json", "--settings settings.json", "--mcp-config cfg.json", "--strict-mcp-config"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("args %q lack %q", args, want)
 		}
 	}
-	raw, _ := claudecode.MCPConfig("http://127.0.0.1:7477/v1/projects/p/mcp", "tok")
+	raw, _ := claudecode.MCPConfig("http://127.0.0.1:7477/v1/projects/p/mcp", "tok", "http://127.0.0.1:9/mcp", "sec")
 	var cfg map[string]map[string]map[string]any
 	json.Unmarshal(raw, &cfg)
 	srv := cfg["mcpServers"]["tealprint"]
 	if srv["type"] != "http" || srv["headers"].(map[string]any)["Authorization"] != "Bearer tok" {
 		t.Fatalf("mcp config = %s", raw)
+	}
+	if h := cfg["mcpServers"][claudecode.HandsServer]; h["headers"].(map[string]any)[claudecode.SecretHeader] != "sec" {
+		t.Fatalf("the construction's own tools: %s", raw)
+	}
+	// Every tool call, tool result and stop goes to TealPrint first.
+	set, _ := claudecode.Settings("tealprint-core builder-hook x y")
+	for _, ev := range []string{"PreToolUse", "PostToolUse", "Stop"} {
+		if !strings.Contains(string(set), ev) {
+			t.Errorf("settings lack %s: %s", ev, set)
+		}
 	}
 }
 

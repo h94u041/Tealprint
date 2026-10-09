@@ -100,7 +100,7 @@ func (r *Runner) recordMark(ctx context.Context, p Project, csID string, attempt
 		"label": m.Label, "outside": outside,
 		"detail": hash, "preview": head(m.Detail, 1500),
 	})
-	p.Engine.Record(ctx, []events.Draft{{ID: ids.New(), Type: "ChangeMarked", Stream: events.StreamAction, Actor: actorOf(r.Builder), Payload: raw}})
+	p.Engine.Record(ctx, []events.Draft{{ID: ids.New(), Type: "ChangeMarked", Stream: events.StreamAction, Actor: actorOf(r.builderFor(p)), Payload: raw}})
 }
 
 func head(s string, n int) string {

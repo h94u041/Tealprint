@@ -29,6 +29,51 @@ func (h handlers) mountDocs(s *api.Server) {
 	s.Handle("POST /v1/projects/{pid}/docs/{id}/write", api.ProjectUserOnly, h.writeDoc)
 	s.Handle("PUT /v1/projects/{pid}/docs/{id}", api.ProjectUserOnly, h.saveDoc)
 	s.Handle("GET /v1/projects/{pid}/docs/{id}/versions", api.ProjectScoped, h.docVersions)
+	s.Handle("GET /v1/projects/{pid}/blocks/{id}/docs", api.ProjectScoped, h.blockDocs)
+	s.Handle("POST /v1/projects/{pid}/blocks/{id}/compare-doc", api.ProjectUserOnly, h.compareDoc)
+}
+
+// blockDocs are the documents a comparison of the block reads, and the last comparison.
+func (h handlers) blockDocs(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	h.syncDocs(r.Context(), p)
+	id := r.PathValue("id")
+	d, found := p.Engine.Projection().Detail(id)
+	if !found || d.Node.Type != "Block" {
+		api.WriteError(w, http.StatusNotFound, errors.New("找不到這個積木"))
+		return
+	}
+	sources := docs.Sources(r.Context(), h.env(r.Context(), r.PathValue("pid"), p), id)
+	if sources == nil {
+		sources = []docs.Source{}
+	}
+	api.WriteJSON(w, http.StatusOK, map[string]any{"sources": sources, "check": d.Node.Attrs["docCheck"]})
+}
+
+// compareDoc is the 比對文檔 button (E4/E8): one model call; the result and
+// the provisional 不符文檔 mark land on the block.
+func (h handlers) compareDoc(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	h.syncDocs(r.Context(), p)
+	// The model call goes on even if the page is closed; the result is on the block.
+	ctx := h.d.Background
+	check, err := docs.Compare(ctx, h.env(ctx, r.PathValue("pid"), p), r.PathValue("id"))
+	if check.Wrote {
+		if dd, ok := p.Engine.Projection().Detail(check.BlockDoc); ok {
+			build.AdvanceBaseline(ctx, p, []string{str(dd.Node.Attrs["path"])}, "寫積木文檔")
+		}
+	}
+	if err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, check)
 }
 
 // Questions about documents and their options.

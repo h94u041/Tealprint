@@ -14,6 +14,8 @@ export default function Explorer(props: {
   issues: Map<string, DriftFinding[]>;
   building: Map<string, number>;
   activeBlock: string | null;
+  /** Blocks in Focus and what contains them: a faint glow (spec 5.4). */
+  focused?: Set<string>;
   onOpen: (id: string) => void;
   onHighlight: (ids: string[]) => void;
   onBuildBlueprint: () => void;
@@ -53,9 +55,9 @@ export default function Explorer(props: {
     return (
       <div key={n.id}>
         <div
-          className={`tree-row ${props.activeBlock === n.id ? "active" : ""} ${n.status ?? ""} ${n.provisional ? "provisional" : ""} ${count ? "has-issues" : ""}`}
+          className={`tree-row ${props.activeBlock === n.id ? "active" : ""} ${n.status ?? ""} ${n.provisional ? "provisional" : ""} ${count ? "has-issues" : ""} ${props.focused?.has(n.id) ? "focus" : ""}`}
           style={{ paddingLeft: 8 + depth * 12 }}
-          title={`${n.name ?? n.id}${n.status ? ` · ${STATUS_TEXT[n.status]}` : ""}${n.provisional ? " · 暫定" : ""}`}
+          title={`${n.name ?? n.id}${n.status ? ` · ${STATUS_TEXT[n.status]}` : ""}${n.provisional ? " · 暫定" : ""}${props.focused?.has(n.id) ? " · Focus（你目前關注的）" : ""}`}
           onClick={() => props.onOpen(n.id)}
           onMouseEnter={() => props.onHighlight([n.id])}
           onMouseLeave={() => props.onHighlight([])}

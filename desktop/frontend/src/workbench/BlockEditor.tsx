@@ -5,7 +5,9 @@ import MarksList from "../MarksList";
 import RemoveBlock from "../RemoveBlock";
 import ParametersPanel from "../ParametersPanel";
 import BlockHistory from "../BlockHistory";
-import { IconChevron, IconSparkle, IconWarning, StatusDot } from "./Icons";
+import RollbackBlock from "./RollbackBlock";
+import DocCompare from "./DocCompare";
+import { IconChat, IconChevron, IconSparkle, IconWarning, StatusDot } from "./Icons";
 
 // One block opened in the editor, laid out like VS Code's settings editor:
 // an overview, "let the AI work on this", then foldable sections. The detail
@@ -25,6 +27,8 @@ export default function BlockEditor(props: {
   onSelectBlock: (id: string) => void;
   /** 施工 on a block that does not exist yet (dashed): the click is the approval. */
   onBuild: (id: string) => void;
+  onOpenDoc: (id: string) => void;
+  onOpenChat: () => void;
 }) {
   const { id, client, skeleton, issues } = props;
   const [detail, setDetail] = useState<NodeDetail | null>(null);
@@ -68,6 +72,11 @@ export default function BlockEditor(props: {
           <h1>{name}</h1>
           {self?.status && <span className={`be-badge ${self.status}`}>{STATUS_TEXT[self.status]}</span>}
           {detail.node.provisional && <span className="be-badge provisional">暫定</span>}
+          {isBlock && !self?.origin && (
+            <button className="vsc-button secondary be-chat" onClick={props.onOpenChat} title="和 AI 討論這個積木：會帶入它的施工標記">
+              <IconChat size={14} /> 積木對話
+            </button>
+          )}
         </div>
         {a.description ? <p className="be-desc">{String(a.description)}</p> : null}
         <div className="be-facts">
@@ -82,6 +91,12 @@ export default function BlockEditor(props: {
             <span className="fact-key">程式碼</span>
             {code.length ? code.map((c) => c.path + (c.shared ? "（共用）" : "")).join("、") : inner.length ? "見內部功能" : "還沒有（還不存在）"}
           </div>
+          {self?.docMismatch && (
+            <div>
+              <span className="fact-key">不符文檔</span>
+              {self.docMismatch}
+            </div>
+          )}
           {self?.missing && self.missing.length > 0 && (
             <div>
               <span className="fact-key">還缺</span>
@@ -163,6 +178,12 @@ export default function BlockEditor(props: {
 
       <BlockHistory client={client} blockId={id} revision={rev} onHighlight={props.onHighlight} onSelectBlock={props.onSelectBlock} />
 
+      {isBlock && !self?.origin && (
+        <Section title="文檔" open={!!self?.docMismatch}>
+          <DocCompare client={client} blockId={id} version={rev} mismatch={self?.docMismatch} onOpenDoc={props.onOpenDoc} />
+        </Section>
+      )}
+
       <Section title="施工標記（實際做了什麼）" open>
         <MarksList
           client={client}
@@ -175,6 +196,12 @@ export default function BlockEditor(props: {
           onRequest={props.onRequest}
         />
       </Section>
+
+      {isBlock && !self?.origin && (
+        <Section title="回滾這個積木">
+          <RollbackBlock client={client} blockId={id} version={rev} onRequest={props.onOpenWork} />
+        </Section>
+      )}
 
       {isBlock && (
         <Section title="危險區域">

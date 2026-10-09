@@ -943,3 +943,161 @@ func TestAnExistingWorkingDocumentLetsConstructionStart(t *testing.T) {
 		t.Fatalf("approve with a document in the folder: %d %v", code, out)
 	}
 }
+
+// Confirmation levels in force (spec 5.2, E10–E13): a proposal that is not
+// major starts by itself; answers move the level; a result that is not major
+// stays provisional until construction goes on; the Focus is always asked.
+func TestConfirmationLevels(t *testing.T) {
+	root := gitRepo(t)
+	reg := types.NewRegistry()
+	st := memory.New()
+	en := engine.New(st, projection.New(reg), reg, capability.NewRegistry())
+	en.SetGuard(policy.Guard)
+	mk := func(payload any) engine.Command {
+		raw, _ := json.Marshal(payload)
+		return engine.Command{Type: engine.CreateNode, Payload: raw}
+	}
+	edge, _ := json.Marshal(map[string]any{"type": "binds", "from": "combat", "to": "art"})
+	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{
+		mk(map[string]any{"id": "combat", "type": "Block", "attrs": map[string]any{"name": "戰鬥", "status": "constructed"}}),
+		mk(map[string]any{"id": "art", "type": "Artifact", "attrs": map[string]any{"path": "src/combat"}}),
+		{Type: engine.CreateEdge, Payload: edge},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	small := `{"goal": "小改", "risk": "low", "items": [{"block": "B1", "degree": "small", "summary": "做"}], "newBlocks": [], "newDependencies": [], "doneWhen": ["可以用"], "questions": [], "gaps": []}`
+	big := `{"goal": "大改", "risk": "high", "items": [{"block": "B1", "degree": "major", "summary": "重寫"}], "newBlocks": [], "newDependencies": [], "doneWhen": ["可以用"], "questions": [], "gaps": []}`
+	pl := &scripted{texts: []string{small}}
+	s := api.New(oneProject{api.Runtime{Engine: en, Types: reg}}, "user")
+	project := build.Project{ID: "p", Root: root, Engine: en, Objects: st}
+	flowapi.Mount(s, flowapi.Deps{
+		Project:    func(context.Context, string) (build.Project, error) { return project, nil },
+		Planner:    pl,
+		Runner:     &build.Runner{Builder: builder{root}, Tokens: s, MCPURL: func(string) string { return "" }},
+		Background: context.Background(),
+		Safety:     policy.SafetyNet{BlockRollback: true},
+	})
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	call := func(method, path string, body any) (int, map[string]any) {
+		var buf bytes.Buffer
+		if body != nil {
+			json.NewEncoder(&buf).Encode(body)
+		}
+		req, _ := http.NewRequest(method, srv.URL+"/v1/projects/p"+path, &buf)
+		req.Header.Set("Authorization", "Bearer user")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	sets := func() []map[string]any {
+		_, raw := call("GET", "/flow", nil)
+		var out []map[string]any
+		for _, x := range raw["changeSets"].([]any) {
+			out = append(out, x.(map[string]any))
+		}
+		return out
+	}
+	a := func(n map[string]any) map[string]any { return n["attrs"].(map[string]any) }
+	until := func(what string, ok func([]map[string]any) bool) []map[string]any {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if cs := sets(); ok(cs) {
+				return cs
+			}
+		}
+		t.Fatalf("timed out waiting for %s: %+v", what, sets())
+		return nil
+	}
+	level := func(point string) string {
+		_, raw := call("GET", "/policy", nil)
+		for _, x := range raw["points"].([]any) {
+			if p := x.(map[string]any); p["key"] == point {
+				return p["effective"].(string)
+			}
+		}
+		return ""
+	}
+	if level("changeset") != "if_major" || level("result") != "if_major" {
+		t.Fatalf("defaults: %s %s", level("changeset"), level("result"))
+	}
+
+	// 1. Not major: it starts by itself, and the result stays provisional.
+	call("POST", "/requests", map[string]any{"text": "小改"})
+	cs := until("the automatic construction", func(cs []map[string]any) bool {
+		return len(cs) == 1 && a(cs[0])["status"] == policy.StatusBuilt && a(cs[0])["provisionalResult"] != nil
+	})
+	if !strings.Contains(fmt.Sprint(a(cs[0])["notice"]), "自動開始施工") {
+		t.Errorf("notice = %v", a(cs[0])["notice"])
+	}
+	first := cs[0]["id"].(string)
+
+	// 2. Major: it waits; approving it is feedback. The next construction
+	// makes the provisional result definite.
+	approveBig := func(n int) {
+		t.Helper()
+		pl.next(big)
+		call("POST", "/requests", map[string]any{"text": "大改"})
+		cs := until("the major proposal", func(cs []map[string]any) bool { return len(cs) == n && a(cs[0])["status"] == policy.StatusProposed })
+		if code, _ := call("POST", "/changesets/"+cs[0]["id"].(string)+"/approve", nil); code != 200 {
+			t.Fatal("approve failed")
+		}
+		until("the major construction", func(cs []map[string]any) bool { return len(cs) == n && a(cs[0])["status"] == policy.StatusBuilt })
+	}
+	approveBig(2)
+	for _, c := range sets() {
+		if c["id"] == first && a(c)["status"] != policy.StatusConfirmed {
+			t.Errorf("the provisional result was not made definite: %v", a(c)["status"])
+		}
+	}
+	// A major result waits for you (it is not provisional).
+	if a(sets()[0])["provisionalResult"] != nil {
+		t.Error("a major result was left provisional")
+	}
+
+	// 3. Three approvals in a row relax the level one step, with a notice.
+	approveBig(3)
+	approveBig(4)
+	if level("changeset") != "notify" {
+		t.Fatalf("after three approvals: %s", level("changeset"))
+	}
+	if !strings.Contains(fmt.Sprint(a(sets()[0])["policyChange"]), "事後提示") {
+		t.Errorf("the change is told: %v", a(sets()[0])["policyChange"])
+	}
+
+	// 4. Refusing tightens it again; and you can put it back yourself.
+	pl.next(big)
+	call("PUT", "/policy/changeset", map[string]any{"level": "always"})
+	call("POST", "/requests", map[string]any{"text": "再大改"})
+	cs = until("the proposal", func(cs []map[string]any) bool { return len(cs) == 5 && a(cs[0])["status"] == policy.StatusProposed })
+	call("POST", "/changesets/"+cs[0]["id"].(string)+"/reject", nil)
+	if level("changeset") != "always" {
+		t.Errorf("after refusing at always: %s", level("changeset"))
+	}
+	call("POST", "/policy/changeset/reset", nil)
+	if level("changeset") != "if_major" {
+		t.Errorf("after reset: %s", level("changeset"))
+	}
+	if code, out := call("PUT", "/policy/rollback", map[string]any{"level": "never"}); code == 200 {
+		t.Errorf("a locked point changed: %v", out)
+	}
+	if code, out := call("PUT", "/policy/retry", map[string]any{"level": "never"}); code == 200 {
+		t.Errorf("a point the flow does not read changed: %v", out)
+	}
+
+	// 5. The Focus is always asked: a request locked to the block makes it Focus.
+	pl.next(small)
+	call("POST", "/requests", map[string]any{"text": "看一下戰鬥", "scope": []string{"combat"}})
+	until("the scoped proposal", func(cs []map[string]any) bool { return len(cs) == 6 })
+	pl.next(small)
+	call("POST", "/requests", map[string]any{"text": "另一個小改"})
+	cs = until("the held proposal", func(cs []map[string]any) bool { return len(cs) == 7 && a(cs[0])["held"] != nil })
+	if a(cs[0])["status"] != policy.StatusProposed || !strings.Contains(fmt.Sprint(a(cs[0])["held"]), "Focus") {
+		t.Fatalf("touching the Focus: %v %v", a(cs[0])["status"], a(cs[0])["held"])
+	}
+}

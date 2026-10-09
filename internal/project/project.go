@@ -44,7 +44,13 @@ type Info struct {
 	// "" is standard); AllowedCommands are commands the user stopped being asked about.
 	HandLevel       string   `json:"handLevel,omitempty"`
 	AllowedCommands []string `json:"allowedCommands,omitempty"`
+	// Builder is who constructs: "" (the built-in coding agent) or
+	// BuilderClaudeCode (Claude Code, held to the same rules).
+	Builder string `json:"builder,omitempty"`
 }
+
+// Builders a project can choose.
+const BuilderClaudeCode = "claude-code"
 
 // Tests returns the project's test command: the user's, none, or detected.
 func (p Info) Tests(detect func(root string) []string) []string {

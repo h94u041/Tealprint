@@ -48,13 +48,17 @@ type Deps struct {
 func Mount(s *api.Server, d Deps) {
 	h := handlers{d}
 	h.mountDocs(s)
+	h.mountPolicy(s)
+	h.mountChat(s)
 	s.Handle("GET /v1/projects/{pid}/batches", api.ProjectScoped, h.batches)
+	s.Handle("GET /v1/projects/{pid}/blocks/{id}/rollback", api.ProjectScoped, h.rollbackPlan)
+	s.Handle("POST /v1/projects/{pid}/blocks/{id}/rollback", api.ProjectUserOnly, h.rollback)
 	s.Handle("PUT /v1/projects/{pid}/blocks/{id}/conformance", api.ProjectUserOnly, h.conformance)
 	s.Handle("POST /v1/projects/{pid}/requests", api.ProjectUserOnly, h.newRequest)
 	s.Handle("GET /v1/projects/{pid}/flow", api.ProjectScoped, h.flow)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/approve", api.ProjectUserOnly, h.approve)
-	s.Handle("POST /v1/projects/{pid}/changesets/{id}/reject", api.ProjectUserOnly, h.decide(build.Reject))
-	s.Handle("POST /v1/projects/{pid}/changesets/{id}/confirm", api.ProjectUserOnly, h.decide(build.Confirm))
+	s.Handle("POST /v1/projects/{pid}/changesets/{id}/reject", api.ProjectUserOnly, h.decideAndLearn(build.Reject, "changeset", false))
+	s.Handle("POST /v1/projects/{pid}/changesets/{id}/confirm", api.ProjectUserOnly, h.decideAndLearn(build.Confirm, "result", true))
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/undo", api.ProjectUserOnly, h.undo)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/stop", api.ProjectUserOnly, h.stop)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/messages", api.ProjectUserOnly, h.say)
@@ -177,6 +181,8 @@ func (h handlers) plan(pid string, in plan.Input) {
 		}
 		if err == nil && ok && d.Node.Attrs["build"] == true {
 			h.buildNow(ctx, pid, p, cs)
+		} else if err == nil && ok {
+			h.autoApprove(ctx, pid, p, cs)
 		}
 	}()
 }
@@ -317,8 +323,9 @@ func (h handlers) approveAndBuild(ctx context.Context, pid string, p build.Proje
 // question per block. Once TealPrint has learned (positive feedback), it
 // records them by itself and says so; they can be rolled back.
 func (h handlers) startBuild(ctx context.Context, pid string, p build.Project, csID string) {
-	h.syncDocs(ctx, p)  // document edits are the documents' versions, not external code changes
-	build.Adopt(ctx, p) // new files get a block before they are attributed
+	h.confirmProvisional(ctx, p, csID) // construction goes on on top of them
+	h.syncDocs(ctx, p)                 // document edits are the documents' versions, not external code changes
+	build.Adopt(ctx, p)                // new files get a block before they are attributed
 	hash, changes, err := build.ExternalChanges(ctx, p)
 	if err != nil {
 		log.Printf("external changes before %s: %v", csID, err)
@@ -447,6 +454,63 @@ func outsideNames(attrs map[string]any) []string {
 		}
 	}
 	return out
+}
+
+// rollbackPlan says what rolling a block back involves (spec 8).
+func (h handlers) rollbackPlan(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	plan, err := build.PlanRollback(r.Context(), p, r.PathValue("id"))
+	if err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, plan)
+}
+
+// rollback takes a block's changes back: directly, or handed to the AI as
+// a 施工 request locked to the block (the user's click is the approval; the
+// usual rules for going beyond the block apply).
+func (h handlers) rollback(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"` // "direct" or "ai"
+		build.RollbackChoice
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		api.WriteError(w, http.StatusBadRequest, err)
+		return
+	}
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	if _, building := h.d.Runner.Active(r.PathValue("pid")); building {
+		api.WriteError(w, http.StatusConflict, errors.New("施工進行中，結束後再回滾"))
+		return
+	}
+	id := r.PathValue("id")
+	if req.Mode == "ai" {
+		plan, err := build.PlanRollback(r.Context(), p, id)
+		if err != nil {
+			api.WriteError(w, status(err), err)
+			return
+		}
+		reqID, err := h.requestFull(r.Context(), r.PathValue("pid"), p, build.RollbackRequest(plan, req.RollbackChoice), []string{id}, nil, true)
+		if err != nil {
+			api.WriteError(w, status(err), err)
+			return
+		}
+		api.WriteJSON(w, http.StatusOK, map[string]string{"request": reqID})
+		return
+	}
+	res, err := build.RollbackDirect(r.Context(), p, id, req.RollbackChoice)
+	if err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, res)
 }
 
 // batches are the blocks built from the same words (spec 13.1, 同批次線).
@@ -579,6 +643,7 @@ func (h handlers) build(pid, csID string) {
 		if err := h.d.Runner.Build(h.d.Background, p, csID); err != nil {
 			log.Printf("build %s: %v", csID, err)
 		}
+		h.afterBuild(h.d.Background, p, csID)
 	}()
 }
 
@@ -596,11 +661,30 @@ func (h handlers) approve(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, status(err), err)
 		return
 	}
+	if needsBuild {
+		h.learnPolicy(r.Context(), p, r.PathValue("id"), "changeset", true)
+	}
 	h.writeRequestDoc(r.Context(), p, r.PathValue("id"))
 	if needsBuild {
 		h.startBuild(r.Context(), r.PathValue("pid"), p, r.PathValue("id"))
 	}
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"building": needsBuild})
+}
+
+// decideAndLearn is a decision that is also feedback for a confirmation point.
+func (h handlers) decideAndLearn(fn func(context.Context, *engine.Engine, string) error, point string, approved bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, ok := h.project(w, r)
+		if !ok {
+			return
+		}
+		if err := fn(r.Context(), p.Engine, r.PathValue("id")); err != nil {
+			api.WriteError(w, status(err), err)
+			return
+		}
+		h.learnPolicy(r.Context(), p, r.PathValue("id"), point, approved)
+		api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
 }
 
 func (h handlers) decide(fn func(context.Context, *engine.Engine, string) error) http.HandlerFunc {
@@ -625,6 +709,15 @@ func (h handlers) undo(w http.ResponseWriter, r *http.Request) {
 	if err := build.Undo(r.Context(), p, r.PathValue("id")); err != nil {
 		api.WriteError(w, status(err), err)
 		return
+	}
+	// Taking back a construction that started (or was confirmed) without asking tightens that level.
+	if d, ok := p.Engine.Projection().Detail(r.PathValue("id")); ok {
+		if d.Node.Attrs["autoApproved"] != nil {
+			h.learnPolicy(r.Context(), p, r.PathValue("id"), "changeset", false)
+		}
+		if d.Node.Attrs["provisionalResult"] != nil {
+			h.learnPolicy(r.Context(), p, r.PathValue("id"), "result", false)
+		}
 	}
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -923,7 +1016,11 @@ func (h handlers) object(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handlers) policy(w http.ResponseWriter, r *http.Request) {
-	api.WriteJSON(w, http.StatusOK, map[string]any{"points": policy.Points(h.d.Safety), "majorBlockCount": policy.MajorBlockCount, "feedbackThreshold": policy.FeedbackThreshold})
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	h.policyState(w, r, p)
 }
 
 // actions returns the recent action-stream events of one ChangeSet.

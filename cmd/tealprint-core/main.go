@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tealprint/capabilities/builder/agent"
+	"tealprint/capabilities/builder/claudecode"
 	"tealprint/capabilities/llm/anthropic"
 	"tealprint/capabilities/llm/openaicompat"
 	"tealprint/capabilities/resolver/gocode"
@@ -44,6 +45,11 @@ import (
 var version = "dev"
 
 func main() {
+	// Claude Code's hooks run the core as their client: hand the tool call to
+	// TealPrint and print its decision (see capabilities/builder/claudecode).
+	if len(os.Args) > 1 && os.Args[1] == "builder-hook" {
+		os.Exit(claudecode.RunHook(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
@@ -132,7 +138,11 @@ func run() error {
 			return build.Project{}, err
 		}
 		root, opts := rt.Info.Root, scanOptions(rt.Info)
-		return build.Project{ID: id, Root: root, Engine: rt.Engine, Objects: rt.Store,
+		var builder build.Builder // nil: the runner's built-in coding agent
+		if rt.Info.Builder == project.BuilderClaudeCode {
+			builder = &claudecode.Builder{} // held to the same rules through its hooks
+		}
+		return build.Project{ID: id, Root: root, Engine: rt.Engine, Objects: rt.Store, Builder: builder,
 			Scan: func() (drift.Code, error) { return gocode.Scan(root, opts) },
 			// The project's rules for the builder's hands.
 			Hands: hands.Settings{Level: rt.Info.HandLevel, Allowed: rt.Info.AllowedCommands, Root: root, Home: *home},
@@ -171,7 +181,7 @@ func run() error {
 		// Construction waits for the project's working document (spec 7).
 		RequireProjectDoc: true,
 		Runner:            runner,
-		Safety:            policy.SafetyNet{BlockRollback: false}, // spec 8 not built yet: the policy tightens itself
+		Safety:            policy.SafetyNet{BlockRollback: true}, // spec 8: a block can be rolled back on its own
 		Background:        ctx,
 	})
 	mountVersions(server, *home, func(id string) bool { _, busy := runner.Active(id); return busy }, reg)

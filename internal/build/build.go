@@ -55,6 +55,11 @@ type Job struct {
 	// Conform marks a feature as not conforming to the working document yet
 	// (with the reason), or conforming again (empty reason).
 	Conform func(ctx context.Context, block, reason string) error
+	// Before is a file's content before this construction (and whether it existed),
+	// for builders that mark changes after making them.
+	Before func(path string) ([]byte, bool)
+	// Unmarked lists the files changed so far that no mark accounts for yet.
+	Unmarked func(ctx context.Context) []string
 }
 
 // Action is one thing the builder did, for the action stream.
@@ -89,6 +94,14 @@ type Builder interface {
 
 // actorOf is the identity a builder's changes are recorded under; builders
 // that do not say are Claude Code.
+// builderFor is the project's builder, or the runner's default.
+func (r *Runner) builderFor(p Project) Builder {
+	if p.Builder != nil {
+		return p.Builder
+	}
+	return r.Builder
+}
+
 func actorOf(b Builder) string {
 	if a, ok := b.(interface{ Actor() string }); ok {
 		return a.Actor()
@@ -98,6 +111,8 @@ func actorOf(b Builder) string {
 
 // Project is what construction needs of an opened project.
 type Project struct {
+	// Builder is the project's own builder (nil: the runner's default).
+	Builder Builder
 	ID      string
 	Root    string
 	Engine  *engine.Engine
@@ -280,21 +295,22 @@ func (r *Runner) run(ctx context.Context, p Project, csID string) (Result, error
 	var blocks []BlockRef
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) { blocks = Blocks(g, scope) })
 
-	token := r.Tokens.IssueToken(actorOf(r.Builder), p.ID)
+	token := r.Tokens.IssueToken(actorOf(r.builderFor(p)), p.ID)
 	defer r.Tokens.RevokeToken(token)
 
 	prompt := task
+	var markedMu sync.Mutex // the builder may report from several goroutines
 	for attempt := 1; attempt <= MaxAttempts; attempt++ {
 		res.Attempts = attempt
-		r.progress(ctx, p, csID, "builder", 0.1+0.6*float64(attempt-1)/MaxAttempts, fmt.Sprintf("%s 施工中（第 %d 次）", r.Builder.Name(), attempt))
+		r.progress(ctx, p, csID, "builder", 0.1+0.6*float64(attempt-1)/MaxAttempts, fmt.Sprintf("%s 施工中（第 %d 次）", r.builderFor(p).Name(), attempt))
 		permit := func(c context.Context, command string) Permission { return r.permit(c, p, csID, command) }
 		declare := func(c context.Context, block string, d ParameterDecl) (string, error) {
-			return DeclareParameter(c, p, actorOf(r.Builder), block, d)
+			return DeclareParameter(c, p, actorOf(r.builderFor(p)), block, d)
 		}
 		conform := func(c context.Context, block, reason string) error {
-			return MarkConformance(c, p.Engine, actorOf(r.Builder), block, reason)
+			return MarkConformance(c, p.Engine, actorOf(r.builderFor(p)), block, reason)
 		}
-		outcome, err := r.Builder.Build(ctx, Job{Root: p.Root, Prompt: prompt, MCPURL: r.MCPURL(p.ID), MCPToken: token, Blocks: blocks, Permit: permit, Env: hands.Env(), Declare: declare, Conform: conform,
+		outcome, err := r.builderFor(p).Build(ctx, Job{Root: p.Root, Prompt: prompt, MCPURL: r.MCPURL(p.ID), MCPToken: token, Blocks: blocks, Permit: permit, Env: hands.Env(), Declare: declare, Conform: conform,
 			Inbox: func() []llm.Message {
 				if s := r.sessionOf(p.ID); s != nil {
 					s.mu.Lock()
@@ -314,7 +330,21 @@ func (r *Runner) run(ctx context.Context, p Project, csID string) (Result, error
 				return "", ""
 			},
 			Ask: func(c context.Context, q Ask) (string, error) { return r.ask(c, p, csID, q) },
+			Before: func(path string) ([]byte, bool) {
+				return snapshotContent(ctx, p.Root, snap, p.Objects, path)
+			},
+			Unmarked: func(c context.Context) []string {
+				changed, err := Changed(c, p.Root, snap)
+				if err != nil {
+					return nil
+				}
+				markedMu.Lock()
+				defer markedMu.Unlock()
+				return unmarked(changed, marked)
+			},
 		}, func(a Action) {
+			markedMu.Lock()
+			defer markedMu.Unlock()
 			if a.Mark != nil {
 				// A change that reaches a feature outside the scope is noted, simply.
 				var outside []string
@@ -364,7 +394,7 @@ func (r *Runner) run(ctx context.Context, p Project, csID string) (Result, error
 	res.ChangedFiles = changed
 	res.Unmarked = unmarked(changed, marked)
 	// New files join the block they were marked with (spec 7: every result is tied to a block).
-	if err := bindMarked(ctx, p, actorOf(r.Builder), added); err != nil {
+	if err := bindMarked(ctx, p, actorOf(r.builderFor(p)), added); err != nil {
 		return res, err
 	}
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
@@ -425,7 +455,7 @@ func TaskPrompt(p Project, csID string) (string, map[string]bool, []string) {
 		for _, it := range list(a["items"]) {
 			id, _ := it["block"].(string)
 			scope[id] = true
-			fmt.Fprintf(&b, "- %s（修改程度：%v）：%v；完成後狀態：%v\n", blockLine(g, id), it["degree"], it["summary"], it["targetStatus"])
+			fmt.Fprintf(&b, "- %s（修改程度：%v）：%v\n", blockLine(g, id), it["degree"], it["summary"])
 		}
 		for _, id := range strs(a["createdBlocks"]) {
 			scope[id] = true
@@ -579,7 +609,7 @@ func (r *Runner) action(ctx context.Context, p Project, csID string, attempt int
 		fields["images"] = storeImages(ctx, p, a.Images)
 	}
 	raw, _ := json.Marshal(fields)
-	p.Engine.Record(ctx, []events.Draft{{ID: ids.New(), Type: "ToolActionRecorded", Stream: events.StreamAction, Actor: actorOf(r.Builder), Payload: raw}})
+	p.Engine.Record(ctx, []events.Draft{{ID: ids.New(), Type: "ToolActionRecorded", Stream: events.StreamAction, Actor: actorOf(r.builderFor(p)), Payload: raw}})
 }
 
 func tail(s string, n int) string {

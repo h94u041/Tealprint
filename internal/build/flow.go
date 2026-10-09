@@ -74,7 +74,7 @@ func Approve(ctx context.Context, en *engine.Engine, csID string) (bool, error) 
 		id := resolve(nb["ref"])
 		created = append(created, id)
 		cmds = append(cmds, command(engine.CreateNode, 0, map[string]any{"id": id, "type": "Block", "attrs": map[string]any{
-			"name": nb["name"], "description": nb["description"], "status": nb["status"], "changeSet": csID,
+			"name": nb["name"], "description": nb["description"], "status": derivedNew(nb), "changeSet": csID,
 		}}))
 		if parent := resolve(nb["parent"]); parent != "" {
 			cmds = append(cmds, command(engine.CreateEdge, 0, map[string]any{"type": "contains", "from": parent, "to": id}))
@@ -183,15 +183,28 @@ func Confirm(ctx context.Context, en *engine.Engine, csID string) error {
 	}
 	cmds := []engine.Command{command(engine.UpdateNode, cs.Revision, map[string]any{"id": csID, "attrs": map[string]any{"status": policy.StatusConfirmed}})}
 	en.Projection().Read(func(g *graph.Graph, _ int64) {
+		// A block's status comes from its code, never from what was declared
+		// (spec 9): the blocks this construction touched get it now.
+		blocks := strs(cs.Attrs["createdBlocks"])
 		for _, it := range list(cs.Attrs["items"]) {
 			id, _ := it["block"].(string)
-			target, _ := it["targetStatus"].(string)
+			blocks = append(blocks, id)
+		}
+		hasKids := map[string]bool{}
+		for _, parent := range g.Parents() {
+			hasKids[parent] = true
+		}
+		for _, id := range blocks {
 			n, ok := g.Node(id)
 			// TealPrint's own blueprint is owned by its code (spec 14); never fight it.
-			if !ok || target == "" || target == "unchanged" || n.CreatedBy == events.ActorSeed || n.Attrs["status"] == target {
+			if !ok || n.Type != "Block" || n.CreatedBy == events.ActorSeed {
 				continue
 			}
-			cmds = append(cmds, command(engine.UpdateNode, n.Revision, map[string]any{"id": id, "attrs": map[string]any{"status": target}}))
+			status := derivedStatus(g, id, hasKids[id])
+			if status == "" || n.Attrs["status"] == status {
+				continue
+			}
+			cmds = append(cmds, command(engine.UpdateNode, n.Revision, map[string]any{"id": id, "attrs": map[string]any{"status": status}}))
 		}
 	})
 	if _, err := en.Execute(ctx, events.ActorUser, cmds); err != nil {
@@ -247,4 +260,27 @@ func Undo(ctx context.Context, p Project, csID string) error {
 		return err
 	}
 	return AdvanceBaseline(ctx, p, changed, "撤回施工")
+}
+
+// derivedNew is a new block's status: it exists when it names code that exists.
+func derivedNew(nb map[string]any) string {
+	if len(strs(nb["files"])) > 0 {
+		return graph.StatusConstructed
+	}
+	return graph.StatusPlanned
+}
+
+// derivedStatus is a block's own status from its code: bound or shared code
+// makes it exist, none leaves it dashed. A block with inner features and no
+// code of its own has no status of its own ("": derived from inside).
+func derivedStatus(g *graph.Graph, id string, hasKids bool) string {
+	for _, e := range g.Edges() {
+		if (e.Type == "binds" || e.Type == "shares") && e.From == id {
+			return graph.StatusConstructed
+		}
+	}
+	if hasKids {
+		return ""
+	}
+	return graph.StatusPlanned
 }

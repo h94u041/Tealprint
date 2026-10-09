@@ -124,7 +124,14 @@ button.link { border: 0 !important; padding: 0 !important; color: var(--muted); 
 .memory ul.memories li.objected { text-decoration: line-through; opacity: 0.5; }
 .memory .tag { font-size: 10px; padding: 0 4px; border: 1px solid var(--line-dim); border-radius: 3px; color: var(--muted); margin-right: 4px; }
 .memory ul.policy li { padding: 3px 0; font-size: 12px; }
-.memory ul.policy .state { float: right; color: var(--muted); }
+.memory ul.policy .state { color: var(--muted); }
+.memory .policy-row { display: flex; gap: 6px; align-items: center; }
+.memory .policy-row > span:first-child { flex: 1; min-width: 0; }
+.memory .policy-row select { font-size: 12px; }
+.memory ul.policy-history { list-style: none; padding: 0; font-size: 12px; }
+.memory ul.policy-history li { padding: 3px 0; }
+.memory ul.policy-history .who { font-size: 10px; padding: 0 4px; border-radius: 3px; margin-right: 6px; border: 1px solid var(--line-dim); color: var(--muted); }
+.memory ul.policy-history .who.memory { color: var(--line); border-color: var(--line); }
 
 /* Under construction: glow (spec 13.1) */
 .block.building { border-color: var(--line); animation: glow 1.6s ease-in-out infinite; }

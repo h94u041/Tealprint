@@ -27,9 +27,11 @@ const DEGREE: Record<string, { label: string; color: string }> = {
 
 const ACTIVE = new Set(["waiting_answers", "proposed", "approved", "building", "built", "failed"]);
 
-/** ChangeSets waiting on the user: answers, approval or a result to confirm. */
+/** ChangeSets waiting on the user: answers, approval or a result to confirm.
+ * A provisional result does not wait: later construction makes it definite. */
 export function waitingOnUser(flow: Flow | null): number {
-  const sets = flow?.changeSets.filter((c) => ["waiting_answers", "proposed", "built", "failed"].includes(c.attrs.status)).length ?? 0;
+  const sets =
+    flow?.changeSets.filter((c) => ["waiting_answers", "proposed", "built", "failed"].includes(c.attrs.status) && !(c.attrs.status === "built" && c.attrs.provisionalResult)).length ?? 0;
   // A construction waiting for "may the builder run this?" is waiting on you too.
   const commands = flow?.questions.filter((q) => q.attrs.status === "open" && q.attrs.kind === "command").length ?? 0;
   return sets + loose(flow).length + commands;
@@ -267,6 +269,8 @@ function ChangeSetCard(props: {
       {(a.warnings ?? []).length > 0 && <div className="warn-box">{a.warnings.join("；")}</div>}
       {a.held && <div className="warn-box">{a.held}</div>}
       {a.notice && <div className="notice-box">{a.notice}</div>}
+      {a.status === "built" && a.provisionalResult && <div className="notice-box">暫定結果：{a.provisionalResult}</div>}
+      {a.policyChange && <div className="notice-box">{a.policyChange}</div>}
 
       {questions.map((q) => (
         <QuestionBox key={q.id} q={q} busy={busy} onAnswer={(ans) => act(() => client.answer(q.id, ans))} />

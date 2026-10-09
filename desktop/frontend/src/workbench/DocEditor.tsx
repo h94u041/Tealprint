@@ -64,7 +64,7 @@ export default function DocEditor(props: {
       <div className="be-head">
         <div className="be-title">
           <h1>{doc.name}</h1>
-          <span className="be-badge">{doc.kind === "project" ? "專案總文檔" : "需求工作文檔"}</span>
+          <span className="be-badge">{doc.kind === "project" ? "專案總文檔" : doc.kind === "block" ? "積木文檔" : "需求工作文檔"}</span>
           {doc.version > 0 && <span className="be-badge">第 {doc.version} 版</span>}
         </div>
         <div className="be-facts">
