@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os/exec"
 	"sort"
 	"strings"
@@ -51,6 +52,9 @@ type Job struct {
 	Ask func(ctx context.Context, q Ask) (string, error)
 	// Declare adds an adjustable setting the builder found to a block (provisional).
 	Declare func(ctx context.Context, block string, d ParameterDecl) (string, error)
+	// Conform marks a feature as not conforming to the working document yet
+	// (with the reason), or conforming again (empty reason).
+	Conform func(ctx context.Context, block, reason string) error
 }
 
 // Action is one thing the builder did, for the action stream.
@@ -234,6 +238,11 @@ func (r *Runner) Build(ctx context.Context, p Project, csID string) error {
 	} else if res.Tests.Ran && !res.Tests.Passed {
 		status = policy.StatusFailed
 	}
+	// The code as TealPrint now leaves it: later changes outside TealPrint are
+	// measured from here (spec 9).
+	if err := AdvanceBaseline(context.WithoutCancel(ctx), p, res.ChangedFiles, "施工結束"); err != nil {
+		log.Printf("baseline after %s: %v", csID, err)
+	}
 	// Not building any more before the final status is visible: whoever reads
 	// "built" may act on the project right away.
 	r.setActive(p.ID, "")
@@ -282,7 +291,10 @@ func (r *Runner) run(ctx context.Context, p Project, csID string) (Result, error
 		declare := func(c context.Context, block string, d ParameterDecl) (string, error) {
 			return DeclareParameter(c, p, actorOf(r.Builder), block, d)
 		}
-		outcome, err := r.Builder.Build(ctx, Job{Root: p.Root, Prompt: prompt, MCPURL: r.MCPURL(p.ID), MCPToken: token, Blocks: blocks, Permit: permit, Env: hands.Env(), Declare: declare,
+		conform := func(c context.Context, block, reason string) error {
+			return MarkConformance(c, p.Engine, actorOf(r.Builder), block, reason)
+		}
+		outcome, err := r.Builder.Build(ctx, Job{Root: p.Root, Prompt: prompt, MCPURL: r.MCPURL(p.ID), MCPToken: token, Blocks: blocks, Permit: permit, Env: hands.Env(), Declare: declare, Conform: conform,
 			Inbox: func() []llm.Message {
 				if s := r.sessionOf(p.ID); s != nil {
 					s.mu.Lock()

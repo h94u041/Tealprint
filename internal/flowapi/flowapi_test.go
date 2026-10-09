@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/flowapi"
+	"tealprint/internal/graph"
 	"tealprint/internal/llm"
 	"tealprint/internal/policy"
 	"tealprint/internal/projection"
@@ -303,17 +305,32 @@ func TestTheWholeLoop(t *testing.T) {
 
 // scripted answers each planning call with the next response.
 type scripted struct {
-	mu    sync.Mutex
-	texts []string
-	calls int
+	mu      sync.Mutex
+	texts   []string
+	calls   int
+	prompts []string
 }
 
-func (p *scripted) Complete(context.Context, llm.Request) (llm.Response, error) {
+func (p *scripted) Complete(_ context.Context, req llm.Request) (llm.Response, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	t := p.texts[min(p.calls, len(p.texts)-1)]
 	p.calls++
+	p.prompts = append(p.prompts, req.Messages[0].Text)
 	return llm.Response{Text: t, Model: "fake"}, nil
+}
+
+// next sets what the planner answers from now on.
+func (p *scripted) next(texts ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.texts, p.calls = texts, 0
+}
+
+func (p *scripted) lastPrompt() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.prompts[len(p.prompts)-1]
 }
 
 // "施工" on a block (spec 13.1): the click is the approval. A clean proposal
@@ -425,23 +442,504 @@ func TestBuildOnBlock(t *testing.T) {
 		t.Fatalf("施工 did not build: %v %v", attrs(cs[0])["status"], attrs(cs[0])["error"])
 	}
 
-	// 3. A proposal reaching outside the block waits, with the reason on it.
-	if code, _ := call("POST", "/requests", map[string]any{"text": "施工「介面」", "scope": []string{"ui"}, "build": true}); code != 200 {
-		t.Fatal("second request failed")
+	questions := func() []map[string]any {
+		_, raw := call("GET", "/flow", nil)
+		var out []map[string]any
+		for _, x := range raw["questions"].([]any) {
+			out = append(out, x.(map[string]any))
+		}
+		return out
 	}
-	cs = waitFor("the held proposal", func(cs []map[string]any) bool { return len(cs) == 3 && attrs(cs[0])["held"] != nil })
-	if attrs(cs[0])["status"] != policy.StatusProposed || !strings.Contains(fmt.Sprint(attrs(cs[0])["held"]), "以外") {
-		t.Fatalf("outside the block must wait for approval: %v / %v", attrs(cs[0])["status"], attrs(cs[0])["held"])
+	open := func(kind string) map[string]any {
+		for _, q := range questions() {
+			if attrs(q)["kind"] == kind && attrs(q)["status"] == "open" {
+				return q
+			}
+		}
+		return nil
+	}
+	waitQuestion := func(kind string) map[string]any {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if q := open(kind); q != nil {
+				return q
+			}
+		}
+		t.Fatalf("no open %s question; flow: %+v", kind, changeSets())
+		return nil
+	}
+	answer := func(q map[string]any, a string) {
+		t.Helper()
+		if code, out := call("POST", "/questions/"+q["id"].(string)+"/answer", map[string]string{"answer": a}); code != 200 {
+			t.Fatalf("answer %q: %d %v", a, code, out)
+		}
+	}
+	builtNow := func(what string, n int) []map[string]any {
+		return waitFor(what, func(cs []map[string]any) bool {
+			return len(cs) == n && (attrs(cs[0])["status"] == policy.StatusBuilt || attrs(cs[0])["status"] == policy.StatusFailed)
+		})
+	}
+	build := func() {
+		call("POST", "/requests", map[string]any{"text": "施工「介面」", "scope": []string{"ui"}, "build": true})
 	}
 
-	// 4. An ordinary request is never approved by itself.
-	pl.texts = []string{proposal(one, `[]`)}
+	// 3. Reaching other features: a question, not a silent approval.
+	pl.next(proposal(both, `[]`))
+	build()
+	q = waitQuestion("build_outside")
+	if !strings.Contains(fmt.Sprint(attrs(q)["text"]), "戰鬥") {
+		t.Fatalf("the question names the other feature: %v", attrs(q)["text"])
+	}
+	// "This block only": planned again for the block alone.
+	answer(q, "只做這個積木（其他的改成虛線積木）")
+	q = waitQuestion("build_outside") // the fake planner still reaches out
+	if !strings.Contains(pl.lastPrompt(), "只完成鎖定的積木本身") {
+		t.Errorf("the re-plan was not told to keep to the block")
+	}
+	answer(q, "取消")
+	waitFor("the cancelled proposal", func(cs []map[string]any) bool { return attrs(cs[0])["status"] == policy.StatusRejected })
+
+	// The planner may judge a change outside the block small: then it tells instead of asking.
+	minor := `[{"block": "B1", "degree": "small", "summary": "做出來", "targetStatus": "constructed", "minor": "只改一行共用設定"},
+		{"block": "B2", "degree": "small", "summary": "也改", "targetStatus": "constructed", "minor": "只改一行共用設定"}]`
+	pl.next(proposal(minor, `[]`))
+	n0 := len(changeSets()) + 1
+	build()
+	cs = builtNow("the judged construction", n0)
+	if !strings.Contains(fmt.Sprint(attrs(cs[0])["notice"]), "只改一行共用設定") || open("build_outside") != nil {
+		t.Fatalf("judged small: no question, the reason shown: %v", attrs(cs[0])["notice"])
+	}
+	pl.next(proposal(both, `[]`))
+
+	// Going on builds it; after three times TealPrint has learned and only tells.
+	for i := 0; i < 3; i++ {
+		n := len(changeSets()) + 1
+		build()
+		answer(waitQuestion("build_outside"), "照樣施工（包含這些功能）")
+		if cs := builtNow("going on", n); attrs(cs[0])["status"] != policy.StatusBuilt {
+			t.Fatalf("going on did not build: %v", attrs(cs[0])["status"])
+		}
+	}
+	n := len(changeSets()) + 1
+	build()
+	cs = builtNow("the learned construction", n)
+	if !strings.Contains(fmt.Sprint(attrs(cs[0])["notice"]), "沒有問你") || open("build_outside") != nil {
+		t.Fatalf("learned: no question, a notice: %v", attrs(cs[0])["notice"])
+	}
+
+	// 4. Major or high risk: the block alone first; the rest becomes dashed
+	// blocks, and TealPrint asks whether to keep them.
+	risky := `{"goal": "大改", "risk": "high", "items": ` + one + `, "newBlocks": [], "newDependencies": [], "doneWhen": ["可以用"], "questions": [], "gaps": []}`
+	narrowed := `{"goal": "只做戰鬥", "risk": "low", "items": ` + one + `,
+		"newBlocks": [{"ref": "N1", "name": "音效", "description": "之後再做", "parent": "", "files": [], "status": "planned"}],
+		"newDependencies": [], "doneWhen": ["可以用"], "questions": [], "gaps": []}`
+	pl.next(risky, narrowed)
+	n = len(changeSets()) + 2 // the risky proposal, then the narrowed one
+	call("POST", "/requests", map[string]any{"text": "施工「戰鬥」", "scope": []string{"combat"}, "build": true})
+	cs = builtNow("the narrowed construction", n)
+	if attrs(cs[0])["status"] != policy.StatusBuilt || attrs(cs[1])["status"] != policy.StatusSuperseded {
+		t.Fatalf("narrowed: %v / %v", attrs(cs[0])["status"], attrs(cs[1])["status"])
+	}
+	q = waitQuestion("build_scope")
+	if !strings.Contains(fmt.Sprint(attrs(q)["text"]), "音效") {
+		t.Fatalf("the scope question names the dashed block: %v", attrs(q)["text"])
+	}
+	exists := func(name string) bool {
+		found := false
+		en.Projection().Read(func(g *graph.Graph, _ int64) {
+			for _, n := range g.Nodes() {
+				if n.Type == "Block" && n.Attrs["name"] == name {
+					found = true
+				}
+			}
+		})
+		return found
+	}
+	if !exists("音效") {
+		t.Fatal("the dashed block was not made")
+	}
+	answer(q, "不要，移除這些虛線積木")
+	if exists("音效") {
+		t.Fatal("the dashed block is still there after removing it")
+	}
+
+	// 5. An ordinary request is never approved by itself.
+	pl.next(proposal(one, `[]`))
+	n = len(changeSets()) + 1
 	if code, _ := call("POST", "/requests", map[string]any{"text": "看看就好", "scope": []string{"combat"}}); code != 200 {
 		t.Fatal("plain request failed")
 	}
-	cs = waitFor("the plain proposal", func(cs []map[string]any) bool { return len(cs) == 4 })
+	cs = waitFor("the plain proposal", func(cs []map[string]any) bool { return len(cs) == n })
 	time.Sleep(200 * time.Millisecond)
 	if st := attrs(changeSets()[0])["status"]; st != policy.StatusProposed {
 		t.Fatalf("a plain request must wait for approval, got %v", st)
+	}
+}
+
+// Changes made outside TealPrint are confirmed before the next construction
+// (spec 9, R7): one question per block; recorded as "外部修改" marks (the
+// diff, rollable on its own) or rolled back; learned after three times.
+func TestExternalChangesAreConfirmedBeforeBuilding(t *testing.T) {
+	root := gitRepo(t)
+	reg := types.NewRegistry()
+	st := memory.New()
+	en := engine.New(st, projection.New(reg), reg, capability.NewRegistry())
+	en.SetGuard(policy.Guard)
+	mk := func(payload any) engine.Command {
+		raw, _ := json.Marshal(payload)
+		return engine.Command{Type: engine.CreateNode, Payload: raw}
+	}
+	edge, _ := json.Marshal(map[string]any{"type": "binds", "from": "combat", "to": "art"})
+	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{
+		mk(map[string]any{"id": "combat", "type": "Block", "attrs": map[string]any{"name": "戰鬥", "status": "constructed"}}),
+		mk(map[string]any{"id": "art", "type": "Artifact", "attrs": map[string]any{"path": "src/combat"}}),
+		{Type: engine.CreateEdge, Payload: edge},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pl := &scripted{texts: []string{`{"goal": "施工", "risk": "low", "items": [{"block": "B1", "degree": "small", "summary": "做", "targetStatus": "constructed"}],
+		"newBlocks": [], "newDependencies": [], "doneWhen": ["可以用"], "questions": [], "gaps": []}`}}
+	s := api.New(oneProject{api.Runtime{Engine: en, Types: reg}}, "user")
+	project := build.Project{ID: "p", Root: root, Engine: en, Objects: st}
+	flowapi.Mount(s, flowapi.Deps{
+		Project:    func(context.Context, string) (build.Project, error) { return project, nil },
+		Planner:    pl,
+		Runner:     &build.Runner{Builder: builder{root}, Tokens: s, MCPURL: func(string) string { return "" }},
+		Background: context.Background(),
+	})
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	call := func(method, path string, body any) (int, map[string]any) {
+		var buf bytes.Buffer
+		if body != nil {
+			json.NewEncoder(&buf).Encode(body)
+		}
+		req, _ := http.NewRequest(method, srv.URL+"/v1/projects/p"+path, &buf)
+		req.Header.Set("Authorization", "Bearer user")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	flow := func(k string) []map[string]any {
+		_, raw := call("GET", "/flow", nil)
+		var out []map[string]any
+		for _, x := range raw[k].([]any) {
+			out = append(out, x.(map[string]any))
+		}
+		return out
+	}
+	attrs := func(n map[string]any) map[string]any { return n["attrs"].(map[string]any) }
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if ok() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s: %+v", what, flow("changeSets"))
+	}
+	newestBuilt := func(n int) bool {
+		cs := flow("changeSets")
+		return len(cs) == n && attrs(cs[0])["status"] == policy.StatusBuilt
+	}
+	openExternal := func() map[string]any {
+		for _, q := range flow("questions") {
+			if attrs(q)["kind"] == "external" && attrs(q)["status"] == "open" {
+				return q
+			}
+		}
+		return nil
+	}
+	build1 := func() {
+		call("POST", "/requests", map[string]any{"text": "施工「戰鬥」", "scope": []string{"combat"}, "build": true})
+	}
+	read := func(rel string) string {
+		b, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		return strings.ReplaceAll(string(b), "\r\n", "\n")
+	}
+	write := func(rel, content string) {
+		os.WriteFile(filepath.Join(root, filepath.FromSlash(rel)), []byte(content), 0o644)
+	}
+
+	// The first construction: what was there before is the baseline, not external.
+	build1()
+	until("the first construction", func() bool { return newestBuilt(1) })
+	if openExternal() != nil {
+		t.Fatal("code that was there before TealPrint is not an external change")
+	}
+
+	// Someone edits a file and adds one outside TealPrint.
+	write("src/combat/damage.ts", "export const d = 2;\n")
+	write("src/combat/extra.ts", "export const extra = true;\n")
+	build1()
+	var q map[string]any
+	until("the question about external changes", func() bool { q = openExternal(); return q != nil })
+	text := fmt.Sprint(attrs(q)["text"])
+	if !strings.Contains(text, "戰鬥") || !strings.Contains(text, "damage.ts") || !strings.Contains(text, "extra.ts") {
+		t.Fatalf("one question for the block, naming the changes: %s", text)
+	}
+	if cs := flow("changeSets"); attrs(cs[0])["status"] != policy.StatusApproved || attrs(cs[0])["waitingExternal"] != true {
+		t.Fatalf("the construction waits for the answer: %v", attrs(cs[0]))
+	}
+	call("POST", "/questions/"+q["id"].(string)+"/answer", map[string]string{"answer": "記下來（是這個積木的改動）"})
+	until("the construction after recording", func() bool { return newestBuilt(2) })
+	marks, _ := build.ReadMarks(context.Background(), en.Log())
+	var ext []build.MarkRecord
+	for _, m := range marks {
+		if m.Fields["external"] == true {
+			ext = append(ext, m)
+		}
+	}
+	if len(ext) != 2 || ext[0].Actor != events.ActorUser || ext[0].Blocks[0] != "combat" {
+		t.Fatalf("external marks = %+v", ext)
+	}
+	var damage build.MarkRecord
+	for _, m := range ext {
+		if m.Path() == "src/combat/damage.ts" {
+			damage = m
+		}
+	}
+	if !strings.Contains(fmt.Sprint(damage.Fields["preview"]), "+export const d = 2;") {
+		t.Errorf("the mark is the diff: %v", damage.Fields["preview"])
+	}
+
+	// One external change can be rolled back on its own.
+	if code, out := call("POST", "/marks/"+strconv.FormatInt(damage.Seq, 10)+"/revert", nil); code != 200 {
+		t.Fatalf("revert the external change: %d %v", code, out)
+	}
+	if got := read("src/combat/damage.ts"); got != "export const d = 1;\n" {
+		t.Fatalf("after rolling back: %q", got)
+	}
+	if read("src/combat/extra.ts") == "" {
+		t.Fatal("the other external change was rolled back too")
+	}
+
+	// "Changed by mistake": the files go back to how TealPrint left them.
+	write("src/combat/damage.ts", "export const d = 9;\n")
+	build1()
+	until("the next question", func() bool { q = openExternal(); return q != nil })
+	call("POST", "/questions/"+q["id"].(string)+"/answer", map[string]string{"answer": "改錯了，回滾成 TealPrint 上次留下的樣子"})
+	until("the construction after rolling back", func() bool { return newestBuilt(3) })
+	if got := read("src/combat/damage.ts"); got != "export const d = 1;\n" {
+		t.Fatalf("rolled back to: %q", got)
+	}
+
+	// Recording three times teaches TealPrint; then it records by itself and says so.
+	for i := 0; i < 3; i++ {
+		write("src/combat/damage.ts", fmt.Sprintf("export const d = %d;\n", 10+i))
+		build1()
+		until("a question", func() bool { q = openExternal(); return q != nil })
+		call("POST", "/questions/"+q["id"].(string)+"/answer", map[string]string{"answer": "記下來（是這個積木的改動）"})
+		until("the construction", func() bool { return newestBuilt(4 + i) })
+	}
+	write("src/combat/damage.ts", "export const d = 20;\n")
+	build1()
+	until("the learned construction", func() bool { return newestBuilt(7) })
+	cs := flow("changeSets")
+	if openExternal() != nil || !strings.Contains(fmt.Sprint(attrs(cs[0])["notice"]), "沒有問你") {
+		t.Fatalf("learned: no question, a notice: %v", attrs(cs[0])["notice"])
+	}
+}
+
+// docModel answers by what is asked: document questions, the document, or a plan.
+type docModel struct{ mu sync.Mutex }
+
+func (m *docModel) Complete(_ context.Context, req llm.Request) (llm.Response, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	props, _ := req.Schema["properties"].(map[string]any)
+	switch {
+	case props["markdown"] != nil:
+		return llm.Response{Text: `{"markdown": "# 遊戲\n\n## 目的\n給朋友玩。\n", "blocks": ["B1"]}`}, nil
+	case props["summary"] != nil:
+		return llm.Response{Text: `{"summary": "一個遊戲", "questions": [{"text": "給誰玩？", "options": ["朋友", "公開"]}]}`}, nil
+	}
+	return llm.Response{Text: `{"goal": "施工", "risk": "low", "items": [{"block": "B1", "degree": "small", "summary": "做", "targetStatus": "constructed"}],
+		"newBlocks": [], "newDependencies": [], "doneWhen": ["可以用"], "questions": [], "gaps": []}`}, nil
+}
+
+// Construction waits for the working document (spec 7): ask, answer, it is
+// written; an edit to it can become a construction.
+func TestWorkingDocumentComesFirst(t *testing.T) {
+	root := gitRepo(t)
+	reg := types.NewRegistry()
+	st := memory.New()
+	en := engine.New(st, projection.New(reg), reg, capability.NewRegistry())
+	en.SetGuard(policy.Guard)
+	raw, _ := json.Marshal(map[string]any{"id": "combat", "type": "Block", "attrs": map[string]any{"name": "戰鬥", "status": "constructed"}})
+	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: raw}}); err != nil {
+		t.Fatal(err)
+	}
+	s := api.New(oneProject{api.Runtime{Engine: en, Types: reg}}, "user")
+	project := build.Project{ID: "p", Root: root, Engine: en, Objects: st}
+	flowapi.Mount(s, flowapi.Deps{
+		Project:           func(context.Context, string) (build.Project, error) { return project, nil },
+		Planner:           &docModel{},
+		Runner:            &build.Runner{Builder: builder{root}, Tokens: s, MCPURL: func(string) string { return "" }},
+		Background:        context.Background(),
+		RequireProjectDoc: true,
+	})
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	call := func(method, path string, body any) (int, map[string]any) {
+		var buf bytes.Buffer
+		if body != nil {
+			json.NewEncoder(&buf).Encode(body)
+		}
+		req, _ := http.NewRequest(method, srv.URL+"/v1/projects/p"+path, &buf)
+		req.Header.Set("Authorization", "Bearer user")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	list := func(k string) []map[string]any {
+		path := "/flow"
+		if k == "documents" {
+			path = "/docs"
+		}
+		_, raw := call("GET", path, nil)
+		var out []map[string]any
+		for _, x := range raw[k].([]any) {
+			out = append(out, x.(map[string]any))
+		}
+		return out
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if ok() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	openQ := func(kind string) map[string]any {
+		for _, q := range list("questions") {
+			a := q["attrs"].(map[string]any)
+			if a["kind"] == kind && a["status"] == "open" {
+				return q
+			}
+		}
+		return nil
+	}
+
+	// No document yet: a proposal can be made, but not built.
+	call("POST", "/requests", map[string]any{"text": "加入暴擊"})
+	until("the proposal", func() bool { return len(list("changeSets")) == 1 })
+	cs := list("changeSets")[0]
+	if code, out := call("POST", "/changesets/"+cs["id"].(string)+"/approve", nil); code != http.StatusConflict || !strings.Contains(fmt.Sprint(out["error"]), "工作文檔") {
+		t.Fatalf("building without a working document: %d %v", code, out)
+	}
+
+	// Questions first; answering the last one writes the document.
+	call("POST", "/docs/project/ask", nil)
+	var q map[string]any
+	until("the document's question", func() bool { q = openQ("doc"); return q != nil })
+	call("POST", "/questions/"+q["id"].(string)+"/answer", map[string]string{"answer": "朋友"})
+	until("the written document", func() bool {
+		d := list("documents")
+		return len(d) == 1 && d[0]["status"] == "written" && strings.Contains(fmt.Sprint(d[0]["content"]), "給朋友玩")
+	})
+	doc := list("documents")[0]
+	if doc["path"] != ".tealprint/project.md" || len(doc["blocks"].([]any)) != 1 {
+		t.Fatalf("document = %v", doc)
+	}
+
+	// Now the construction can start.
+	if code, out := call("POST", "/changesets/"+cs["id"].(string)+"/approve", nil); code != 200 {
+		t.Fatalf("approve with the document: %d %v", code, out)
+	}
+	until("the construction", func() bool {
+		c := list("changeSets")[0]["attrs"].(map[string]any)
+		return c["status"] == policy.StatusBuilt
+	})
+	if openQ("external") != nil {
+		t.Fatal("the document TealPrint wrote is not an external change")
+	}
+
+	// The user edits the document in TealPrint: asked whether to build from it.
+	if code, _ := call("PUT", "/docs/"+doc["id"].(string), map[string]string{"content": "# 遊戲\n\n## 目的\n公開發行。\n"}); code != 200 {
+		t.Fatal("save failed")
+	}
+	until("the question about the edit", func() bool { q = openQ("doc_changed"); return q != nil })
+	if !strings.Contains(fmt.Sprint(q["attrs"].(map[string]any)["diff"]), "+公開發行。") {
+		t.Errorf("the question carries the diff: %v", q["attrs"])
+	}
+	before := len(list("requests"))
+	call("POST", "/questions/"+q["id"].(string)+"/answer", map[string]string{"answer": "依照修改提出施工"})
+	until("the request from the edit", func() bool { return len(list("requests")) == before+1 })
+	if text := fmt.Sprint(list("requests")[0]["attrs"].(map[string]any)["text"]); !strings.Contains(text, "公開發行") {
+		t.Errorf("the request carries the edit: %s", text)
+	}
+	// An edit made to the file outside TealPrint is the user's version too.
+	os.WriteFile(filepath.Join(root, ".tealprint", "project.md"), []byte("# 遊戲\n\n## 目的\n公開發行，支援手機。\n"), 0o644)
+	until("the outside edit", func() bool {
+		d := list("documents")
+		return d[0]["version"].(float64) == 3 && openQ("doc_changed") != nil
+	})
+}
+
+// A working document already in the folder counts at once, even before
+// anyone opened the documents (for example TealPrint's own, or a clone).
+func TestAnExistingWorkingDocumentLetsConstructionStart(t *testing.T) {
+	root := gitRepo(t)
+	os.MkdirAll(filepath.Join(root, ".tealprint"), 0o755)
+	os.WriteFile(filepath.Join(root, ".tealprint", "project.md"), []byte("# 已經寫好的工作文檔\n"), 0o644)
+	reg := types.NewRegistry()
+	st := memory.New()
+	en := engine.New(st, projection.New(reg), reg, capability.NewRegistry())
+	en.SetGuard(policy.Guard)
+	raw, _ := json.Marshal(map[string]any{"id": "combat", "type": "Block", "attrs": map[string]any{"name": "戰鬥", "status": "constructed"}})
+	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: raw}}); err != nil {
+		t.Fatal(err)
+	}
+	s := api.New(oneProject{api.Runtime{Engine: en, Types: reg}}, "user")
+	project := build.Project{ID: "p", Root: root, Engine: en, Objects: st}
+	flowapi.Mount(s, flowapi.Deps{
+		Project:           func(context.Context, string) (build.Project, error) { return project, nil },
+		Planner:           &docModel{},
+		Runner:            &build.Runner{Builder: builder{root}, Tokens: s, MCPURL: func(string) string { return "" }},
+		Background:        context.Background(),
+		RequireProjectDoc: true,
+	})
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	post := func(path string, body any) (int, map[string]any) {
+		var buf bytes.Buffer
+		json.NewEncoder(&buf).Encode(body)
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/projects/p"+path, &buf)
+		req.Header.Set("Authorization", "Bearer user")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	post("/requests", map[string]any{"text": "加入暴擊"})
+	var csID string
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && csID == ""; time.Sleep(50 * time.Millisecond) {
+		en.Projection().Read(func(g *graph.Graph, _ int64) {
+			for _, n := range g.Nodes() {
+				if n.Type == "ChangeSet" && n.Attrs["status"] == policy.StatusProposed {
+					csID = n.ID
+				}
+			}
+		})
+	}
+	if code, out := post("/changesets/"+csID+"/approve", nil); code != 200 {
+		t.Fatalf("approve with a document in the folder: %d %v", code, out)
 	}
 }

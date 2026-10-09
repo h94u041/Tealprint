@@ -82,7 +82,7 @@ func CheckRevert(ctx context.Context, p Project, seq int64) (RevertCheck, *MarkR
 		c.Cannot = "這個改動已經撤回了"
 	case m.Path() == "":
 		c.Cannot = "指令（例如安裝、卸載）的效果無法自動還原；可以交給 AI 處理（例如把套件卸載）"
-	case m.ChangeSet == "":
+	case m.ChangeSet == "" && str(m.Fields["snapshot"]) == "":
 		c.Cannot = "這筆是補標，不是施工的改動"
 	}
 	if c.Cannot != "" {
@@ -126,11 +126,16 @@ func RevertMark(ctx context.Context, p Project, seq int64, confirm bool) (Revert
 	if c.needsConfirm() && !confirm {
 		return c, ErrNeedsConfirm
 	}
-	cs, ok := p.Engine.Projection().Detail(m.ChangeSet)
-	if !ok {
-		return c, fmt.Errorf("%w：這次施工的紀錄不見了", ErrResolution)
+	// A construction's change goes back to before that construction; an
+	// external change to how TealPrint had left the file.
+	hash := str(m.Fields["snapshot"])
+	if m.ChangeSet != "" {
+		cs, ok := p.Engine.Projection().Detail(m.ChangeSet)
+		if !ok {
+			return c, fmt.Errorf("%w：這次施工的紀錄不見了", ErrResolution)
+		}
+		hash, _ = cs.Node.Attrs["snapshot"].(string)
 	}
-	hash, _ := cs.Node.Attrs["snapshot"].(string)
 	if hash == "" {
 		return c, fmt.Errorf("%w：這次施工沒有快照", ErrResolution)
 	}
@@ -154,6 +159,10 @@ func RevertMark(ctx context.Context, p Project, seq int64, confirm bool) (Revert
 			drafts = append(drafts, events.Draft{ID: ids.New(), Type: "ChangeReverted", Stream: events.StreamAction, Actor: events.ActorUser, Payload: raw})
 		}
 	}
+	if m.ChangeSet == "" { // an external change: only this one
+		raw, _ := json.Marshal(map[string]any{"of": m.Seq, "path": m.Path(), "because": seq})
+		drafts = append(drafts, events.Draft{ID: ids.New(), Type: "ChangeReverted", Stream: events.StreamAction, Actor: events.ActorUser, Payload: raw})
+	}
 	// Same construction, earlier marks of the same file: the restore took them back too.
 	for _, o := range marks {
 		if o.Path() == m.Path() && o.Seq < m.Seq && o.ChangeSet == m.ChangeSet && !o.Reverted() {
@@ -162,6 +171,9 @@ func RevertMark(ctx context.Context, p Project, seq int64, confirm bool) (Revert
 		}
 	}
 	if _, err := p.Engine.Record(ctx, drafts); err != nil {
+		return c, err
+	}
+	if err := AdvanceBaseline(ctx, p, []string{m.Path()}, "撤回改動"); err != nil {
 		return c, err
 	}
 	// A file that no longer exists leaves the blueprint, so no block claims code that is gone.

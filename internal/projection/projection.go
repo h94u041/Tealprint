@@ -213,6 +213,8 @@ type SkeletonNode struct {
 	Status string `json:"status,omitempty"`
 	// Missing lists what a partial block still lacks.
 	Missing []string `json:"missing,omitempty"`
+	// DocMismatch says how the feature does not conform to the working document yet.
+	DocMismatch string `json:"docMismatch,omitempty"`
 	// Parent is the block that contains this one.
 	Parent string `json:"parent,omitempty"`
 	// Position is a manually placed [x, z]; manual positions are never moved by layout.
@@ -252,7 +254,8 @@ func (p *Projection) Skeleton() Skeleton {
 			ID: n.ID, Type: n.Type, Name: name, Layer: layers[n.ID],
 			Revision: n.Revision, Provisional: n.Provisional, Actor: n.Actor,
 			Status: statuses[n.ID], Missing: strings(n.Attrs["missing"]), Parent: parents[n.ID],
-			Position: position(n.Attrs["position"]), Origin: origin,
+			DocMismatch: text(n.Attrs["docMismatch"]),
+			Position:    position(n.Attrs["position"]), Origin: origin,
 		})
 	}
 	for _, e := range p.g.Edges() {
@@ -330,3 +333,6 @@ func cloneAttrs(a map[string]any) map[string]any {
 	}
 	return maps.Clone(a)
 }
+
+// text reads a string stored in attrs.
+func text(v any) string { s, _ := v.(string); return s }

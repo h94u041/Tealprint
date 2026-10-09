@@ -20,6 +20,7 @@ type leaf struct {
 	key, name, description string
 	spec                   []string
 	todo                   []string // parts still to build: dashed blocks inside the feature
+	mismatch               string   // how it does not conform to the project document yet (Claude's judgment for now)
 	binds                  []string // code owned by this feature
 	shares                 []string // code also used by this feature but owned elsewhere
 }
@@ -50,7 +51,8 @@ var areas = []area{
 			{key: "ids", name: "全域唯一 ID", description: "UUIDv7，依時間排序", spec: []string{"4.5"}, binds: []string{"internal/ids"}},
 			{key: "storage", name: "儲存與格式遷移", description: "SQLite 與內容雜湊物件檔；格式帶版本，遷移前先備份", spec: []string{"4.6"}, binds: []string{"internal/store", "capabilities/store"}},
 			{key: "portable", name: "匯出與匯入", description: "完整匯出事件，匯入時逐筆驗證雜湊", spec: []string{"4.6"}, binds: []string{"internal/portable"}},
-			{key: "actions", name: "施工動作串流", description: "記下施工者的每個工具呼叫與檔案寫入", spec: []string{"4.4"}},
+			{key: "actions", name: "施工動作串流", description: "記下施工者的每個工具呼叫、檔案寫入、指令判定與進度（action 串流，和 domain 共用雜湊鏈）", spec: []string{"4.4"},
+				shares: []string{"internal/build"}},
 		}},
 	{key: "model", name: "積木模型", description: "積木、Contract、名詞與它們之間的關係", deps: on("record"),
 		leaves: []leaf{
@@ -59,7 +61,8 @@ var areas = []area{
 			{key: "projection", name: "投影與骨架", description: "從事件重建目前狀態；提供骨架與細節", spec: []string{"2", "13.3"}, binds: []string{"internal/projection"}},
 			{key: "flow", name: "流程物件", description: "Request、ChangeSet、Question 已經是圖裡的節點類型", spec: []string{"4.3"},
 				todo: []string{"Phase、Delivery、Task、Revision、TestRun"}, shares: []string{"internal/types"}},
-			{key: "definitions", name: "名詞表", description: "名詞與別名；AI 用到未定義的名詞要先提案", spec: []string{"0", "10"}},
+			{key: "definitions", name: "名詞表", description: "名詞是圖裡的節點，規劃時會參考；施工者用到未定義的名詞要先提案（MCP propose_definition）", spec: []string{"0", "10"},
+				todo: []string{"名詞的別名"}, shares: []string{"internal/plan", "internal/mcpserver"}},
 		}},
 	{key: "extend", name: "擴充機制", description: "可替換的模組與合約測試，體驗之後可以換做法", deps: on("record"),
 		leaves: []leaf{
@@ -77,7 +80,8 @@ var areas = []area{
 			{key: "impact", name: "影響分析與修改程度", description: "沿著依賴算出間接受影響的功能區；修改程度由提案標示", spec: []string{"3.2", "13.1"},
 				shares: []string{"internal/graph"}},
 			{key: "policy", name: "確認機制", description: "誰能決定什麼、什麼算重大、各確認點的預設；沒有安全網時自動收緊", spec: []string{"5.1", "5.2", "5.3"},
-				todo: []string{"由記憶自動調整 Policy", "確認點的設定畫面"}, binds: []string{"internal/policy"}},
+				todo: []string{"所有確認點都由記憶自動調整（目前只有施工超出界線與外部修改會學習）", "確認點的設定畫面"}, binds: []string{"internal/policy"},
+				mismatch: "工作文檔原則 7：每個確認點都要「預設問、agent 判斷、依情況種類學習」；目前只有施工超出界線與外部修改會學習，其他確認點的等級還是固定的"},
 			{key: "focus", name: "Focus", description: "你最近碰過的地方由你決定", spec: []string{"5.4"}},
 		}},
 	{key: "connect", name: "連線", description: "所有客戶端都透過同一套本機 API 連到核心，各有身分", deps: on("record", "model", "change", "build", "memory", "ai"),
@@ -119,8 +123,8 @@ var areas = []area{
 			{key: "shell", name: "桌面程式與核心啟動", description: "啟動核心、token 只在記憶體；關閉或當掉時核心跟著結束", spec: []string{"3.1", "14"},
 				binds: []string{"desktop/main.go", "desktop/core.go", "desktop/hide_windows.go"}},
 			{key: "client", name: "前端 API 客戶端", description: "介面透過唯一的 client 連到核心", spec: []string{"3.4", "12"}, binds: []string{"desktop/frontend/src/api"}},
-			{key: "scene", name: "立體積木圖", description: "玻璃積木、線條表示狀態、依賴線上的電流、拖拉擺放、施工中發光與順時鐘進度環", spec: []string{"13.1"},
-				todo: []string{"打開大積木看內部", "Focus 光暈", "修改程度顏色"}, binds: []string{"desktop/frontend/src/view3d/BlockScene.tsx"}},
+			{key: "scene", name: "立體積木圖", description: "玻璃積木、線條表示狀態、拖拉擺放、施工中發光與順時鐘進度環；點兩下打開積木看內部（2 層，打開時才載入）；三種線的檢視：依賴（電流）、同批次、不符文檔", spec: []string{"13.1"},
+				todo: []string{"Focus 光暈", "修改程度顏色"}, binds: []string{"desktop/frontend/src/view3d/BlockScene.tsx"}},
 			{key: "layout", name: "版面規則", description: "手動擺放的不動；其他靠近核心但保持距離", spec: []string{"13.2"},
 				todo: []string{"平滑移動動畫"}, binds: []string{"desktop/frontend/src/view3d/layout.ts"}},
 			{key: "panels", name: "工作台版面", description: "像 VS Code 的工作台：標題列與命令中心、活動列、可調寬的側邊欄、編輯器分頁（積木圖、積木、施工對話、設定）與麵包屑、底部面板、狀態列、命令選單與快捷鍵、深色與淺色主題", spec: []string{"13.3", "13.5"},
@@ -160,9 +164,11 @@ var areas = []area{
 		leaves: []leaf{
 			{key: "attribution", name: "Revision 與逐段歸屬", description: "施工前後比對，變更逐段歸屬到積木", spec: []string{"8"}},
 			{key: "rollback", name: "單一積木回滾", description: "只撤回這個積木的段落，依賴的積木標記後讓你確認", spec: []string{"8"}},
-			{key: "external", name: "外部修改偵測", description: "不是經過 TealPrint 的修改，建議歸屬讓你確認", spec: []string{"8"}},
+			{key: "external", name: "外部修改偵測", description: "以 TealPrint 上次留下的樣子為基準，認出所有沒經過 TealPrint 的修改（含中間的 commit）；施工前每個積木問一題，記成可單獨回滾的「外部修改」差異，或回滾；會依正回饋學習", spec: []string{"8", "9"},
+				shares: []string{"internal/build"}},
 			{key: "lineage", name: "拆分與合併的血統", description: "積木拆分或合併後，舊歷史跟著對應", spec: []string{"8"}},
-			{key: "git", name: "與 Git 並存", description: "不改寫 Git 歷史；v1 單一分支，切換時暫停提醒", spec: []string{"8"}},
+			{key: "git", name: "與 Git 並存", description: "不改寫 Git 歷史：施工者的 Git 寫入指令一律拒絕，快照與比對只讀 Git", spec: []string{"8"},
+				todo: []string{"切換分支時暫停並提醒"}, shares: []string{"internal/build", "internal/hands"}},
 		}},
 	{key: "ai", name: "AI 模型與檢索", description: "可切換的 LLM 與不累積毛病的檢索", deps: on("extend", "model"),
 		leaves: []leaf{
@@ -196,11 +202,15 @@ var areas = []area{
 	{key: "build", name: "施工", description: "需求變成提案，批准後交給施工者，結果以暫定狀態回來", deps: on("record", "model", "change", "revision", "drift", "ai", "memory", "hands"),
 		leaves: []leaf{
 			{key: "request", name: "需求與提案", description: "Request 保留原話；LLM 對照積木圖提出 ChangeSet，引用都經過驗證，歧義變成問題；大型專案依資料夾摘要，積木可以綁整個資料夾", spec: []string{"7"},
-				binds: []string{"internal/plan"}},
+				binds:    []string{"internal/plan"},
+				mismatch: "工作文檔原則 3：狀態不能宣告；規劃 AI 仍然替新積木宣告狀態（newBlocks.status），確認施工時也照 targetStatus 寫入，而不是由檢查得出"},
+			{key: "workdoc", name: "工作文檔功能", description: "先問答釐清，寫出專案總文檔（.tealprint/project.md）才施工；需求問答後寫需求工作文檔；每個版本都在紀錄裡；你在介面或檔案裡改文檔會被認出來，並問要不要依照修改施工", spec: []string{"7"},
+				binds: []string{"internal/docs"}, todo: []string{"文檔的段落對應到積木"}},
 			{key: "scheduler", name: "施工排程", description: "每個專案一次一個施工", spec: []string{"7"},
 				todo: []string{"多個 Task 依依賴排序", "Agent 的平行化判斷"}, shares: []string{"internal/build"}},
 			{key: "builder", name: "施工者（內建 coding agent）", description: "用設定的模型寫程式：在專案內讀檔、改檔、搜尋、執行指令，透過 MCP 使用 harness 的工具；每個動作都記錄。Claude Code 保留為可替換的施工者", spec: []string{"7"},
-				binds: []string{"capabilities/builder"}},
+				binds:    []string{"capabilities/builder"},
+				mismatch: "工作文檔原則 2（施工標記鐵則）：可替換的 Claude Code 施工者不會標記改動，它改的檔案只能列在「沒有標記的變更」"},
 			{key: "marking", name: "施工標記（鐵則）", description: "每個實際改動（檔案新增、修改、刪除，安裝或卸載等指令）都標記到積木，存下差異與輸出；同一個改動可以重複標記給多個積木；沒標記不能改、不能結束；新檔案自動對應到標記的積木", spec: []string{"7"},
 				shares: []string{"internal/build", "capabilities/builder"}},
 			{key: "changes", name: "改動的掌控（CRUD）", description: "每個改動可以查看、改標籤、請 AI 修改、單獨撤回（影響更多時先問）；全部記錄；改動有人性化的標籤；每個積木的變動歷史依功能分線整理", spec: []string{"7"},

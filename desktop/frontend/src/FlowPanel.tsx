@@ -265,7 +265,8 @@ function ChangeSetCard(props: {
         </>
       )}
       {(a.warnings ?? []).length > 0 && <div className="warn-box">{a.warnings.join("；")}</div>}
-      {a.held && <div className="warn-box">從積木按了「施工」，但{a.held}。</div>}
+      {a.held && <div className="warn-box">{a.held}</div>}
+      {a.notice && <div className="notice-box">{a.notice}</div>}
 
       {questions.map((q) => (
         <QuestionBox key={q.id} q={q} busy={busy} onAnswer={(ans) => act(() => client.answer(q.id, ans))} />

@@ -33,6 +33,7 @@ const (
 	KindSettings = "settings" // build, package and tool settings
 	KindDocs     = "docs"     // documents
 	KindOther    = "other"    // anything else: assets, data, notes (not yet judged)
+	KindWorkDocs = "workdocs" // TealPrint's working documents (.tealprint/)
 )
 
 var settingsNames = map[string]bool{
@@ -53,6 +54,8 @@ func FileKind(rel string) string {
 	base := path.Base(rel)
 	lower := strings.ToLower(base)
 	switch {
+	case strings.HasPrefix(rel, ".tealprint/"):
+		return KindWorkDocs
 	case strings.HasPrefix(rel, ".github/") || strings.HasPrefix(rel, ".vscode/") || strings.HasPrefix(rel, ".devcontainer/"):
 		return KindSettings
 	case settingsNames[base], strings.HasPrefix(base, "."), strings.HasPrefix(lower, "requirements") && strings.HasSuffix(lower, ".txt"):

@@ -1513,3 +1513,206 @@ kbd {
 .be-build-small:hover {
   background: color-mix(in srgb, var(--teal) 12%, transparent);
 }
+
+/* TealPrint did not ask (learned), but tells (spec 5.2) */
+.notice-box,
+.msg.system.notice {
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-left: 2px solid var(--vsc-info);
+  background: color-mix(in srgb, var(--vsc-info) 8%, transparent);
+  color: var(--vsc-fg);
+  font-size: 12px;
+  text-align: left;
+}
+
+/* Working documents (spec 7) */
+.doc-editor .be-facts .chip.block {
+  margin-right: 4px;
+}
+.doc-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.doc-body {
+  padding: 16px 0 24px;
+  font-size: 14px;
+  line-height: 1.7;
+}
+.doc-body .md-h1 {
+  font-size: 22px;
+}
+.doc-body .md-h2 {
+  font-size: 17px;
+  margin-top: 20px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--vsc-border);
+}
+.doc-draft {
+  width: 100%;
+  min-height: 60vh;
+  margin: 16px 0;
+  padding: 12px;
+  background: var(--vsc-input);
+  color: var(--vsc-fg);
+  border: 1px solid var(--vsc-input-border);
+  border-radius: 2px;
+  font-family: var(--vsc-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.doc-versions ul {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 16px 18px;
+}
+.doc-versions li {
+  padding: 3px 0;
+}
+.doc-versions .hint {
+  margin-left: 8px;
+}
+.doc-old {
+  max-height: 320px;
+  overflow: auto;
+  margin: 6px 0;
+  padding: 8px;
+  background: var(--vsc-input);
+  border-radius: 3px;
+  font-family: var(--vsc-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+/* Opening a block in the 3D view */
+.scene-path {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 6px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--vsc-editor) 75%, transparent);
+  border: 1px solid var(--vsc-border);
+  border-radius: 4px;
+  z-index: 5;
+}
+.scene-path button {
+  background: transparent;
+  border: 0;
+  color: var(--vsc-fg);
+  cursor: pointer;
+  padding: 1px 4px;
+  font-size: 12px;
+}
+.scene-path button:hover {
+  color: var(--vsc-link);
+}
+.scene-path .scene-up {
+  margin-left: 8px;
+  border: 1px solid var(--vsc-input-border);
+  border-radius: 3px;
+}
+.label.faded {
+  opacity: 0.18;
+}
+.label.room-label {
+  font-size: 14px;
+  font-weight: 600;
+}
+.room-loading {
+  font-weight: 400;
+  color: var(--vsc-muted);
+}
+
+/* Line views in the 3D view (spec 13.1) */
+.scene-lines {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: min(360px, 60%);
+}
+.seg {
+  display: flex;
+  background: color-mix(in srgb, var(--vsc-editor) 80%, transparent);
+  border: 1px solid var(--vsc-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.seg button {
+  background: transparent;
+  border: 0;
+  color: var(--vsc-muted);
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.seg button.on {
+  background: var(--vsc-selected-inactive);
+  color: var(--vsc-fg-strong);
+}
+.seg.small button {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+.lines-panel {
+  width: 100%;
+  padding: 6px;
+  background: color-mix(in srgb, var(--vsc-editor) 85%, transparent);
+  border: 1px solid var(--vsc-border);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.lines-panel ul {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  max-height: 260px;
+  overflow: auto;
+}
+.lines-panel li button {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 4px 6px;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  color: var(--vsc-fg);
+  text-align: left;
+  cursor: pointer;
+}
+.lines-panel li button:hover {
+  background: var(--vsc-hover);
+}
+.lines-panel li button.on {
+  background: color-mix(in srgb, #b39dff 18%, transparent);
+}
+.lines-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.label.ghost {
+  color: var(--vsc-muted);
+  text-shadow: none;
+  opacity: 0.55;
+}
+.label .tag.mismatch {
+  color: #ff9f6b;
+  border-color: #ff9f6b;
+}

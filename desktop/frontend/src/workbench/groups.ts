@@ -9,7 +9,8 @@ export type Tab =
   | { kind: "welcome" }
   | { kind: "settings" }
   | { kind: "block"; id: string }
-  | { kind: "session"; id: string };
+  | { kind: "session"; id: string }
+  | { kind: "doc"; id: string };
 
 export interface Group {
   tabs: Tab[];

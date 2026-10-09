@@ -154,6 +154,7 @@ var builtinNodes = []NodeType{
 	{Name: "ChangeSet", Version: 1, Description: "分析 Request 之後的變更提案與施工結果"},
 	{Name: "Question", Version: 1, Description: "問題式確認：Decision Required、Blueprint Gap、需要你決定的事"},
 	{Name: "Parameter", Version: 1, Description: "功能的可調整設定（色系、物理屬性、數值…），對應到程式碼裡的一個值"},
+	{Name: "Document", Version: 1, Description: "工作文檔：先問答釐清再寫，才開始作業；每個版本都記在紀錄裡（spec 7）"},
 }
 
 var memoryTargets = []string{"Block", "Contract", "Artifact"}
@@ -175,4 +176,5 @@ var builtinEdges = []EdgeType{
 	{Name: "affects", Version: 1, Description: "ChangeSet 要修改哪個積木", From: []string{"ChangeSet"}, To: []string{"Block"}},
 	{Name: "asks_about", Version: 1, Description: "問題與哪個節點有關", From: []string{"Question"}},
 	{Name: "configures", Version: 1, Description: "參數屬於哪個功能", From: []string{"Parameter"}, To: []string{"Block"}},
+	{Name: "documents", Version: 1, Description: "工作文檔寫到哪些積木", From: []string{"Document"}, To: []string{"Block"}},
 }

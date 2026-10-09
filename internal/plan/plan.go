@@ -68,6 +68,10 @@ type Item struct {
 	TargetStatus string `json:"targetStatus"`
 	// Outside is a block beyond the request's locked scope (a simple warning).
 	Outside bool `json:"outside,omitempty"`
+	// Minor is the planner's judgment that a change outside the locked scope
+	// is small enough not to ask about, in one sentence (D9: the agent may
+	// judge; the user still sees it). Empty means ask.
+	Minor string `json:"minor,omitempty"`
 }
 
 // NewBlock is a feature the proposal adds.
@@ -112,7 +116,7 @@ var Schema = func() map[string]any {
 		"risk": enum("low", "medium", "high"),
 		"items": arr(obj(map[string]any{
 			"block": str, "degree": enum("small", "notable", "major"), "summary": str,
-			"targetStatus": enum("unchanged", "partial", "constructed"),
+			"targetStatus": enum("unchanged", "partial", "constructed"), "minor": str,
 		})),
 		"newBlocks": arr(obj(map[string]any{
 			"ref": str, "name": str, "description": str, "parent": str, "files": strs,
@@ -199,7 +203,7 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 	var prompt strings.Builder
 	fmt.Fprintf(&prompt, "## 需求\n%s\n\n", in.Text)
 	if len(lockedLines) > 0 {
-		fmt.Fprintf(&prompt, "## 鎖定範圍\n這次只針對 %s（以及它裡面的功能）。items 盡量只列這些積木；真的必須改到其他積木時才列，並在 doneWhen 之外用一句話說明為什麼（使用者會看到提示）。\n\n", strings.Join(lockedLines, "、"))
+		fmt.Fprintf(&prompt, "## 鎖定範圍\n這次只針對 %s（以及它裡面的功能）。items 盡量只列這些積木；真的必須改到其他積木時才列，並在 doneWhen 之外用一句話說明為什麼（使用者會看到提示）。範圍外的修改預設會先問使用者；如果它很小、不值得打擾使用者（例如只改一行共用設定），在那個 item 的 minor 填一句理由，使用者會看到這個理由；其他情況 minor 留空字串。\n\n", strings.Join(lockedLines, "、"))
 	}
 	if len(in.Answers) > 0 {
 		prompt.WriteString("## 已回答的問題\n")
@@ -232,6 +236,11 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 	}
 	warnings := validate(&p, refs, names, in.Files)
 	// A locked request: items beyond the scope are kept, with a simple warning.
+	for i := range p.Items {
+		if len(locked) == 0 || locked[p.Items[i].Block] {
+			p.Items[i].Minor = "" // only changes outside a locked scope are judged
+		}
+	}
 	if len(locked) > 0 {
 		for i := range p.Items {
 			if !locked[p.Items[i].Block] {
@@ -284,6 +293,20 @@ func Propose(ctx context.Context, c Completer, en *engine.Engine, objects store.
 		return "", fmt.Errorf("plan: write ChangeSet: %w", err)
 	}
 	return csID, nil
+}
+
+// Describe lists the blueprint with short B-codes (see describe) and returns
+// the codes: B-code → block id.
+func Describe(g *graph.Graph) (string, map[string]string) {
+	refs, names := map[string]string{}, map[string]string{}
+	var out strings.Builder
+	describe(g, refs, names, &out)
+	return out.String(), refs
+}
+
+// Record keeps a model call's usage and answer on record (see record).
+func Record(ctx context.Context, en *engine.Engine, objects store.Objects, requestID string, resp llm.Response, callErr error) {
+	record(ctx, en, objects, requestID, resp, callErr)
 }
 
 // describe lists blocks with short B-codes, areas first with their features indented.

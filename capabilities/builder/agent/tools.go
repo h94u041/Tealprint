@@ -58,6 +58,8 @@ var localTools = []llm.Tool{
 		Schema: schema([]string{"path", "blocks"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "path": str("檔案路徑"), "blocks": blocksArg})},
 	{Name: "mark", Description: "標記檔案變更屬於哪些積木：指令造成、還沒標記的變更要用它補標；已標記的變更也可以再標給其他積木（重複標記代表這個改動也被那些功能包含）。",
 		Schema: schema([]string{"paths", "blocks"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "檔案路徑"}, "blocks": blocksArg, "note": str("說明（選填）")})},
+	{Name: "doc_mismatch", Description: "標記某個功能還不符合工作文檔（.tealprint/project.md 或這次的需求工作文檔），並寫出哪裡不符；做到符合之後用 conforms=true 取消標記。使用者會在積木圖的「不符文檔」檢視看到。",
+		Schema: schema([]string{"block"}, map[string]any{"block": str("積木 id"), "reason": str("哪裡不符合文檔（一兩句話）"), "conforms": map[string]any{"type": "boolean", "description": "已經符合文檔：取消標記"}})},
 	{Name: "search", Description: "用正規表示式搜尋檔案內容，回傳「檔案:行號: 內容」。",
 		Schema: schema([]string{"pattern"}, map[string]any{"pattern": str("正規表示式（Go 語法）"), "path": str("只搜尋這個資料夾或檔案"), "glob": str("只搜尋符合的檔名，例如 *.go")})},
 	{Name: "run_command", Description: "在專案根目錄執行一行指令，回傳輸出與結束碼。purpose 是 check（建置、測試、查看，不打算改東西）或 change（安裝或卸載套件、產生程式碼、格式化等會改東西的指令）；change 必須填 block。安裝與卸載套件一定算 change。指令造成的檔案變更會自動標記到 block。不要執行會等待輸入的指令。",
@@ -94,6 +96,7 @@ type workspace struct {
 	permit func(ctx context.Context, command string) build.Permission
 	// declare adds a parameter to a block (nil: parameters cannot be declared).
 	declare func(ctx context.Context, block string, d build.ParameterDecl) (string, error)
+	conform func(ctx context.Context, block, reason string) error
 	env     []string
 	// label is the human label the current tool call gave its change.
 	label  string
@@ -261,6 +264,8 @@ func (w *workspace) run(ctx context.Context, name string, input json.RawMessage)
 		return w.search(in.Pattern, in.Path, in.Glob)
 	case "declare_parameter":
 		return w.declareParameter(ctx, input)
+	case "doc_mismatch":
+		return w.docMismatch(ctx, input)
 	case "run_command":
 		return w.runCommand(ctx, in.Command, in.Purpose, in.Blocks, in.Block, in.TimeoutSeconds)
 	}
@@ -572,6 +577,38 @@ func (w *workspace) declareParameter(ctx context.Context, input json.RawMessage)
 		return "", err
 	}
 	return fmt.Sprintf("已把「%s」宣告為「%s」的參數（暫定，使用者確認後可以在參數頁調整）", in.Label, block.Name), nil
+}
+
+// docMismatch marks a feature as not (or again) conforming to the working document.
+func (w *workspace) docMismatch(ctx context.Context, input json.RawMessage) (string, error) {
+	var in struct {
+		Block    string `json:"block"`
+		Reason   string `json:"reason"`
+		Conforms bool   `json:"conforms"`
+	}
+	if err := json.Unmarshal(input, &in); err != nil {
+		return "", fmt.Errorf("參數不是有效的 JSON：%w", err)
+	}
+	block, err := w.resolveBlock(in.Block)
+	if err != nil {
+		return "", err
+	}
+	if w.conform == nil {
+		return "", errors.New("這次施工不能標記文檔符合與否")
+	}
+	reason := in.Reason
+	if in.Conforms {
+		reason = ""
+	} else if strings.TrimSpace(reason) == "" {
+		return "", errors.New("請寫出哪裡不符合文檔")
+	}
+	if err := w.conform(ctx, block.ID, reason); err != nil {
+		return "", err
+	}
+	if reason == "" {
+		return fmt.Sprintf("「%s」已標成符合文檔", block.Name), nil
+	}
+	return fmt.Sprintf("已把「%s」標成還不符合文檔：%s", block.Name, reason), nil
 }
 
 // maxImage is the largest picture read_file hands to the model.

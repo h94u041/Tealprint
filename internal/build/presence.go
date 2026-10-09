@@ -191,6 +191,17 @@ func AcceptCurrent(ctx context.Context, p Project, blockID, path string) error {
 	if d, ok := p.Engine.Projection().Detail(blockID); !ok || d.Node.Type != "Block" {
 		return fmt.Errorf("%w：找不到這個積木", ErrResolution)
 	}
+	// What changed since TealPrint last left the file: recorded as an
+	// external-change mark, the diff (R7-1).
+	if hash, changes, err := ExternalChanges(ctx, p); err == nil && hash != "" {
+		for _, c := range changes {
+			if c.Path == path {
+				c.Block = blockID
+				return RecordExternal(ctx, p, hash, []ExternalChange{c}, "接受現況")
+			}
+		}
+	}
+	// Without a baseline: the file as it is now.
 	data, err := os.ReadFile(filepath.Join(p.Root, filepath.FromSlash(path)))
 	op, label := opBaseline, "接受 "+path+" 現在的內容"
 	if errors.Is(err, os.ErrNotExist) {

@@ -215,6 +215,7 @@ export default function SessionView(props: {
             </div>
           </div>
         )}
+        {a.notice && <div className="msg system notice">{a.notice}</div>}
         <div className="msg system">
           提案：{a.goal}（{(a.items ?? []).length} 個積木要改{(a.newBlocks ?? []).length ? `、${a.newBlocks.length} 個新功能` : ""}）
           {(a.scope ?? []).length > 0 && `，鎖定在「${a.scope.map((id: string) => props.names.get(id) ?? id).join("」「")}」`}

@@ -167,10 +167,12 @@ func run() error {
 			code, err := p.Scan()
 			return code.Files, err
 		},
-		Planner:    gateway,
-		Runner:     runner,
-		Safety:     policy.SafetyNet{BlockRollback: false}, // spec 8 not built yet: the policy tightens itself
-		Background: ctx,
+		Planner: gateway,
+		// Construction waits for the project's working document (spec 7).
+		RequireProjectDoc: true,
+		Runner:            runner,
+		Safety:            policy.SafetyNet{BlockRollback: false}, // spec 8 not built yet: the policy tightens itself
+		Background:        ctx,
 	})
 	mountVersions(server, *home, func(id string) bool { _, busy := runner.Active(id); return busy }, reg)
 	projectapi.Mount(server, projectapi.Deps{Registry: reg, Active: func(id string) bool { _, busy := runner.Active(id); return busy }})

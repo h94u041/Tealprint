@@ -18,7 +18,7 @@ import (
 
 // managedAttrs are the attributes the blueprint owns. Anything else on a node,
 // such as "position", belongs to the user.
-var managedAttrs = []string{"key", "name", "description", "status", "missing", "spec", "path", "resolver", "meaning"}
+var managedAttrs = []string{"key", "name", "description", "status", "missing", "spec", "path", "resolver", "meaning", "docMismatch"}
 
 var managedEdges = map[string]bool{"contains": true, "depends_on": true, "binds": true, "shares": true}
 
@@ -65,7 +65,11 @@ func desired() ([]nodeSpec, []edgeSpec) {
 			if len(l.binds)+len(l.shares) > 0 {
 				status = graph.StatusConstructed
 			}
-			nodes = append(nodes, nodeSpec{lk, "Block", map[string]any{"name": l.name, "description": l.description, "status": status, "spec": l.spec}})
+			attrs := map[string]any{"name": l.name, "description": l.description, "status": status, "spec": l.spec}
+			if l.mismatch != "" {
+				attrs["docMismatch"] = l.mismatch
+			}
+			nodes = append(nodes, nodeSpec{lk, "Block", attrs})
 			edges = append(edges, edgeSpec{"contains", ak, lk, nil})
 			// What it still lacks: dashed blocks inside it, each one can be built.
 			for _, todo := range l.todo {

@@ -81,7 +81,7 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 		shell = defaultShell
 	}
 	ws := &workspace{root: job.Root, shell: shell, blocks: job.Blocks, on: on, unmarked: map[string]string{}, marked: map[string]string{},
-		permit: job.Permit, env: job.Env, declare: job.Declare}
+		permit: job.Permit, env: job.Env, declare: job.Declare, conform: job.Conform}
 	if ws.env == nil {
 		ws.env = hands.Env()
 	}

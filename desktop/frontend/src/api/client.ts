@@ -1,6 +1,39 @@
 // The single client the UI uses to reach the core (spec 3.4: transport changes
 // stay inside this file). Everything goes through the /v1 HTTP API.
 
+/** Blocks built from the same words of the user (spec 13.1). */
+export interface Batch {
+  id: string;
+  label: string;
+  changeSet: string;
+  at: string;
+  blocks: string[];
+}
+
+/** A working document (spec 7). */
+export interface DocView {
+  id: string;
+  name: string;
+  kind: "project" | "request";
+  path: string;
+  status: "asking" | "writing" | "written" | "failed";
+  version: number;
+  summary?: string;
+  error?: string;
+  changeSet?: string;
+  blocks: string[];
+  content: string;
+}
+
+export interface DocVersion {
+  version: number;
+  object: string;
+  actor: string;
+  reason: string;
+  at: string;
+  seq: number;
+}
+
 export interface SkeletonNode {
   id: string;
   type: string;
@@ -15,6 +48,8 @@ export interface SkeletonNode {
   position?: [number, number];
   /** "unowned" / "unowned-area": code that is not on the blueprint (spec 9). */
   origin?: string;
+  /** How the feature does not conform to the working document yet. */
+  docMismatch?: string;
 }
 
 export interface DriftFinding {
@@ -559,6 +594,38 @@ export class CoreClient {
   /** A request; scope locks it to blocks (the AI works on them only); images go with it. */
   request(text: string, scope?: string[], images?: ImageIn[]) {
     return this.post<{ request: string }>("/requests", { text, ...(scope?.length ? { scope } : {}), ...(images?.length ? { images } : {}) });
+  }
+
+  /** Same-batch lines: blocks built from the same words, by request or by message. */
+  batches(unit: "request" | "message") {
+    return this.get<Batch[]>(`/batches?unit=${unit}`);
+  }
+
+  /** Marks a feature as not conforming to the working document (reason), or conforming (""). */
+  setConformance(blockId: string, reason: string) {
+    return this.send<{ ok: boolean }>("PUT", `/blocks/${encodeURIComponent(blockId)}/conformance`, { reason });
+  }
+
+  /** Working documents (spec 7): the project document and request documents. */
+  docs() {
+    return this.get<{ documents: DocView[]; required: boolean }>("/docs");
+  }
+
+  /** Starts the project document: TealPrint reads the project and asks. */
+  askProjectDoc() {
+    return this.post<{ ok: boolean }>("/docs/project/ask", {});
+  }
+
+  writeDoc(id: string) {
+    return this.post<{ ok: boolean }>(`/docs/${encodeURIComponent(id)}/write`, {});
+  }
+
+  saveDoc(id: string, content: string) {
+    return this.send<{ version: number }>("PUT", `/docs/${encodeURIComponent(id)}`, { content });
+  }
+
+  docVersions(id: string) {
+    return this.get<DocVersion[]>(`/docs/${encodeURIComponent(id)}/versions`);
   }
 
   /** 施工 on a block: the click is the approval; questions come first when there are any. */

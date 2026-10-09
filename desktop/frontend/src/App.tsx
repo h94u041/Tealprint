@@ -7,6 +7,7 @@ import ProjectPanel from "./ProjectPanel";
 import { issuesByBlock } from "./ResolveBox";
 import SessionView from "./SessionView";
 import BlockEditor from "./workbench/BlockEditor";
+import DocEditor from "./workbench/DocEditor";
 import Explorer from "./workbench/Explorer";
 import CommandPalette, { Command, PaletteMode, QuickItem } from "./workbench/CommandPalette";
 import { OutputPanel, ProblemsPanel, UsagePanel, Welcome } from "./workbench/Panels";
@@ -44,6 +45,11 @@ import {
 // opens the command palette; Ctrl+P opens a block by name.
 
 const BlockScene = lazy(() => import("./view3d/BlockScene"));
+import type { Inside, LineView } from "./view3d/BlockScene";
+import type { Batch } from "./api/client";
+
+/** How deep the 3D view opens blocks for now (spec 13.1: 1–2 levels). */
+const MAX_OPEN = 2;
 const SettingsPanel = lazy(() => import("./SettingsPanel"));
 
 type Activity = "blocks" | "work" | "memory" | "project";
@@ -105,6 +111,14 @@ export default function App() {
   const [dragTab, setDragTab] = useState<string | null>(null);
   const [dropAt, setDropAt] = useState<{ group: number; zone: "left" | "right" | "center" } | null>(null);
   const [palette, setPalette] = useState<{ mode: PaletteMode; items?: QuickItem[] } | null>(null);
+  // Blocks opened in the 3D view, outermost first, and what is inside the innermost.
+  const [openPath, setOpenPath] = useState<string[]>([]);
+  const [inside, setInside] = useState<Inside | "loading" | null>(null);
+  // Which lines the 3D view draws (spec 13.1), and the batch shown.
+  const [lineView, setLineView] = useState<LineView>("deps");
+  const [batchUnit, setBatchUnit] = useState<"request" | "message">("request");
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [batchId, setBatchId] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -312,6 +326,54 @@ export default function App() {
     return out;
   }, [issues, skeleton]);
   const names = useMemo(() => new Map(skeleton?.nodes.map((n) => [n.id, n.name ?? n.id]) ?? []), [skeleton]);
+  const [docNames, setDocNames] = useState<Map<string, string>>(new Map());
+  useEffect(() => {
+    client
+      ?.docs()
+      .then((d) => setDocNames(new Map(d.documents.map((x) => [x.id, x.name]))))
+      .catch(() => {});
+  }, [client, version]);
+
+  // Opening a block loads its inside on demand (the third loading layer):
+  // nothing inside is drawn until its detail has arrived.
+  useEffect(() => {
+    const id = openPath[openPath.length - 1];
+    if (!id || !client) {
+      setInside(null);
+      return;
+    }
+    setInside("loading");
+    const abort = new AbortController();
+    client
+      .node(id, abort.signal)
+      .then((d) => {
+        const kids = new Set(d.outgoing.filter((e) => e.type === "contains").map((e) => e.to));
+        const nodes = skeleton?.nodes.filter((n) => kids.has(n.id)) ?? [];
+        const hasKids = new Set(skeleton?.nodes.filter((n) => n.parent).map((n) => n.parent!) ?? []);
+        setInside({
+          id,
+          nodes,
+          edges: skeleton?.edges.filter((e) => kids.has(e.from) && kids.has(e.to)) ?? [],
+          openable: new Set(openPath.length < MAX_OPEN ? nodes.filter((n) => hasKids.has(n.id)).map((n) => n.id) : []),
+        });
+      })
+      .catch(() => !abort.signal.aborted && setOpenPath((p) => p.slice(0, -1)));
+    return () => abort.abort();
+  }, [openPath, client, skeleton?.seq]);
+  useEffect(() => {
+    if (lineView !== "batch" || !client) return;
+    client
+      .batches(batchUnit)
+      .then((b) => {
+        setBatches(b);
+        setBatchId((cur) => (cur && b.some((x) => x.id === cur) ? cur : (b[0]?.id ?? null)));
+      })
+      .catch(() => setBatches([]));
+  }, [lineView, batchUnit, client, version]);
+  const mismatched = useMemo(() => skeleton?.nodes.filter((n) => n.docMismatch) ?? [], [skeleton]);
+  const openInScene = (id: string) => setOpenPath((p) => (p.length < MAX_OPEN && !p.includes(id) ? [...p, id] : p));
+  const closeInScene = () => setOpenPath((p) => p.slice(0, -1));
+  const issueCounts = useMemo(() => new Map([...issues.entries()].map(([id, f]) => [id, Math.max(1, f.length)])), [issues]);
 
   // A removed block's tab closes.
   useEffect(() => {
@@ -381,6 +443,17 @@ export default function App() {
     { id: "work", category: "檢視", label: "顯示施工", run: () => (setActivity("work"), setSidebar(true)) },
     { id: "memory", category: "檢視", label: "顯示工程記憶", run: () => (setActivity("memory"), setSidebar(true)) },
     { id: "welcome", category: "說明", label: "歡迎與快捷鍵", run: () => openTab({ kind: "welcome" }) },
+    {
+      id: "doc",
+      category: "專案",
+      label: "開啟工作文檔",
+      run: () =>
+        client?.docs().then((d) => {
+          const p = d.documents.find((x) => x.kind === "project");
+          if (p) openTab({ kind: "doc", id: p.id });
+          else (setActivity("project"), setSidebar(true));
+        }),
+    },
     { id: "settings", category: "偏好", label: "開啟設定（AI 模型與 API key）", keys: "Ctrl+,", run: () => openTab({ kind: "settings" }) },
     { id: "dark", category: "偏好", label: "色彩主題：深色（Dark Modern）", run: () => setTheme("dark") },
     { id: "light", category: "偏好", label: "色彩主題：淺色（Light Modern）", run: () => setTheme("light") },
@@ -445,6 +518,8 @@ export default function App() {
           e.preventDefault();
           setLayout((l) => ({ ...l, focus: i }));
         }
+      } else if (e.key === "Escape" && openPath.length > 0 && !palette && !(e.target instanceof HTMLTextAreaElement) && !(e.target instanceof HTMLInputElement)) {
+        closeInScene();
       } else if (ctrl && e.key === ",") {
         e.preventDefault();
         openTab({ kind: "settings" });
@@ -452,7 +527,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [layout]);
+  }, [layout, openPath, palette]);
 
   // Sash dragging for the side bar width and the panel height.
   const drag = (axis: "x" | "y") => (e: React.MouseEvent) => {
@@ -490,6 +565,8 @@ export default function App() {
         const cs = flow?.changeSets.find((c) => c.id === t.id);
         return { icon: <IconChat size={14} />, title: cs ? `對話：${cs.attrs.goal}` : "對話" };
       }
+      case "doc":
+        return { icon: <IconSettingsFile size={14} />, title: docNames.get(t.id) ?? "工作文檔" };
     }
   };
 
@@ -573,6 +650,12 @@ export default function App() {
                 loadFlow().catch(() => {});
               }}
             />
+          </div>
+        ) : null;
+      case "doc":
+        return client ? (
+          <div className="editor-page wide" key={tab.id}>
+            <DocEditor id={tab.id} client={client} skeleton={skeleton} version={version} onSelectBlock={openBlock} onHighlight={setHighlight} />
           </div>
         ) : null;
       case "session": {
@@ -708,6 +791,8 @@ export default function App() {
                   else setProjectId(null);
                 }}
                 onBuildBlueprint={() => (setActivity("work"), buildBlueprint())}
+                onOpenDoc={(id) => openTab({ kind: "doc", id })}
+                version={version}
               />
             </div>
           </div>
@@ -911,9 +996,94 @@ export default function App() {
                               paused={!sceneShown}
                               onSelect={(id) => id && openBlock(id)}
                               onMove={move}
+                              openPath={openPath}
+                              inside={inside}
+                              issueCounts={issueCounts}
+                              onOpen={openInScene}
+                              lineView={lineView}
+                              batch={batches.find((b) => b.id === batchId)?.blocks}
                             />
                           </Suspense>
-                          <div className="scene-hint">拖曳積木移動 · 拖曳空白處旋轉 · 滾輪縮放 · 右鍵平移 · 點積木開啟</div>
+                          {openPath.length === 0 && (
+                            <div className="scene-lines">
+                              <div className="seg">
+                                {(
+                                  [
+                                    ["deps", "依賴（電流）"],
+                                    ["batch", "同批次"],
+                                    ["docs", `不符文檔${mismatched.length ? `（${mismatched.length}）` : ""}`],
+                                  ] as [LineView, string][]
+                                ).map(([k, label]) => (
+                                  <button key={k} className={lineView === k ? "on" : ""} onClick={() => setLineView(k)}>
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+                              {lineView === "batch" && (
+                                <div className="lines-panel">
+                                  <div className="seg small">
+                                    <button className={batchUnit === "request" ? "on" : ""} onClick={() => setBatchUnit("request")}>
+                                      依需求
+                                    </button>
+                                    <button className={batchUnit === "message" ? "on" : ""} onClick={() => setBatchUnit("message")}>
+                                      依每一則訊息
+                                    </button>
+                                  </div>
+                                  {batches.length === 0 && <div className="hint">還沒有施工標記，所以沒有批次。</div>}
+                                  <ul>
+                                    {batches.slice(0, 12).map((b) => (
+                                      <li key={b.id}>
+                                        <button
+                                          className={b.id === batchId ? "on" : ""}
+                                          onClick={() => setBatchId(b.id)}
+                                          onMouseEnter={() => setHighlight(b.blocks)}
+                                          onMouseLeave={() => setHighlight([])}
+                                          title={b.label}
+                                        >
+                                          <span className="lines-label">{b.label || "（沒有文字）"}</span>
+                                          <span className="hint">{b.blocks.length} 個積木</span>
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {lineView === "docs" && (
+                                <div className="lines-panel">
+                                  {mismatched.length === 0 && <div className="hint">沒有標記為不符文檔的功能。</div>}
+                                  <ul>
+                                    {mismatched.map((n) => (
+                                      <li key={n.id}>
+                                        <button onClick={() => openBlock(n.id)} onMouseEnter={() => setHighlight([n.id])} onMouseLeave={() => setHighlight([])} title={n.docMismatch}>
+                                          <span className="lines-label">{n.name}</span>
+                                          <span className="hint">{n.docMismatch}</span>
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {openPath.length > 0 && (
+                            <div className="scene-path">
+                              <button onClick={() => setOpenPath([])}>積木圖</button>
+                              {openPath.map((id, i) => (
+                                <span key={id}>
+                                  <span className="crumb-sep">›</span>
+                                  <button onClick={() => setOpenPath(openPath.slice(0, i + 1))}>{names.get(id) ?? id}</button>
+                                </span>
+                              ))}
+                              <button className="scene-up" onClick={closeInScene} title="回到上一層（Esc）">
+                                上一層
+                              </button>
+                            </div>
+                          )}
+                          <div className="scene-hint">
+                            {openPath.length > 0
+                              ? "點積木開啟屬性 · 點兩下再往內看 · Esc 回到上一層"
+                              : "拖曳積木移動 · 拖曳空白處旋轉 · 滾輪縮放 · 右鍵平移 · 點積木開啟 · 點兩下看內部"}
+                          </div>
                         </section>
                       )}
                       {editor(current)}

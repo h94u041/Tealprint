@@ -243,5 +243,8 @@ func Undo(ctx context.Context, p Project, csID string) error {
 		return err
 	}
 	_, err = p.Engine.Execute(ctx, events.ActorUser, []engine.Command{command(engine.UpdateNode, cs.Revision, map[string]any{"id": csID, "attrs": map[string]any{"status": policy.StatusUndone, "undoneFiles": changed}})})
-	return err
+	if err != nil {
+		return err
+	}
+	return AdvanceBaseline(ctx, p, changed, "撤回施工")
 }

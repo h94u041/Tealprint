@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { PickFolder } from "../bindings/tealprint/desktop/core";
-import type { CoreClient, CoreSession, ProjectSetup, Skeleton } from "./api/client";
+import type { CoreClient, CoreSession, DocView, Flow, ProjectSetup, Skeleton } from "./api/client";
+import { QuestionBox } from "./FlowPanel";
 import VersionsPanel from "./VersionsPanel";
 
 // Setting up one project (spec 3.5): what TealPrint found in the folder, the
@@ -19,6 +20,9 @@ export default function ProjectPanel(props: {
   onChanged: () => void; // name or folder changed: reload the project list
   onRemoved: () => void;
   onBuildBlueprint: () => void;
+  onOpenDoc: (id: string) => void;
+  /** Changes when something happened; the document step reloads. */
+  version: number;
 }) {
   const { client, skeleton } = props;
   const [setup, setSetup] = useState<ProjectSetup | null>(null);
@@ -28,6 +32,24 @@ export default function ProjectPanel(props: {
   const [test, setTest] = useState("");
   const [ignore, setIgnore] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [doc, setDoc] = useState<DocView | null>(null);
+  const [docQuestions, setDocQuestions] = useState<Flow["questions"]>([]);
+
+  // The project's working document and its open questions.
+  useEffect(() => {
+    let alive = true;
+    Promise.all([client.docs(), client.flow()])
+      .then(([d, f]) => {
+        if (!alive) return;
+        const project = d.documents.find((x) => x.kind === "project") ?? null;
+        setDoc(project);
+        setDocQuestions(project ? f.questions.filter((q) => q.attrs.document === project.id && q.attrs.kind === "doc" && q.attrs.status === "open") : []);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [client, props.version]);
 
   const load = (s: ProjectSetup) => {
     setSetup(s);
@@ -88,6 +110,34 @@ export default function ProjectPanel(props: {
         <li className={tests.length || project.noTests ? "done" : "todo"}>
           <b>測試</b>：{project.noTests ? "不執行測試" : tests.length ? <code>{tests.join(" ")}</code> : "找不到測試指令（施工後不會自動測試）"}
           {!project.testCommand && tests.length > 0 && <span className="hint">（自動偵測）</span>}
+        </li>
+        <li className={doc && doc.version > 0 ? "done" : "todo"}>
+          <b>工作文檔</b>：
+          {!doc && "還沒有。TealPrint 先問你幾個問題，再寫出這個專案的工作文檔，才會開始施工。"}
+          {doc?.status === "asking" && docQuestions.length === 0 && doc.version === 0 && "TealPrint 正在讀專案、準備問題…"}
+          {doc?.status === "asking" && docQuestions.length > 0 && `請回答 ${docQuestions.length} 個問題，回答完 TealPrint 就會寫文檔`}
+          {doc?.status === "writing" && "TealPrint 正在寫工作文檔…"}
+          {doc?.status === "failed" && <span className="warn-text">沒有寫成：{doc.error}</span>}
+          {doc && doc.version > 0 && doc.status !== "writing" && `已寫好（第 ${doc.version} 版）`}
+          {doc?.summary && doc.version === 0 && <div className="hint">TealPrint 的理解：{doc.summary}</div>}
+          {docQuestions.map((q) => (
+            <QuestionBox key={q.id} q={q} busy={busy} onAnswer={(a) => act(async () => void (await client.answer(q.id, a)))} />
+          ))}
+          <div className="row">
+            {(!doc || doc.status === "failed") && (
+              <button className="primary" disabled={busy} onClick={() => act(async () => void (await client.askProjectDoc()))}>
+                開始問答
+              </button>
+            )}
+            {doc && doc.version > 0 && (
+              <>
+                <button onClick={() => props.onOpenDoc(doc.id)}>開啟</button>
+                <button disabled={busy || doc.status === "writing"} onClick={() => act(async () => void (await client.askProjectDoc()))} title="TealPrint 再問一次並更新文檔">
+                  重新釐清
+                </button>
+              </>
+            )}
+          </div>
         </li>
         <li className={hasBlueprint ? "done" : "todo"}>
           <b>積木圖</b>：{hasBlueprint ? "已建立" : "還沒有"}

@@ -30,6 +30,7 @@ const (
 var defaultBlocks = map[string][2]string{
 	drift.KindSettings: {"設定積木", "建置、套件與工具的設定"},
 	drift.KindDocs:     {"文件積木", "說明、規格與筆記"},
+	drift.KindWorkDocs: {"工作文檔", "TealPrint 的工作文檔：先問答釐清再寫，才開始作業（專案總文檔與需求工作文檔）"},
 	drift.KindOther:    {"其他檔案", "還沒判斷用途的檔案（例如圖片、資料）。確定不影響功能的，可以改名為「無功能影響」；找沒用或多餘的檔案時從這裡開始。"},
 }
 

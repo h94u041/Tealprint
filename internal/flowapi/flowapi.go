@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"sort"
 	"strconv"
@@ -38,11 +39,17 @@ type Deps struct {
 	Safety  policy.SafetyNet
 	// Background outlives requests; planning and construction run in it.
 	Background context.Context
+	// RequireProjectDoc: construction waits until the project has its working
+	// document (spec 7: clarify, write it down, then work).
+	RequireProjectDoc bool
 }
 
 // Mount registers the routes.
 func Mount(s *api.Server, d Deps) {
 	h := handlers{d}
+	h.mountDocs(s)
+	s.Handle("GET /v1/projects/{pid}/batches", api.ProjectScoped, h.batches)
+	s.Handle("PUT /v1/projects/{pid}/blocks/{id}/conformance", api.ProjectUserOnly, h.conformance)
 	s.Handle("POST /v1/projects/{pid}/requests", api.ProjectUserOnly, h.newRequest)
 	s.Handle("GET /v1/projects/{pid}/flow", api.ProjectScoped, h.flow)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/approve", api.ProjectUserOnly, h.approve)
@@ -174,44 +181,392 @@ func (h handlers) plan(pid string, in plan.Input) {
 	}()
 }
 
-// buildNow approves a "施工" request's proposal when it is clean: the user's
-// click was the approval. Questions are answered first (the re-plan comes
-// back here); a proposal that reaches outside the block, is a major change or
-// is high risk waits for an explicit approval, with the reason on it.
+// buildNow handles the proposal of a "施工" request (spec 13.1): the click
+// was the approval. Questions are answered first (the re-plan comes back
+// here). Beyond the block (D9):
+//   - major or high risk: plan again for this block alone; what goes beyond
+//     becomes dashed blocks, and after building TealPrint asks whether to keep
+//     them as this request's scope;
+//   - reaching other features: a question (go on / this block only / cancel).
+//
+// TealPrint learns per situation (LearnFrom) and stops asking once learned,
+// leaving a notice instead.
 func (h handlers) buildNow(ctx context.Context, pid string, p build.Project, csID string) {
 	d, ok := p.Engine.Projection().Detail(csID)
 	if !ok || d.Node.Attrs["status"] != policy.StatusProposed {
 		return
 	}
-	if held := heldReason(d.Node.Attrs); held != "" {
-		p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, d.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": held}})})
+	attrs := d.Node.Attrs
+	reqID, _ := attrs["request"].(string)
+	req, _ := p.Engine.Projection().Detail(reqID)
+	narrowed := req.Node.Attrs["narrowed"] == true
+	var learnedOutside, learnedMajor bool
+	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
+		learnedOutside = build.Learned(g, build.SituationBuildOutside)
+		learnedMajor = build.Learned(g, build.SituationBuildMajor)
+	})
+	note := func(text string) {
+		if cur, ok := p.Engine.Projection().Detail(csID); ok {
+			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": nil, "notice": text}})})
+		}
+	}
+	hold := func(text string) {
+		if cur, ok := p.Engine.Projection().Detail(csID); ok {
+			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": text}})})
+		}
+	}
+
+	if attrs["major"] == true || attrs["risk"] == "high" {
+		if narrowed {
+			hold("從積木按了「施工」，但縮小到這個積木後，仍然是大幅修改或風險高，需要你批准。")
+			return
+		}
+		// Build the block alone first; what goes beyond becomes dashed blocks.
+		if err := h.replanWith(ctx, pid, p, csID, []plan.Answer{{Question: "這次施工的範圍", Answer: narrowAnswer}}, true); err != nil {
+			log.Printf("施工 %s: %v", csID, err)
+		}
 		return
+	}
+	if outside := outsideNames(attrs); len(outside) > 0 {
+		reasons := minorReasons(attrs)
+		switch {
+		case learnedOutside:
+			note("依照你過去的選擇，牽涉其他功能（" + strings.Join(outside, "、") + "）也照樣施工，這次沒有問你。可以撤回這次施工；在工程記憶把這條標成不對，就會恢復詢問。")
+		case len(reasons) > 0:
+			// The planner judged every change outside the block small: it tells instead of asking.
+			note("AI 判斷牽涉其他功能（" + strings.Join(outside, "、") + "）的部分很小，沒有問你：" + strings.Join(reasons, "；") + "。可以撤回這次施工。")
+		default:
+			h.ask(ctx, p, csID, kindBuildOutside,
+				"這次施工會動到鎖定範圍以外的功能："+strings.Join(outside, "、")+"。要怎麼做？",
+				[]string{answerGoOn, answerThisOnly, answerCancel}, nil)
+			return
+		}
+	}
+	if !h.approveAndBuild(ctx, pid, p, csID) || !narrowed {
+		return
+	}
+	// The dashed blocks this narrowed request proposed: this request's scope.
+	created := createdDashed(p, csID)
+	if len(created) == 0 {
+		return
+	}
+	names := blockNames(p, created)
+	if learnedMajor {
+		note("AI 另外提出了 " + strings.Join(names, "、") + "（虛線積木），這是這次需求的施工範圍。依照你過去的選擇保留了，這次沒有問你。")
+		return
+	}
+	h.ask(ctx, p, csID, kindBuildScope,
+		"這次的修改原本是大幅修改或高風險，所以先只完成了這個積木。AI 另外提出的 "+strings.Join(names, "、")+" 是這次需求的施工範圍（虛線，還沒施工）。要保留嗎？",
+		[]string{answerKeep, answerRemove}, created)
+}
+
+// What a narrowed re-plan is told.
+const narrowAnswer = "只完成鎖定的積木本身，範圍盡量小；超出這個積木、或屬於大幅修改的部分不要施工，改列成新的功能積木（newBlocks，status 用 planned），讓使用者確認。"
+
+// Questions about 施工 beyond the block and about external changes, and their options.
+const (
+	kindExternal     = "external"
+	answerRecord     = "記下來（是這個積木的改動）"
+	answerRollback   = "改錯了，回滾成 TealPrint 上次留下的樣子"
+	kindBuildOutside = "build_outside"
+	kindBuildScope   = "build_scope"
+	answerGoOn       = "照樣施工（包含這些功能）"
+	answerThisOnly   = "只做這個積木（其他的改成虛線積木）"
+	answerCancel     = "取消"
+	answerKeep       = "保留，之後再施工"
+	answerRemove     = "不要，移除這些虛線積木"
+)
+
+// ask puts a question on a ChangeSet (optionally about blocks).
+func (h handlers) ask(ctx context.Context, p build.Project, csID, kind, text string, options, blocks []string) {
+	qid := ids.New()
+	attrs := map[string]any{"kind": kind, "text": text, "options": options, "status": "open", "changeSet": csID}
+	if len(blocks) > 0 {
+		attrs["blocks"] = blocks
+	}
+	if _, err := p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{
+		command(engine.CreateNode, 0, map[string]any{"id": qid, "type": "Question", "attrs": attrs}),
+		command(engine.CreateEdge, 0, map[string]any{"type": "asks_about", "from": qid, "to": csID}),
+	}); err != nil {
+		log.Printf("ask %s: %v", csID, err)
+	}
+}
+
+// approveAndBuild approves a proposal for the user (their click or answer) and starts building.
+func (h handlers) approveAndBuild(ctx context.Context, pid string, p build.Project, csID string) bool {
+	if h.needsBuild(p, csID) && h.docMissing(ctx, p) {
+		if cur, ok := p.Engine.Projection().Detail(csID); ok {
+			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": errNoProjectDoc}})})
+		}
+		return false
 	}
 	needsBuild, err := build.Approve(ctx, p.Engine, csID)
 	if err != nil {
 		log.Printf("施工 %s: %v", csID, err)
+		return false
+	}
+	h.writeRequestDoc(ctx, p, csID)
+	if needsBuild {
+		h.startBuild(ctx, pid, p, csID)
+	}
+	return true
+}
+
+// startBuild starts an approved construction once the changes made outside
+// TealPrint since it last left the code are confirmed (spec 9, R7): one
+// question per block. Once TealPrint has learned (positive feedback), it
+// records them by itself and says so; they can be rolled back.
+func (h handlers) startBuild(ctx context.Context, pid string, p build.Project, csID string) {
+	h.syncDocs(ctx, p)  // document edits are the documents' versions, not external code changes
+	build.Adopt(ctx, p) // new files get a block before they are attributed
+	hash, changes, err := build.ExternalChanges(ctx, p)
+	if err != nil {
+		log.Printf("external changes before %s: %v", csID, err)
+	}
+	if err != nil || len(changes) == 0 {
+		h.build(pid, csID)
 		return
 	}
-	if needsBuild {
+	var learned bool
+	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) { learned = build.Learned(g, build.SituationExternal) })
+	if learned {
+		if err := build.RecordExternal(ctx, p, hash, changes, "依照你過去的選擇自動記下"); err != nil {
+			log.Printf("record external changes: %v", err)
+		}
+		files := make([]string, 0, len(changes))
+		for _, c := range changes {
+			files = append(files, c.Path)
+		}
+		if cur, ok := p.Engine.Projection().Detail(csID); ok {
+			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{
+				"notice": "施工前發現 " + strconv.Itoa(len(changes)) + " 個在 TealPrint 以外的修改（" + strings.Join(files, "、") + "），依照你過去的選擇記成「外部修改」，這次沒有問你。每一筆都可以在積木的施工標記裡回滾；在工程記憶把這條標成不對，就會恢復詢問。",
+			}})})
+		}
 		h.build(pid, csID)
+		return
+	}
+	// One question per block; the construction waits for the answers.
+	byBlock := map[string][]build.ExternalChange{}
+	var order []string
+	for _, c := range changes {
+		if _, ok := byBlock[c.Block]; !ok {
+			order = append(order, c.Block)
+		}
+		byBlock[c.Block] = append(byBlock[c.Block], c)
+	}
+	for _, b := range order {
+		name := "沒有歸屬的檔案"
+		if d, ok := p.Engine.Projection().Detail(b); ok {
+			if n, _ := d.Node.Attrs["name"].(string); n != "" {
+				name = "「" + n + "」"
+			}
+		}
+		var lines []string
+		for _, c := range byBlock[b] {
+			lines = append(lines, externalLine(c))
+		}
+		qid := ids.New()
+		if _, err := p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{
+			command(engine.CreateNode, 0, map[string]any{"id": qid, "type": "Question", "attrs": map[string]any{
+				"kind": kindExternal, "status": "open", "changeSet": csID, "block": b, "snapshot": hash, "changes": byBlock[b],
+				"text":    "施工前發現" + name + "有 " + strconv.Itoa(len(byBlock[b])) + " 個在 TealPrint 以外的修改：" + strings.Join(lines, "；") + "。",
+				"options": []string{answerRecord, answerRollback},
+			}}),
+			command(engine.CreateEdge, 0, map[string]any{"type": "asks_about", "from": qid, "to": csID}),
+		}); err != nil {
+			log.Printf("ask about external changes: %v", err)
+		}
+	}
+	if cur, ok := p.Engine.Projection().Detail(csID); ok {
+		p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{
+			"waitingExternal": true, "held": "施工前要先確認在 TealPrint 以外的修改（每個積木一題），回答完就開始施工。",
+		}})})
 	}
 }
 
-// heldReason says why a "施工" proposal still needs an explicit approval ("" if it does not).
-func heldReason(attrs map[string]any) string {
-	if attrs["major"] == true {
-		return "這是大幅修改，需要你批准"
+func externalLine(c build.ExternalChange) string {
+	switch c.Op {
+	case build.OpAdd:
+		return "新增 " + c.Path
+	case build.OpDelete:
+		return "刪除 " + c.Path
 	}
-	if attrs["risk"] == "high" {
-		return "風險高，需要你批准"
+	return "修改 " + c.Path + "（+" + strconv.Itoa(c.Added) + " −" + strconv.Itoa(c.Gone) + " 行）"
+}
+
+// replanWith replaces a proposal with a new plan of the same request, with
+// the answers given so far and more. narrow marks a request planned for the
+// block alone (it is not narrowed twice).
+func (h handlers) replanWith(ctx context.Context, pid string, p build.Project, csID string, more []plan.Answer, narrow bool) error {
+	d, ok := p.Engine.Projection().Detail(csID)
+	if !ok || d.Node.Type != "ChangeSet" {
+		return errors.New("unknown ChangeSet")
 	}
+	reqID, _ := d.Node.Attrs["request"].(string)
+	req, ok := p.Engine.Projection().Detail(reqID)
+	if !ok {
+		return errors.New("the request of this ChangeSet is gone")
+	}
+	answers, _ := build.Answers(p.Engine, csID)
+	if err := build.Supersede(ctx, p.Engine, csID); err != nil {
+		return err
+	}
+	in := plan.Input{RequestID: reqID, Text: req.Node.Attrs["text"].(string), Images: loadImages(ctx, p, req.Node.Attrs["images"])}
+	if scope, ok := req.Node.Attrs["scope"].([]any); ok {
+		for _, s := range scope {
+			if id, ok := s.(string); ok {
+				in.Scope = append(in.Scope, id)
+			}
+		}
+	}
+	for _, a := range answers {
+		in.Answers = append(in.Answers, plan.Answer{Question: a["question"], Answer: a["answer"]})
+	}
+	in.Answers = append(in.Answers, more...)
+	reqAttrs := map[string]any{"status": "planning"}
+	if narrow {
+		reqAttrs["narrowed"] = true
+	}
+	if _, err := p.Engine.Execute(ctx, events.ActorUser, []engine.Command{command(engine.UpdateNode, req.Node.Revision, map[string]any{"id": reqID, "attrs": reqAttrs})}); err != nil {
+		return err
+	}
+	h.plan(pid, in)
+	return nil
+}
+
+func outsideNames(attrs map[string]any) []string {
+	var out []string
 	items, _ := attrs["items"].([]any)
 	for _, it := range items {
 		if m, ok := it.(map[string]any); ok && m["outside"] == true {
-			return "牽涉這個積木以外的功能，需要你批准"
+			name, _ := m["name"].(string)
+			if name == "" {
+				name, _ = m["block"].(string)
+			}
+			out = append(out, name)
 		}
 	}
-	return ""
+	return out
+}
+
+// batches are the blocks built from the same words (spec 13.1, 同批次線).
+func (h handlers) batches(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	unit := r.URL.Query().Get("unit")
+	if unit != build.UnitMessage {
+		unit = build.UnitRequest
+	}
+	out, err := build.Batches(r.Context(), p.Engine, unit)
+	if err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	if out == nil {
+		out = []build.Batch{}
+	}
+	api.WriteJSON(w, http.StatusOK, out)
+}
+
+// conformance is the user marking a feature as not (or again) conforming to the working document.
+func (h handlers) conformance(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		api.WriteError(w, http.StatusBadRequest, errors.New("reason is required (empty: conforms)"))
+		return
+	}
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	if err := build.MarkConformance(r.Context(), p.Engine, events.ActorUser, r.PathValue("id"), req.Reason); err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// needsBuild reports whether approving a ChangeSet starts a construction (it changes blocks).
+func (h handlers) needsBuild(p build.Project, csID string) bool {
+	d, ok := p.Engine.Projection().Detail(csID)
+	if !ok {
+		return false
+	}
+	items, _ := d.Node.Attrs["items"].([]any)
+	return len(items) > 0
+}
+
+// openOfKind counts a ChangeSet's open questions of one kind.
+func openOfKind(p build.Project, csID, kind string) (int, int) {
+	total, open := 0, 0
+	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
+		for _, e := range g.Edges() {
+			if e.Type != "asks_about" || e.To != csID {
+				continue
+			}
+			if q, ok := g.Node(e.From); ok && q.Attrs["kind"] == kind {
+				total++
+				if q.Attrs["status"] == "open" {
+					open++
+				}
+			}
+		}
+	})
+	return total, open
+}
+
+// minorReasons are the planner's reasons for not asking about the changes
+// outside the block; nil unless every such change has one.
+func minorReasons(attrs map[string]any) []string {
+	var out []string
+	items, _ := attrs["items"].([]any)
+	for _, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok || m["outside"] != true {
+			continue
+		}
+		reason, _ := m["minor"].(string)
+		if reason == "" {
+			return nil
+		}
+		out = append(out, reason)
+	}
+	return out
+}
+
+// createdDashed are the blocks an approved ChangeSet created that do not exist yet.
+func createdDashed(p build.Project, csID string) []string {
+	d, ok := p.Engine.Projection().Detail(csID)
+	if !ok {
+		return nil
+	}
+	var out []string
+	created, _ := d.Node.Attrs["createdBlocks"].([]any)
+	for _, c := range created {
+		id, _ := c.(string)
+		if b, ok := p.Engine.Projection().Detail(id); ok && b.Node.Attrs["status"] == graph.StatusPlanned {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func blockNames(p build.Project, blocks []string) []string {
+	out := make([]string, 0, len(blocks))
+	for _, id := range blocks {
+		name := id
+		if b, ok := p.Engine.Projection().Detail(id); ok {
+			if n, _ := b.Node.Attrs["name"].(string); n != "" {
+				name = "「" + n + "」"
+			}
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 func (h handlers) build(pid, csID string) {
@@ -232,13 +587,18 @@ func (h handlers) approve(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.needsBuild(p, r.PathValue("id")) && h.docMissing(r.Context(), p) {
+		api.WriteError(w, http.StatusConflict, errors.New(errNoProjectDoc))
+		return
+	}
 	needsBuild, err := build.Approve(r.Context(), p.Engine, r.PathValue("id"))
 	if err != nil {
 		api.WriteError(w, status(err), err)
 		return
 	}
+	h.writeRequestDoc(r.Context(), p, r.PathValue("id"))
 	if needsBuild {
-		h.build(r.PathValue("pid"), r.PathValue("id"))
+		h.startBuild(r.Context(), r.PathValue("pid"), p, r.PathValue("id"))
 	}
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"building": needsBuild})
 }
@@ -281,34 +641,14 @@ func (h handlers) replan(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusNotFound, errors.New("unknown ChangeSet"))
 		return
 	}
-	answers, open := build.Answers(p.Engine, csID)
-	if open > 0 {
+	if _, open := build.Answers(p.Engine, csID); open > 0 {
 		api.WriteError(w, http.StatusConflict, errors.New("還有問題沒有回答"))
 		return
 	}
-	reqID, _ := d.Node.Attrs["request"].(string)
-	req, found := p.Engine.Projection().Detail(reqID)
-	if !found {
-		api.WriteError(w, http.StatusNotFound, errors.New("the request of this ChangeSet is gone"))
-		return
-	}
-	if err := build.Supersede(r.Context(), p.Engine, csID); err != nil {
+	if err := h.replanWith(r.Context(), r.PathValue("pid"), p, csID, nil, false); err != nil {
 		api.WriteError(w, status(err), err)
 		return
 	}
-	in := plan.Input{RequestID: reqID, Text: req.Node.Attrs["text"].(string), Images: loadImages(r.Context(), p, req.Node.Attrs["images"])}
-	if scope, ok := req.Node.Attrs["scope"].([]any); ok {
-		for _, s := range scope {
-			if id, ok := s.(string); ok {
-				in.Scope = append(in.Scope, id)
-			}
-		}
-	}
-	for _, a := range answers {
-		in.Answers = append(in.Answers, plan.Answer{Question: a["question"], Answer: a["answer"]})
-	}
-	p.Engine.Execute(r.Context(), events.ActorUser, []engine.Command{command(engine.UpdateNode, req.Node.Revision, map[string]any{"id": reqID, "attrs": map[string]any{"status": "planning"}})})
-	h.plan(r.PathValue("pid"), in)
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -343,11 +683,95 @@ func (h handlers) answer(w http.ResponseWriter, r *http.Request) {
 		api.WriteJSON(w, http.StatusOK, out)
 		return
 	}
+	q, found := p.Engine.Projection().Detail(r.PathValue("id"))
 	if err := build.Answer(r.Context(), p.Engine, r.PathValue("id"), req.Answer); err != nil {
 		api.WriteError(w, status(err), err)
 		return
 	}
+	if found && q.Node.Attrs["status"] == "open" {
+		if err := h.buildAnswer(r.Context(), r.PathValue("pid"), p, q.Node.Attrs, req.Answer); err != nil {
+			api.WriteError(w, status(err), err)
+			return
+		}
+		if err := h.docAnswer(r.Context(), r.PathValue("pid"), p, q.Node.Attrs, req.Answer); err != nil {
+			api.WriteError(w, status(err), err)
+			return
+		}
+	}
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// buildAnswer acts on the answer to a question about 施工 beyond the block,
+// and learns from it (D9).
+func (h handlers) buildAnswer(ctx context.Context, pid string, p build.Project, q map[string]any, answer string) error {
+	csID, _ := q["changeSet"].(string)
+	switch q["kind"] {
+	case kindBuildOutside:
+		wentOn := answer == answerGoOn
+		if err := build.LearnFrom(ctx, p.Engine, build.SituationBuildOutside, wentOn); err != nil {
+			return err
+		}
+		switch answer {
+		case answerGoOn:
+			h.approveAndBuild(ctx, pid, p, csID)
+		case answerThisOnly:
+			return h.replanWith(ctx, pid, p, csID, []plan.Answer{{Question: "這次施工的範圍", Answer: narrowAnswer}}, true)
+		case answerCancel:
+			return build.Reject(ctx, p.Engine, csID)
+		default:
+			// Your own words: plan again with them.
+			return h.replanWith(ctx, pid, p, csID, nil, false)
+		}
+	case kindExternal:
+		var changes []build.ExternalChange
+		raw, _ := json.Marshal(q["changes"])
+		json.Unmarshal(raw, &changes)
+		hash, _ := q["snapshot"].(string)
+		recorded := answer != answerRollback
+		if err := build.LearnFrom(ctx, p.Engine, build.SituationExternal, answer == answerRecord); err != nil {
+			return err
+		}
+		if recorded {
+			note := ""
+			if answer != answerRecord {
+				note = answer // your own words go with the change
+			}
+			if err := build.RecordExternal(ctx, p, hash, changes, note); err != nil {
+				return err
+			}
+		} else {
+			paths := make([]string, 0, len(changes))
+			for _, c := range changes {
+				paths = append(paths, c.Path)
+			}
+			if err := build.RollbackExternal(ctx, p, hash, paths); err != nil {
+				return err
+			}
+		}
+		// The construction waited for these answers.
+		if _, open := openOfKind(p, csID, kindExternal); open == 0 {
+			if cs, ok := p.Engine.Projection().Detail(csID); ok && cs.Node.Attrs["waitingExternal"] == true {
+				p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cs.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"waitingExternal": nil, "held": nil}})})
+				h.build(pid, csID)
+			}
+		}
+	case kindBuildScope:
+		keep := answer != answerRemove
+		if err := build.LearnFrom(ctx, p.Engine, build.SituationBuildMajor, keep && answer == answerKeep); err != nil {
+			return err
+		}
+		if !keep {
+			blocks, _ := q["blocks"].([]any)
+			var ids []string
+			for _, b := range blocks {
+				if id, ok := b.(string); ok {
+					ids = append(ids, id)
+				}
+			}
+			return build.RemoveDashed(ctx, p.Engine, ids)
+		}
+	}
+	return nil
 }
 
 // request records the user's words as a Request and starts planning it.
@@ -416,7 +840,8 @@ func (h handlers) flow(w http.ResponseWriter, r *http.Request) {
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
 		for _, n := range g.Nodes() {
 			if k, ok := key[n.Type]; ok {
-				out[k] = append(out[k], flowNode{ID: n.ID, Type: n.Type, Attrs: n.Attrs, Revision: n.Revision, Actor: n.Actor, Provisional: n.Provisional})
+				// A copy: the projection updates attrs in place after the lock is released.
+				out[k] = append(out[k], flowNode{ID: n.ID, Type: n.Type, Attrs: maps.Clone(n.Attrs), Revision: n.Revision, Actor: n.Actor, Provisional: n.Provisional})
 			}
 		}
 	})

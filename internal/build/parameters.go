@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -127,7 +128,7 @@ func Parameters(p Project, block string) []ParameterView {
 			if !ok {
 				continue
 			}
-			v := ParameterView{ID: n.ID, Block: e.To, Attrs: n.Attrs, Provisional: n.Provisional, Revision: n.Revision}
+			v := ParameterView{ID: n.ID, Block: e.To, Attrs: maps.Clone(n.Attrs), Provisional: n.Provisional, Revision: n.Revision} // a copy: attrs change in place
 			if b, ok := g.Node(e.To); ok {
 				v.Feature = str(b.Attrs["name"])
 			}
@@ -190,10 +191,12 @@ func SetParameter(ctx context.Context, p Project, id, value string) (string, err
 	if _, err := p.Engine.Record(ctx, []events.Draft{{ID: ids.New(), Type: "ChangeMarked", Stream: events.StreamAction, Actor: events.ActorUser, Payload: raw}}); err != nil {
 		return "", err
 	}
-	_, err = p.Engine.Execute(ctx, events.ActorUser, []engine.Command{
+	if _, err = p.Engine.Execute(ctx, events.ActorUser, []engine.Command{
 		command(engine.UpdateNode, n.Revision, map[string]any{"id": id, "attrs": map[string]any{"value": next}}),
-	})
-	return next, err
+	}); err != nil {
+		return next, err
+	}
+	return next, AdvanceBaseline(ctx, p, []string{s.Path}, "改參數")
 }
 
 // RemoveParameter takes a parameter off the block; the code is not touched.
