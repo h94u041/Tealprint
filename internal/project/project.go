@@ -19,6 +19,7 @@ import (
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/ids"
+	"tealprint/internal/mcpsrc"
 	"tealprint/internal/projection"
 	"tealprint/internal/store"
 	"tealprint/internal/types"
@@ -44,9 +45,24 @@ type Info struct {
 	// "" is standard); AllowedCommands are commands the user stopped being asked about.
 	HandLevel       string   `json:"handLevel,omitempty"`
 	AllowedCommands []string `json:"allowedCommands,omitempty"`
+	// PermissionMode is how the builder works right now (hands.Modes; "" asks
+	// by the rules): it can change during construction (item 2).
+	PermissionMode string `json:"permissionMode,omitempty"`
+	// Parallel is how many constructions build at once (並行施工; 0 or 1:
+	// one at a time, in the project folder; more: each in its own workspace).
+	Parallel int `json:"parallel,omitempty"`
 	// Builder is who constructs: "" (the built-in coding agent) or
 	// BuilderClaudeCode (Claude Code, held to the same rules).
 	Builder string `json:"builder,omitempty"`
+	// MCPSources are MCP servers plugged in as reference (U8), such as a
+	// tig's `tigprint mcp`: the builders and the planning conversations use them.
+	MCPSources []mcpsrc.Source `json:"mcpSources,omitempty"`
+	// Smooth is 暢通 (W1): the AI decides in the user's place what would be
+	// asked about constructions, and records each decision.
+	Smooth bool `json:"smooth,omitempty"`
+	// DirectAgentCommands are agent commands (R4, without the slash; "remote-control"
+	// for Remote Control) that run without asking first.
+	DirectAgentCommands []string `json:"directAgentCommands,omitempty"`
 }
 
 // Builders a project can choose.

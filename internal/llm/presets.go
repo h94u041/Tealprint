@@ -62,6 +62,8 @@ func findService(name string) (Service, bool) {
 }
 
 // UsePreset makes a preset the default model. A nil apiKey keeps the stored key.
+// A provider added by hand for the same service (same kind and address, with
+// a key) is reused: choosing a model never asks for a key you already gave.
 func (g *Gateway) UsePreset(id string, apiKey *string) error {
 	var p *Preset
 	for i := range Presets {
@@ -73,16 +75,46 @@ func (g *Gateway) UsePreset(id string, apiKey *string) error {
 		return fmt.Errorf("llm: unknown preset %q", id)
 	}
 	s, _ := findService(p.Service)
-	if (apiKey == nil || *apiKey == "") && !g.secrets.Has(keyName(s.Name)) {
+	g.mu.RLock()
+	name, found := g.serviceProvider(s)
+	g.mu.RUnlock()
+	if !found {
+		name = s.Name
+	}
+	g.mu.RLock()
+	old, _ := g.find(name)
+	g.mu.RUnlock()
+	if (apiKey == nil || *apiKey == "") && !g.usable(old) {
 		return ErrNeedKey
 	}
 	if apiKey != nil && *apiKey == "" {
 		apiKey = nil // never remove a key by choosing a model
 	}
-	if err := g.PutProvider(ProviderSettings{Name: s.Name, Kind: s.Kind, BaseURL: s.BaseURL, Model: p.Model}, apiKey); err != nil {
+	if err := g.PutProvider(ProviderSettings{Name: name, Kind: s.Kind, BaseURL: s.BaseURL, Model: p.Model, Auth: old.Auth}, apiKey); err != nil {
 		return err
 	}
-	return g.SetDefault(s.Name)
+	return g.SetDefault(name)
+}
+
+// usable says whether a provider can be called: it has a key, or it uses the
+// local Claude Code login.
+func (g *Gateway) usable(ps ProviderSettings) bool {
+	return ps.Name != "" && (ps.Keyless() || g.secrets.Has(keyName(ps.Name)))
+}
+
+// serviceProvider is the provider that stands for a service: the one with the
+// service's name, or else the first of the same kind and address with a key.
+// The caller holds g.mu.
+func (g *Gateway) serviceProvider(s Service) (string, bool) {
+	if _, ok := g.find(s.Name); ok {
+		return s.Name, true
+	}
+	for _, ps := range g.settings.Providers {
+		if ps.Kind == s.Kind && strings.TrimSuffix(ps.BaseURL, "/") == strings.TrimSuffix(s.BaseURL, "/") && g.usable(ps) {
+			return ps.Name, true
+		}
+	}
+	return "", false
 }
 
 // Failure codes a user can act on; clients map them to their own words.

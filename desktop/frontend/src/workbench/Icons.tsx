@@ -160,6 +160,12 @@ export const IconAdd = (p: P) => (
     <path d="M12 5v14M5 12h14" />
   </Svg>
 );
+export const IconQuestion = (p: P) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.9c0 1.7-2.4 2.2-2.4 3.7M12 17h.01" />
+  </Svg>
+);
 export const IconCollapse = (p: P) => (
   <Svg {...p}>
     <rect x="4" y="4" width="16" height="16" rx="1.5" />
@@ -177,10 +183,91 @@ export const IconSparkle = (p: P) => (
     <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z" />
   </Svg>
 );
+export const IconTrash = (p: P) => (
+  <Svg {...p}>
+    <path d="M4.5 6.5h15M9.5 6.5V4.5h5v2M6.5 6.5l1 13h9l1-13M10 10v6.5M14 10v6.5" />
+  </Svg>
+);
+// The steps before construction: a flag on a pole.
+export const IconFlag = (p: P) => (
+  <Svg {...p}>
+    <path d="M5.5 21V4M5.5 4.5h11l-2 3.5 2 3.5h-11" />
+  </Svg>
+);
 export const IconTheme = (p: P) => (
   <Svg {...p}>
     <circle cx="12" cy="12" r="8" />
     <path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" />
+  </Svg>
+);
+// Files (spec 28): two sheets, like VS Code's explorer.
+export const IconFiles = (p: P) => (
+  <Svg {...p}>
+    <path d="M8 3h7l4 4v11H8z" />
+    <path d="M15 3v4h4" />
+    <path d="M5 7v14h11" />
+  </Svg>
+);
+export const IconFile = (p: P) => (
+  <Svg {...p}>
+    <path d="M6 3h8l4 4v14H6z" />
+    <path d="M14 3v4h4" />
+  </Svg>
+);
+export const IconFolder = (p: P) => (
+  <Svg {...p}>
+    <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
+  </Svg>
+);
+// Verification (spec 28): a shield with a check.
+export const IconVerify = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 3 19 6v5.5c0 4.2-3 7.6-7 9.5-4-1.9-7-5.3-7-9.5V6z" />
+    <path d="m8.5 12 2.5 2.5 4.5-5" />
+  </Svg>
+);
+export const IconPlay = (p: P) => (
+  <Svg {...p}>
+    <path d="M7 4.5v15l12-7.5z" />
+  </Svg>
+);
+export const IconOpen = (p: P) => (
+  <Svg {...p}>
+    <path d="M14 4h6v6M20 4l-9 9" />
+    <path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
+  </Svg>
+);
+export const IconTerminal = (p: P) => (
+  <Svg {...p}>
+    <rect x="3" y="4.5" width="18" height="15" rx="1.5" />
+    <path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" />
+  </Svg>
+);
+export const IconList = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 6.5h11M9 12h11M9 17.5h11" />
+    <path d="m3.5 6.5 1 1 2-2M3.5 12l1 1 2-2M3.5 17.5l1 1 2-2" />
+  </Svg>
+);
+// Marking a function or block as where a request starts.
+export const IconMark = (p: P) => (
+  <Svg {...p}>
+    <path d="M6 3v18" />
+    <path d="M6 4h11l-2.5 4L17 12H6" />
+  </Svg>
+);
+// A program with a window of its own.
+export const IconWindow = (p: P) => (
+  <Svg {...p}>
+    <rect x="3" y="4.5" width="18" height="15" rx="1.5" />
+    <path d="M3 9h18M6 6.8h.01M8.5 6.8h.01" />
+  </Svg>
+);
+// Installing what a verification needs.
+export const IconInstall = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 3.5v11M7.5 10l4.5 4.5 4.5-4.5" />
+    <path d="M4 15.5V19a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3.5" />
   </Svg>
 );
 

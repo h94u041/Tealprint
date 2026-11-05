@@ -26,6 +26,7 @@ const (
 	RemoveNode       = "RemoveNode"
 	CreateEdge       = "CreateEdge"
 	RemoveEdge       = "RemoveEdge"
+	ConfirmEdge      = "ConfirmEdge"
 	SwitchCapability = "SwitchCapability"
 )
 
@@ -50,7 +51,7 @@ type Guard func(actor, command string, node *graph.Node, attrs map[string]any) e
 
 // userOnlyConfirm is the rule used when no guard is set.
 func userOnlyConfirm(actor, command string, _ *graph.Node, _ map[string]any) error {
-	if command == ConfirmNode && actor != events.ActorUser {
+	if (command == ConfirmNode || command == ConfirmEdge) && actor != events.ActorUser {
 		return fmt.Errorf("%w: only the user can confirm", ErrForbidden)
 	}
 	return nil
@@ -303,6 +304,20 @@ func (b *batch) validate(c Command) (events.Draft, error) {
 		}
 		b.removedEdges[p.ID] = true
 		return withPayload(d, projection.EdgeRemoved, p)
+
+	case ConfirmEdge:
+		var p projection.EdgeRefPayload
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			return d, err
+		}
+		if _, ok := b.g.Edge(p.ID); !ok || b.removedEdges[p.ID] {
+			return d, fmt.Errorf("unknown edge %s", p.ID)
+		}
+		// Only the user calibrates (spec 5.5).
+		if err := b.guard(b.actor, ConfirmEdge, nil, nil); err != nil {
+			return d, err
+		}
+		return withPayload(d, projection.EdgeConfirmed, p)
 
 	case SwitchCapability:
 		var p projection.CapabilitySwitchedPayload

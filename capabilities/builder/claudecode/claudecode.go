@@ -5,9 +5,8 @@
 // Claude Code is held to TealPrint's rules like the built-in builder (spec
 // 5.6, the hands policy; spec 7, the marking rule): every tool call first
 // goes through a hook to TealPrint, which allows, asks the user or refuses it
-// with the same rules; files stay inside the project; every change must be
-// marked to blocks (with the "mark" tool TealPrint gives it) before it may
-// finish; its commands get no secrets; stopping ends it and everything it
+// with the same rules; files stay inside the project; every change goes on
+// record; its commands get no secrets; stopping ends it and everything it
 // started; its usage is recorded; what the user says while it works reaches
 // it, and it asks the user through TealPrint.
 package claudecode
@@ -22,16 +21,17 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	claudecodellm "tealprint/capabilities/llm/claudecode"
 	"tealprint/internal/build"
 	"tealprint/internal/events"
 	"tealprint/internal/llm"
+	"tealprint/internal/mcpsrc"
 )
 
 // Builder runs Claude Code.
@@ -51,30 +51,15 @@ func (*Builder) Name() string { return "Claude Code" }
 // Actor is who Claude Code's changes are by.
 func (*Builder) Actor() string { return events.ActorClaudeCode }
 
-// Find locates Claude Code: TEALPRINT_CLAUDE, claude.exe on PATH, or the npm
-// global install. It prefers the native exe over the .cmd shim, whose
-// argument quoting is unreliable on Windows.
-func Find() (string, error) {
-	if p := os.Getenv("TEALPRINT_CLAUDE"); p != "" {
-		return p, nil
-	}
-	if p, err := exec.LookPath("claude.exe"); err == nil {
-		return p, nil
-	}
-	if appData := os.Getenv("APPDATA"); appData != "" {
-		p := filepath.Join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	return "", errors.New("找不到 Claude Code（claude.exe）；請安裝 Claude Code，或用環境變數 TEALPRINT_CLAUDE 指定位置")
-}
+// Find locates Claude Code (see the gateway's Claude Code provider).
+func Find() (string, error) { return claudecodellm.Find() }
 
 // Args returns the command-line arguments for a job: its hook settings and MCP config files.
 func Args(settings, mcpConfig string) []string {
 	// Claude Code does not ask on its own; every tool call goes to TealPrint's
 	// hook, which decides with the hands rules (and may ask the user).
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"}
+	// Partial messages: the builder's output token by token, for the tail (spec 23).
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "bypassPermissions"}
 	if settings != "" {
 		args = append(args, "--settings", settings)
 	}
@@ -85,9 +70,15 @@ func Args(settings, mcpConfig string) []string {
 }
 
 // MCPConfig is the --mcp-config file content: TealPrint's endpoint (the
-// blueprint and the harness tools) and this construction's own tools.
-func MCPConfig(url, token, handsURL, secret string) ([]byte, error) {
+// blueprint and the harness tools), this construction's own tools, and the
+// project's MCP sources (U8; local ones run in root).
+func MCPConfig(url, token, handsURL, secret, root string, sources []mcpsrc.Source) ([]byte, error) {
 	servers := map[string]any{}
+	for _, s := range mcpsrc.On(sources) {
+		if !mcpsrc.Reserved[s.Name] {
+			servers[s.Name] = s.ClaudeCode(root)
+		}
+	}
 	if url != "" {
 		servers["tealprint"] = map[string]any{"type": "http", "url": url, "headers": map[string]string{"Authorization": "Bearer " + token}}
 	}
@@ -113,10 +104,10 @@ const rules = `
 
 ## 你在 TealPrint 的規則下施工
 - 你的每個工具呼叫都先經過 TealPrint 判定：允許、先問使用者、或拒絕（例如改變 Git 歷史、碰專案以外的路徑、讀密鑰一律拒絕）。被拒絕時換做法，不要繞過。
-- 每個實際改動（新增、修改、刪除檔案；安裝或卸載等會改變東西的指令）都要用 mcp__` + HandsServer + `__mark 標記到積木（積木 id 在任務裡）；還有沒標記的改動時不能結束。
 - 需要使用者決定時，用 mcp__` + HandsServer + `__ask_user 問（給選項），等回答再繼續。
-- 發現某個功能還不符合工作文檔時，用 mcp__` + HandsServer + `__doc_mismatch 標記。
+- 結束前用 mcp__` + HandsServer + `__bind_intent 回報。
 - 使用者在施工中說的話會在工具結果後面出現，請照做。
+- 說明或提問時提到工作文檔裡的內容，用「」照原文引用那幾個字或那一節的標題，使用者可以點過去看文檔那裡。
 `
 
 // Build implements build.Builder.
@@ -159,7 +150,7 @@ func (b *Builder) Build(ctx context.Context, job build.Job, onAction func(build.
 		return build.Outcome{}, err
 	}
 	defer os.Remove(settingsPath)
-	cfg, err := MCPConfig(job.MCPURL, job.MCPToken, hooks.url+"/mcp", hooks.secret)
+	cfg, err := MCPConfig(job.MCPURL, job.MCPToken, hooks.url+"/mcp", hooks.secret, job.Root, job.Sources)
 	if err != nil {
 		return build.Outcome{}, err
 	}
@@ -187,15 +178,26 @@ func (b *Builder) Build(ctx context.Context, job build.Job, onAction func(build.
 	if err := cmd.Start(); err != nil {
 		return build.Outcome{}, fmt.Errorf("start Claude Code: %w", err)
 	}
-	outcome, sawResult := Parse(stdout, report)
+	// The whole run is one call on the tail: the task sent, then what Claude Code does.
+	tap := llm.TapOf(ctx)
+	tap.Begin(llm.Call{Task: llm.TaskBuild, Provider: "Claude Code", Sent: job.Prompt + rules})
+	var usage llm.Usage
+	outcome, sawResult := ParseTail(stdout, func(a build.Action) {
+		if a.Kind == "usage" && a.Usage != nil {
+			usage = *a.Usage
+		}
+		report(a)
+	}, tap)
 	waitErr := cmd.Wait()
 	if !sawResult {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" && waitErr != nil {
 			msg = waitErr.Error()
 		}
+		tap.End(llm.Response{}, errors.New(msg))
 		return build.Outcome{Summary: msg, Failed: true}, nil
 	}
+	tap.End(llm.Response{Usage: usage}, nil)
 	return outcome, nil
 }
 
@@ -237,11 +239,23 @@ func killTree(p *os.Process) error {
 // Parse reads Claude Code's stream-json output. It reports each tool call and
 // text as an action, the usage of the run, and returns the final result.
 func Parse(r io.Reader, onAction func(build.Action)) (build.Outcome, bool) {
+	return ParseTail(r, onAction, nil)
+}
+
+// ParseTail is Parse that also gives every line to the tail (spec 23): the
+// line itself, and the builder's thinking, words and tool calls token by token.
+func ParseTail(r io.Reader, onAction func(build.Action), tap llm.Tap) (build.Outcome, bool) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
 	var outcome build.Outcome
+	var tail claudecodellm.Tail
 	saw := false
 	for sc.Scan() {
+		if tap != nil {
+			for _, p := range tail.Pieces(sc.Bytes()) {
+				tap.Piece(p)
+			}
+		}
 		var msg struct {
 			Type    string `json:"type"`
 			Subtype string `json:"subtype"`

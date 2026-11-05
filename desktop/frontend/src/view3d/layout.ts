@@ -1,11 +1,11 @@
 import type { Skeleton } from "../api/client";
 
-// Layout rules (spec 13.2): height = dependency layer (core at the bottom);
-// manually placed blocks never move; other blocks lean toward the blocks they
-// are built on but keep a minimum distance. Pure and deterministic, so the
-// same skeleton always gives the same picture.
+// Layout rules (spec 32): height = what the block is (code at the bottom, design
+// on top); blocks lean toward the blocks they share files with but keep a minimum
+// distance. Pure and deterministic, so the same skeleton always gives the same
+// picture.
 
-export const LAYER_HEIGHT = 1.7;
+export const LAYER_HEIGHT = 2.6;
 export const MIN_DISTANCE = 3.2;
 
 export interface Placed {
@@ -20,8 +20,9 @@ export function layout(sk: Skeleton): Map<string, Placed> {
   const ids = new Set(blocks.map((b) => b.id));
   const deps = new Map<string, string[]>();
   for (const e of sk.edges) {
-    if (e.type === "depends_on" && ids.has(e.from) && ids.has(e.to)) {
+    if (e.type === "shares_files" && ids.has(e.from) && ids.has(e.to)) {
       deps.set(e.from, [...(deps.get(e.from) ?? []), e.to]);
+      deps.set(e.to, [...(deps.get(e.to) ?? []), e.from]);
     }
   }
 
@@ -36,15 +37,10 @@ export function layout(sk: Skeleton): Map<string, Placed> {
     const placedRow: string[] = [];
     row.forEach((b, i) => {
       const y = layer * LAYER_HEIGHT;
-      if (b.position) {
-        out.set(b.id, { x: b.position[0], y, z: b.position[1], manual: true });
-        placedRow.push(b.id);
-        return;
-      }
       const angle = (i / row.length) * Math.PI * 2 + layer * 0.6;
       let x = Math.cos(angle) * radius;
       let z = Math.sin(angle) * radius;
-      // Lean toward what this block is built on.
+      // Lean toward what shares files with this block.
       const under = (deps.get(b.id) ?? []).map((d) => out.get(d)).filter((p): p is Placed => !!p);
       if (under.length) {
         const cx = under.reduce((s, p) => s + p.x, 0) / under.length;

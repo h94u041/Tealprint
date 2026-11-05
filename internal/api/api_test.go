@@ -17,7 +17,6 @@ import (
 	"tealprint/internal/capability"
 	"tealprint/internal/engine"
 	"tealprint/internal/projection"
-	"tealprint/internal/seed"
 	"tealprint/internal/types"
 )
 
@@ -90,7 +89,7 @@ func TestAuthAndSeedSkeleton(t *testing.T) {
 	if resp, _ := do(t, srv, "GET", "/v1/projects/p1/skeleton", "", nil); resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("no token: status %d", resp.StatusCode)
 	}
-	if resp, out := do(t, srv, "POST", "/v1/projects/p1/commands", userToken, map[string]any{"commands": seed.Commands()}); resp.StatusCode != http.StatusOK {
+	if resp, out := do(t, srv, "POST", "/v1/projects/p1/commands", userToken, map[string]any{"commands": []map[string]any{{"type": "CreateNode", "payload": map[string]any{"id": "x", "type": "Request", "attrs": map[string]any{"text": "t"}}}}}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("seed: %d %v", resp.StatusCode, out)
 	}
 	_, sk := do(t, srv, "GET", "/v1/projects/p1/skeleton", userToken, nil)

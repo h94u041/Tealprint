@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.78.0
+	github.com/h94u041/tig v0.0.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/wailsapp/wails/v3 v3.0.0-beta.28
 	golang.org/x/sys v0.48.0
@@ -42,3 +43,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace github.com/h94u041/tig => ../tig

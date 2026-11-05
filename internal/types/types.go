@@ -155,6 +155,7 @@ var builtinNodes = []NodeType{
 	{Name: "Question", Version: 1, Description: "問題式確認：Decision Required、Blueprint Gap、需要你決定的事"},
 	{Name: "Parameter", Version: 1, Description: "功能的可調整設定（色系、物理屬性、數值…），對應到程式碼裡的一個值"},
 	{Name: "Document", Version: 1, Description: "工作文檔：先問答釐清再寫，才開始作業；每個版本都記在紀錄裡（spec 7）"},
+	{Name: "Verification", Version: 1, Description: "驗證：施工完成後你可以親自驗證的方式（指令、服務、步驟），一鍵執行（spec 28）"},
 }
 
 var memoryTargets = []string{"Block", "Contract", "Artifact"}
@@ -163,6 +164,7 @@ var builtinEdges = []EdgeType{
 	{Name: "contains", Version: 1, Description: "Block 的上下層", From: []string{"Block"}, To: []string{"Block"}},
 	{Name: "depends_on", Version: 1, Description: "施工依賴，決定層級與施工順序", From: []string{"Block"}, To: []string{"Block"}, Layering: true},
 	{Name: "uses_at_runtime", Version: 1, Description: "執行時依賴", From: []string{"Block"}, To: []string{"Block"}},
+	{Name: "calls", Version: 1, Description: "A 呼叫 B，或用事件、共用資料把資料交給 B（檢視解開的關聯；via、data）", From: []string{"Block"}, To: []string{"Block"}},
 	{Name: "provides", Version: 1, Description: "Block 提供某個 Contract", From: []string{"Block"}, To: []string{"Contract"}},
 	{Name: "consumes", Version: 1, Description: "Block 使用某個 Contract", From: []string{"Block"}, To: []string{"Contract"}},
 	{Name: "binds", Version: 1, Description: "Block 對應到哪些 Artifact", From: []string{"Block"}, To: []string{"Artifact"}},
@@ -177,4 +179,5 @@ var builtinEdges = []EdgeType{
 	{Name: "asks_about", Version: 1, Description: "問題與哪個節點有關", From: []string{"Question"}},
 	{Name: "configures", Version: 1, Description: "參數屬於哪個功能", From: []string{"Parameter"}, To: []string{"Block"}},
 	{Name: "documents", Version: 1, Description: "工作文檔寫到哪些積木", From: []string{"Document"}, To: []string{"Block"}},
+	{Name: "verifies", Version: 1, Description: "驗證屬於哪次施工", From: []string{"Verification"}, To: []string{"ChangeSet"}},
 }

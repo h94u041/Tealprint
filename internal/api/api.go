@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -24,6 +25,7 @@ import (
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/portable"
+	"tealprint/internal/projection"
 	"tealprint/internal/types"
 )
 
@@ -39,8 +41,6 @@ type ProjectInfo struct {
 type Runtime struct {
 	Engine *engine.Engine
 	Types  *types.Registry
-	// Drift compares the blueprint with the code; nil when unavailable.
-	Drift func(ctx context.Context) (any, error)
 }
 
 // Projects is implemented by the core's project manager.
@@ -62,6 +62,13 @@ const (
 	ProjectScoped
 	// ProjectUserOnly: project route that only the user may call.
 	ProjectUserOnly
+	// Public: no token. Only for what any local program may ask, and the
+	// request must carry the X-TealPrint header: a web page cannot send it
+	// without a CORS preflight, which other origins fail.
+	Public
+	// Callback: a browser coming back from a sign-in page (no token, no
+	// header can be sent). The handler must check a one-time state itself.
+	Callback
 )
 
 type client struct {
@@ -76,6 +83,16 @@ type Server struct {
 
 	mu     sync.RWMutex
 	tokens map[string]client
+
+	// What the screens draw when it is not simply what the events say (blocks
+	// are worked out from tig, spec 32). Set before serving; nil: the events.
+	skeletonOf func(*http.Request, projection.Skeleton) projection.Skeleton
+	nodeOf     func(r *http.Request, id string) (projection.NodeDetail, bool)
+}
+
+// SetPicture says how the skeleton and a node are worked out.
+func (s *Server) SetPicture(skeleton func(*http.Request, projection.Skeleton) projection.Skeleton, node func(r *http.Request, id string) (projection.NodeDetail, bool)) {
+	s.skeletonOf, s.nodeOf = skeleton, node
 }
 
 // New returns a server where userToken identifies the user (the desktop app).
@@ -90,7 +107,6 @@ func New(projects Projects, userToken string) *Server {
 	s.Handle("POST /v1/projects/{pid}/commands", ProjectScoped, s.commands)
 	s.Handle("GET /v1/projects/{pid}/stream", ProjectScoped, s.stream)
 	s.Handle("GET /v1/projects/{pid}/verify", ProjectScoped, s.verify)
-	s.Handle("GET /v1/projects/{pid}/drift", ProjectScoped, s.driftReport)
 	s.Handle("GET /v1/projects/{pid}/export", ProjectUserOnly, s.export)
 	s.Handle("POST /v1/projects/{pid}/import", ProjectUserOnly, s.importDoc)
 	s.Handle("POST /v1/projects/{pid}/clients", ProjectUserOnly, s.newClient)
@@ -132,6 +148,15 @@ const (
 	runtimeKey
 )
 
+// TokenOf returns the token a request was made with (after the token check).
+func TokenOf(r *http.Request) string {
+	const prefix = "Bearer "
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, prefix) {
+		return h[len(prefix):]
+	}
+	return ""
+}
+
 // ActorOf returns the authenticated actor of a request.
 func ActorOf(r *http.Request) string { v, _ := r.Context().Value(actorKey).(string); return v }
 
@@ -142,6 +167,18 @@ func RuntimeOf(r *http.Request) Runtime { v, _ := r.Context().Value(runtimeKey).
 // opened project in the request context (RuntimeOf).
 func (s *Server) Handle(pattern string, access Access, h http.HandlerFunc) {
 	s.mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if access == Callback {
+			h(w, r)
+			return
+		}
+		if access == Public {
+			if r.Header.Get("X-TealPrint") == "" {
+				WriteError(w, http.StatusForbidden, errors.New("missing X-TealPrint header"))
+				return
+			}
+			h(w, r)
+			return
+		}
 		c, ok := s.lookup(r)
 		if !ok {
 			WriteError(w, http.StatusUnauthorized, errors.New("missing or unknown token"))
@@ -255,10 +292,20 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) skeleton(w http.ResponseWriter, r *http.Request) {
-	WriteJSON(w, http.StatusOK, RuntimeOf(r).Engine.Projection().Skeleton())
+	sk := RuntimeOf(r).Engine.Projection().Skeleton()
+	if s.skeletonOf != nil {
+		sk = s.skeletonOf(r, sk)
+	}
+	WriteJSON(w, http.StatusOK, sk)
 }
 
 func (s *Server) node(w http.ResponseWriter, r *http.Request) {
+	if s.nodeOf != nil {
+		if d, ok := s.nodeOf(r, r.PathValue("id")); ok {
+			WriteJSON(w, http.StatusOK, d)
+			return
+		}
+	}
 	d, ok := RuntimeOf(r).Engine.Projection().Detail(r.PathValue("id"))
 	if !ok {
 		WriteError(w, http.StatusNotFound, errors.New("node not found"))
@@ -370,20 +417,6 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "verified": n})
 }
 
-func (s *Server) driftReport(w http.ResponseWriter, r *http.Request) {
-	check := RuntimeOf(r).Drift
-	if check == nil {
-		WriteError(w, http.StatusNotFound, errors.New("drift check is not available for this project"))
-		return
-	}
-	report, err := check(r.Context())
-	if err != nil {
-		WriteError(w, http.StatusInternalServerError, err)
-		return
-	}
-	WriteJSON(w, http.StatusOK, report)
-}
-
 func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 	doc, err := portable.Export(r.Context(), RuntimeOf(r).Engine.Log())
 	if err != nil {
@@ -449,7 +482,7 @@ func WithCORS(h http.Handler, origins []string) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", o)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return

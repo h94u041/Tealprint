@@ -7,11 +7,28 @@
 export type Tab =
   | { kind: "graph" }
   | { kind: "welcome" }
+  | { kind: "start" }
   | { kind: "settings" }
   | { kind: "block"; id: string }
   | { kind: "session"; id: string }
   | { kind: "doc"; id: string }
-  | { kind: "chat"; id: string };
+  | { kind: "chat"; id: string }
+  /** A proposal's questions (spec 27); id "" for the questions of no proposal. */
+  | { kind: "answer"; id: string }
+  /** The blocks a construction touches and the ones next to them (spec 28). */
+  | { kind: "related"; id: string }
+  /** A project file to read and mark (spec 28); id is its path. */
+  | { kind: "file"; id: string }
+  /** The stages and their verifications (spec 28). */
+  | { kind: "verify" }
+  /** 母層 (item 6): the project itself, above the first level. */
+  | { kind: "root" }
+  /** A verification's conversation (spec 28). */
+  | { kind: "vchat"; id: string }
+  /** A tig commit (spec 31); id "" for the list of them. */
+  | { kind: "commit"; id: string }
+  /** A construction laid out as its own page (W4): the proposal and its conversation. */
+  | { kind: "work"; id: string };
 
 export interface Group {
   tabs: Tab[];
@@ -57,9 +74,13 @@ function tidy(l: Layout): Layout {
   };
 }
 
+const MAIN = new Set<Tab["kind"]>(["graph", "doc", "welcome", "start", "answer", "related", "file", "verify", "root"]);
+
 /** The group a new tab of this kind opens in, splitting off a right group when needed. */
 function placement(l: Layout, t: Tab): { layout: Layout; group: number } {
-  if (t.kind === "graph" || t.kind === "welcome") return { layout: l, group: 0 };
+  // The main screen's own pages (spec 24: the steps before construction too;
+  // spec 27: a proposal's questions; spec 28: related blocks, files, verifications).
+  if (MAIN.has(t.kind)) return { layout: l, group: 0 };
   if (l.groups.length > 1) return { layout: l, group: l.groups.length - 1 };
   const hasGraph = l.groups[0].tabs.some((x) => x.kind === "graph");
   if (!hasGraph) return { layout: l, group: 0 };

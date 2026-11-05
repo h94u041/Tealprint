@@ -4,6 +4,7 @@
 package openaicompat
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -118,7 +120,8 @@ func (p *Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request
 	if base == "" {
 		base = DefaultBaseURL
 	}
-	body := map[string]any{"model": cfg.Model, "messages": messages(req)}
+	// Streamed for the tail (spec 23); a service that does not stream answers whole.
+	body := map[string]any{"model": cfg.Model, "messages": messages(req), "stream": true, "stream_options": map[string]any{"include_usage": true}}
 	// OpenAI's own API only takes max_completion_tokens on current models.
 	if strings.Contains(base, "api.openai.com") {
 		body["max_completion_tokens"] = req.MaxTokens
@@ -149,12 +152,17 @@ func (p *Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request
 		return llm.Response{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	if cfg.APIKey != "" { // a local model (Ollama, LM Studio) needs none
+		httpReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	}
 	resp, err := p.HTTP.Do(httpReq)
 	if err != nil {
 		return llm.Response{RawRequest: raw}, fmt.Errorf("openai-compatible: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode/100 == 2 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return readStream(llm.TapOf(ctx), resp.Body, raw)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return llm.Response{RawRequest: raw}, err
@@ -167,19 +175,14 @@ func (p *Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request
 		}
 		return out, fmt.Errorf("openai-compatible: %d: %s", resp.StatusCode, msg)
 	}
+	llm.TapOf(ctx).Piece(llm.Piece{Raw: string(data)})
 	var parsed struct {
 		Model   string `json:"model"`
 		Choices []struct {
 			Message      chatMessage `json:"message"`
 			FinishReason string      `json:"finish_reason"`
 		} `json:"choices"`
-		Usage struct {
-			PromptTokens        int64 `json:"prompt_tokens"`
-			CompletionTokens    int64 `json:"completion_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens int64 `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
+		Usage usageJSON `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return out, fmt.Errorf("openai-compatible: bad response: %w", err)
@@ -199,7 +202,142 @@ func (p *Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request
 	}
 	out.Model = parsed.Model
 	out.StopReason = parsed.Choices[0].FinishReason
-	out.Usage = llm.Usage{InputTokens: parsed.Usage.PromptTokens - parsed.Usage.PromptTokensDetails.CachedTokens, OutputTokens: parsed.Usage.CompletionTokens,
-		CacheRead: parsed.Usage.PromptTokensDetails.CachedTokens}
+	out.Usage = usage(parsed.Usage)
+	return out, nil
+}
+
+type usageJSON struct {
+	PromptTokens        int64 `json:"prompt_tokens"`
+	CompletionTokens    int64 `json:"completion_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+func usage(u usageJSON) llm.Usage {
+	return llm.Usage{InputTokens: u.PromptTokens - u.PromptTokensDetails.CachedTokens, OutputTokens: u.CompletionTokens, CacheRead: u.PromptTokensDetails.CachedTokens}
+}
+
+// readStream reads a streamed answer (server-sent events), giving each
+// chunk to the tail as it comes: the reasoning, the reply and the tool calls
+// token by token, and the chunk itself.
+func readStream(tap llm.Tap, body io.Reader, rawReq []byte) (llm.Response, error) {
+	out := llm.Response{RawRequest: rawReq}
+	var record bytes.Buffer
+	var text strings.Builder
+	type pending struct {
+		id, name string
+		args     strings.Builder
+	}
+	var calls []*pending
+	last := "" // the kind (and tool) the last piece continued
+	emit := func(pieces *[]llm.Piece, kind, key, s string) {
+		*pieces = append(*pieces, llm.Piece{Kind: kind, Text: s, Delta: last == kind+key})
+		last = kind + key
+	}
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		record.WriteString(data + "\n")
+		if data == "[DONE]" {
+			tap.Piece(llm.Piece{Raw: data})
+			break
+		}
+		var chunk struct {
+			Model   string `json:"model"`
+			Choices []struct {
+				Delta struct {
+					Content          *string `json:"content"`
+					Reasoning        string  `json:"reasoning"`
+					ReasoningContent string  `json:"reasoning_content"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *usageJSON `json:"usage"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			tap.Piece(llm.Piece{Raw: data})
+			continue
+		}
+		if chunk.Error != nil {
+			tap.Piece(llm.Piece{Raw: data})
+			out.RawResponse = record.Bytes()
+			return out, fmt.Errorf("openai-compatible: %s", chunk.Error.Message)
+		}
+		if chunk.Model != "" {
+			out.Model = chunk.Model
+		}
+		if chunk.Usage != nil {
+			out.Usage = usage(*chunk.Usage)
+		}
+		var pieces []llm.Piece
+		for _, c := range chunk.Choices {
+			d := c.Delta
+			if r := d.Reasoning + d.ReasoningContent; r != "" {
+				emit(&pieces, llm.PieceThinking, "", r)
+			}
+			if d.Content != nil && *d.Content != "" {
+				text.WriteString(*d.Content)
+				emit(&pieces, llm.PieceText, "", *d.Content)
+			}
+			for _, tc := range d.ToolCalls {
+				for len(calls) <= tc.Index {
+					calls = append(calls, &pending{})
+				}
+				p := calls[tc.Index]
+				key := strconv.Itoa(tc.Index)
+				if tc.ID != "" {
+					p.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					p.name = tc.Function.Name
+					last = "" // a new call starts a new piece
+					emit(&pieces, llm.PieceTool, key, p.name+" ")
+				}
+				if tc.Function.Arguments != "" {
+					p.args.WriteString(tc.Function.Arguments)
+					emit(&pieces, llm.PieceTool, key, tc.Function.Arguments)
+				}
+			}
+			if c.FinishReason != nil && *c.FinishReason != "" {
+				out.StopReason = *c.FinishReason
+			}
+		}
+		if len(pieces) == 0 {
+			pieces = []llm.Piece{{}}
+		}
+		pieces[0].Raw = data
+		for _, p := range pieces {
+			tap.Piece(p)
+		}
+	}
+	out.RawResponse = record.Bytes()
+	if err := sc.Err(); err != nil {
+		return out, fmt.Errorf("openai-compatible: %w", err)
+	}
+	out.Text = text.String()
+	for _, p := range calls {
+		input := json.RawMessage(p.args.String())
+		if !json.Valid(input) {
+			input = json.RawMessage("{}")
+		}
+		out.ToolCalls = append(out.ToolCalls, llm.ToolCall{ID: p.id, Name: p.name, Input: input})
+	}
 	return out, nil
 }

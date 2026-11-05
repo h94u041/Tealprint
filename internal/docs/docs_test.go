@@ -3,6 +3,7 @@ package docs_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,7 +35,9 @@ func (m *model) Complete(_ context.Context, req llm.Request) (llm.Response, erro
 	m.prompts = append(m.prompts, req.Messages[0].Text)
 	if _, ok := req.Schema["properties"].(map[string]any)["questions"]; ok {
 		return llm.Response{Text: `{"summary": "一個回合制戰鬥遊戲", "questions": [
-			{"text": "這個遊戲給誰玩？", "options": ["自己", "朋友", "公開發行"]},
+			{"text": "這個遊戲給誰玩？", "header": "玩家", "multiSelect": false, "choices": [
+				{"label": "自己", "description": "自己玩", "detail": "不用顧慮別人的裝置。"},
+				{"label": "朋友", "description": "給朋友玩", "detail": "要能分享。"}]},
 			{"text": "要支援手機嗎？", "options": ["要", "不要"]}]}`}, nil
 	}
 	return llm.Response{Text: `{"markdown": "# 戰鬥遊戲\n\n## 目的\n給朋友玩的回合制戰鬥。\n", "blocks": ["B1"]}`}, nil
@@ -86,6 +89,13 @@ func TestProjectDocumentIsAskedThenWritten(t *testing.T) {
 		for _, e := range g.Edges() {
 			if e.Type == "asks_about" && e.To == docID {
 				q, _ := g.Node(e.From)
+				// Described options (spec 25) and the older labels-only form.
+				if q.Attrs["header"] == "玩家" && (fmt.Sprint(q.Attrs["options"]) != "[自己 朋友]" || len(q.Attrs["choices"].([]any)) != 2) {
+					t.Errorf("question = %v", q.Attrs)
+				}
+				if q.Attrs["header"] == nil && fmt.Sprint(q.Attrs["options"]) != "[要 不要]" {
+					t.Errorf("question = %v", q.Attrs)
+				}
 				raw, _ := json.Marshal(map[string]any{"id": q.ID, "attrs": map[string]any{"answer": "朋友", "status": "answered"}})
 				answer = append(answer, engine.Command{Type: engine.UpdateNode, ExpectedRevision: q.Revision, Payload: raw})
 			}
@@ -94,31 +104,30 @@ func TestProjectDocumentIsAskedThenWritten(t *testing.T) {
 	if _, err := en.Execute(ctx, events.ActorUser, answer); err != nil {
 		t.Fatal(err)
 	}
+	// Something added while waiting is an answer of its own (spec 25).
+	if err := docs.Supplement(ctx, en, docID, "要有排行榜"); err != nil {
+		t.Fatal(err)
+	}
 	answers, open := docs.Questions(en, docID)
-	if open != 0 || len(answers) != 2 {
+	if open != 0 || len(answers) != 3 || docs.Supplements(en, docID) != 1 {
 		t.Fatalf("answers = %v, open = %d", answers, open)
 	}
 	if err := docs.Write(ctx, env, docID); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(m.prompts[1], "答：朋友") {
-		t.Errorf("the writer did not see the answers")
+	if !strings.Contains(m.prompts[1], "答：朋友") || !strings.Contains(m.prompts[1], "問："+docs.SupplementQuestion+"\n  答：要有排行榜") {
+		t.Errorf("the writer did not see the answers:\n%s", m.prompts[1])
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".tealprint", "project.md"))
+	data, err := os.ReadFile(filepath.Join(root, ".tealprint", "tealprint.md"))
 	if err != nil || !strings.Contains(string(data), "給朋友玩") {
 		t.Fatalf("the file: %q %v", data, err)
 	}
 	if !written() {
 		t.Fatal("the project has its working document now")
 	}
-	var blocks []string
-	en.Projection().Read(func(g *graph.Graph, _ int64) { blocks = docs.Blocks(g, docID) })
-	if len(blocks) != 1 || blocks[0] != "combat" {
-		t.Errorf("linked blocks = %v", blocks)
-	}
 
 	// The user edits the file outside TealPrint: recorded as their version.
-	os.WriteFile(filepath.Join(root, ".tealprint", "project.md"), []byte("# 戰鬥遊戲\n\n## 目的\n公開發行的回合制戰鬥。\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".tealprint", "tealprint.md"), []byte("# 戰鬥遊戲\n\n## 目的\n公開發行的回合制戰鬥。\n"), 0o644)
 	edits, err := docs.Sync(ctx, en, st, root)
 	if err != nil || len(edits) != 1 || edits[0].Version != 2 || !strings.Contains(edits[0].Before, "給朋友玩") {
 		t.Fatalf("sync = %+v %v", edits, err)
@@ -137,7 +146,7 @@ func TestAnExistingProjectDocumentIsTakenIn(t *testing.T) {
 	ctx := context.Background()
 	en, st, root := setup(t)
 	os.MkdirAll(filepath.Join(root, ".tealprint"), 0o755)
-	os.WriteFile(filepath.Join(root, ".tealprint", "project.md"), []byte("# 已經寫好的文檔\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".tealprint", "tealprint.md"), []byte("# 已經寫好的文檔\n"), 0o644)
 	if _, err := docs.Sync(ctx, en, st, root); err != nil {
 		t.Fatal(err)
 	}
@@ -174,4 +183,35 @@ func TestRequestDocument(t *testing.T) {
 	if !strings.HasPrefix(d.Node.Attrs["path"].(string), ".tealprint/work/") {
 		t.Errorf("path = %v", d.Node.Attrs["path"])
 	}
+}
+
+func TestTheProjectDocumentMovesToItsNewName(t *testing.T) {
+	ctx := context.Background()
+	en, st, root := setup(t)
+	os.MkdirAll(filepath.Join(root, ".tealprint"), 0o755)
+	old := filepath.Join(root, ".tealprint", "project.md")
+	os.WriteFile(old, []byte("# 舊名字的文檔\n"), 0o644)
+	// Taken in under the old name, as an older TealPrint did.
+	if _, err := en.Execute(ctx, events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: []byte(`{"id":"pd","type":"Document","attrs":{"kind":"project","path":".tealprint/project.md"}}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := docs.MigrateProjectDoc(ctx, en, root)
+	if err != nil || len(moved) != 2 {
+		t.Fatalf("moved %v %v", moved, err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("the old file should be gone")
+	}
+	if data, _ := os.ReadFile(filepath.Join(root, ".tealprint", "tealprint.md")); string(data) != "# 舊名字的文檔\n" {
+		t.Fatal("content not moved")
+	}
+	d, _ := en.Projection().Detail("pd")
+	if d.Node.Attrs["path"] != docs.ProjectPath || d.Node.Provisional {
+		t.Fatalf("document: %+v", d.Node)
+	}
+	// Once moved, nothing more happens.
+	if moved, _ := docs.MigrateProjectDoc(ctx, en, root); len(moved) != 0 {
+		t.Fatal("moved twice")
+	}
+	_ = st
 }

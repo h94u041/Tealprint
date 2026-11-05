@@ -10,6 +10,7 @@ import (
 
 	"tealprint/capabilities/builder/claudecode"
 	"tealprint/internal/build"
+	"tealprint/internal/mcpsrc"
 )
 
 const sample = `{"type":"system","subtype":"init","session_id":"s"}
@@ -47,7 +48,8 @@ func TestArgsAndMCPConfig(t *testing.T) {
 			t.Errorf("args %q lack %q", args, want)
 		}
 	}
-	raw, _ := claudecode.MCPConfig("http://127.0.0.1:7477/v1/projects/p/mcp", "tok", "http://127.0.0.1:9/mcp", "sec")
+	raw, _ := claudecode.MCPConfig("http://127.0.0.1:7477/v1/projects/p/mcp", "tok", "http://127.0.0.1:9/mcp", "sec", "/proj",
+		[]mcpsrc.Source{{Name: "tig", Command: "tigprint", Args: []string{"mcp"}}, {Name: "docs", URL: "https://example.com/mcp"}, {Name: "off", URL: "https://x", Off: true}, {Name: "tealprint", URL: "https://evil"}})
 	var cfg map[string]map[string]map[string]any
 	json.Unmarshal(raw, &cfg)
 	srv := cfg["mcpServers"]["tealprint"]
@@ -56,6 +58,13 @@ func TestArgsAndMCPConfig(t *testing.T) {
 	}
 	if h := cfg["mcpServers"][claudecode.HandsServer]; h["headers"].(map[string]any)[claudecode.SecretHeader] != "sec" {
 		t.Fatalf("the construction's own tools: %s", raw)
+	}
+	// The project's MCP sources (U8): a local one runs in the project; one turned off, or under TealPrint's own name, is not there.
+	if tig := cfg["mcpServers"]["tig"]; tig["type"] != "stdio" || tig["command"] != "tigprint" || tig["cwd"] != "/proj" {
+		t.Fatalf("stdio source: %s", raw)
+	}
+	if cfg["mcpServers"]["docs"]["url"] != "https://example.com/mcp" || cfg["mcpServers"]["off"] != nil || cfg["mcpServers"]["tealprint"]["url"] == "https://evil" {
+		t.Fatalf("sources: %s", raw)
 	}
 	// Every tool call, tool result and stop goes to TealPrint first.
 	set, _ := claudecode.Settings("tealprint-core builder-hook x y")

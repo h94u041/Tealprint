@@ -9,8 +9,8 @@ import (
 
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
-	"tealprint/internal/graph"
 	"tealprint/internal/ids"
+	"tealprint/internal/memory"
 	"tealprint/internal/policy"
 )
 
@@ -190,6 +190,13 @@ func PolicyFeedback(ctx context.Context, en *engine.Engine, net policy.SafetyNet
 	return &PolicyChange{Point: point, Level: string(next), By: ByMemory, Reason: reason}, nil
 }
 
+// PromotionLevels are the levels of promoting AI notes and engineering facts now.
+// The safety net does not change them.
+func PromotionLevels(ctx context.Context, en *engine.Engine) memory.Levels {
+	net := policy.SafetyNet{BlockRollback: true}
+	return memory.Levels{Note: Level(ctx, en.Log(), net, "ai_note"), Fact: Level(ctx, en.Log(), net, "fact")}
+}
+
 // LevelText is a level in words.
 func LevelText(l policy.Level) string {
 	switch l {
@@ -201,79 +208,4 @@ func LevelText(l policy.Level) string {
 		return "重大才問"
 	}
 	return "每次問"
-}
-
-// FocusSize is how many recent constructions and pointings make up the Focus (spec 5.4).
-const FocusSize = 5
-
-// Focus are the blocks the user is paying attention to now (spec 5.4, E13):
-// the ones the last constructions built and the ones the user pointed at
-// (requests locked to them, 施工 on them). It is temporary: only the most
-// recent few count.
-func Focus(g *graph.Graph) map[string]bool { return FocusExcept(g, "") }
-
-// FocusExcept is the Focus as it was before one ChangeSet (to judge that ChangeSet itself).
-func FocusExcept(g *graph.Graph, except string) map[string]bool {
-	// The ChangeSet and the request it answers do not count for themselves.
-	exceptReq := ""
-	if n, ok := g.Node(except); ok {
-		exceptReq = str(n.Attrs["request"])
-	}
-	type entry struct {
-		id     string
-		blocks []string
-	}
-	var entries []entry
-	for _, n := range g.Nodes() {
-		switch n.Type {
-		case "Request":
-			if n.ID == exceptReq {
-				continue
-			}
-			if scope := strs(n.Attrs["scope"]); len(scope) > 0 {
-				entries = append(entries, entry{n.ID, scope})
-			}
-		case "ChangeSet":
-			if n.ID == except {
-				continue
-			}
-			st := str(n.Attrs["status"])
-			if st != policy.StatusBuilt && st != policy.StatusConfirmed {
-				continue
-			}
-			var blocks []string
-			for _, it := range list(n.Attrs["items"]) {
-				blocks = append(blocks, str(it["block"]))
-			}
-			blocks = append(blocks, strs(n.Attrs["createdBlocks"])...)
-			entries = append(entries, entry{n.ID, blocks})
-		}
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].id > entries[j].id }) // UUIDv7: newest first
-	out := map[string]bool{}
-	for i, e := range entries {
-		if i >= FocusSize {
-			break
-		}
-		for _, b := range e.blocks {
-			if n, ok := g.Node(b); ok && n.Type == "Block" {
-				out[b] = true
-			}
-		}
-	}
-	return out
-}
-
-// TouchesFocus reports whether a proposal changes a block in Focus (before that proposal).
-func TouchesFocus(g *graph.Graph, csID string, items []map[string]any) bool {
-	focus := FocusExcept(g, csID)
-	parents := g.Parents()
-	for _, it := range items {
-		for cur, i := str(it["block"]), 0; cur != "" && i < 32; cur, i = parents[cur], i+1 {
-			if focus[cur] {
-				return true
-			}
-		}
-	}
-	return false
 }

@@ -23,7 +23,8 @@ func TestInspectAndGitInit(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "main.ts"), []byte("export {}\n"), 0o644)
 
 	r := build.Inspect(ctx, root)
-	if r.GitRepo || r.Ready || len(r.Languages) != 1 || strings.Join(r.TestCommand, " ") != "npm test" {
+	// Ready without Git: TealPrint keeps its own snapshots.
+	if r.GitRepo || !r.Ready || len(r.Languages) != 1 || strings.Join(r.TestCommand, " ") != "npm test" {
 		t.Fatalf("before: %+v", r)
 	}
 	r, err := build.GitInit(ctx, root)

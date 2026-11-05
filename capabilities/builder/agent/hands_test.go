@@ -25,11 +25,11 @@ func TestCommandsNeedPermission(t *testing.T) {
 		return build.Permission{OK: true}
 	}
 	m := &script{turns: []llm.Response{
-		turn(call("1", "run_command", map[string]any{"command": "echo x> made.txt", "purpose": "change", "blocks": []string{"save"}})),
+		turn(call("1", "run_command", map[string]any{"command": "echo x> made.txt", "purpose": "change"})),
 		turn(call("2", "run_command", map[string]any{"command": "echo hello", "purpose": "check"})),
 		turn(call("3", "finish", map[string]any{"summary": "done"})),
 	}}
-	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p", Blocks: blocks, Permit: permit, Env: os.Environ()}, func(build.Action) {})
+	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p", Permit: permit, Env: os.Environ()}, func(build.Action) {})
 	if strings.Join(asked, ",") != "echo x> made.txt,echo hello" {
 		t.Fatalf("asked = %v", asked)
 	}
@@ -46,11 +46,11 @@ func TestCommandsNeedPermission(t *testing.T) {
 func TestRulesWithoutTealPrint(t *testing.T) {
 	root := t.TempDir()
 	m := &script{turns: []llm.Response{
-		turn(call("1", "run_command", map[string]any{"command": "git commit -am x", "purpose": "change", "blocks": []string{"save"}})),
+		turn(call("1", "run_command", map[string]any{"command": "git commit -am x", "purpose": "change"})),
 		turn(call("2", "run_command", map[string]any{"command": "curl https://example.com", "purpose": "check"})),
 		turn(call("3", "finish", map[string]any{"summary": "done"})),
 	}}
-	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p", Blocks: blocks}, func(build.Action) {})
+	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p"}, func(build.Action) {})
 	for i, want := range []string{"Git", "網路"} {
 		msgs := m.seen[i+1].Messages
 		if r := msgs[len(msgs)-1].Results[0]; !r.IsError || !strings.Contains(r.Content, want) {
@@ -72,9 +72,9 @@ func TestLinksCannotEscape(t *testing.T) {
 	}
 	m := &script{turns: []llm.Response{
 		turn(call("1", "read_file", map[string]any{"path": "door/secret.txt"})),
-		turn(call("2", "write_file", map[string]any{"path": "door/new.txt", "content": "x", "blocks": []string{"save"}})),
+		turn(call("2", "write_file", map[string]any{"path": "door/new.txt", "content": "x"})),
 	}}
-	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p", Blocks: blocks}, func(build.Action) {})
+	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p"}, func(build.Action) {})
 	for i := 1; i <= 2; i++ {
 		msgs := m.seen[i].Messages
 		if r := msgs[len(msgs)-1].Results[0]; !r.IsError || !strings.Contains(r.Content, "專案資料夾以外") {

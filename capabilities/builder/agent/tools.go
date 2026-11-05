@@ -33,7 +33,7 @@ const (
 )
 
 // skipDirs are never listed or searched: generated, vendored or Git data.
-var skipDirs = map[string]bool{".git": true, "node_modules": true, "dist": true, "bin": true, "obj": true, "target": true,
+var skipDirs = map[string]bool{".git": true, ".tig": true, "node_modules": true, "dist": true, "bin": true, "obj": true, "target": true,
 	".venv": true, "venv": true, "__pycache__": true, ".next": true, "coverage": true, ".task": true}
 
 func schema(required []string, props map[string]any) map[string]any {
@@ -50,23 +50,37 @@ var localTools = []llm.Tool{
 		Schema: schema([]string{}, map[string]any{"path": str("資料夾，空字串是專案根目錄"), "recursive": flag("是否包含子資料夾，預設 true")})},
 	{Name: "read_file", Description: "讀檔案內容，每行前面有行號；大檔案用 offset/limit 分段讀。圖片檔（png、jpg、gif、webp）會直接給你看圖片。",
 		Schema: schema([]string{"path"}, map[string]any{"path": str("檔案路徑"), "offset": num("從第幾行開始（1 起算）"), "limit": num("最多讀幾行")})},
-	{Name: "write_file", Description: "建立或整個覆寫檔案，並標記它屬於哪個積木。修改既有檔案的一部分請用 edit_file。",
-		Schema: schema([]string{"path", "content", "blocks"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "path": str("檔案路徑"), "content": str("完整內容"), "blocks": blocksArg})},
-	{Name: "edit_file", Description: "把檔案裡的 old_text 換成 new_text，並標記它屬於哪個積木。old_text 必須和檔案內容完全一致（包含縮排），且只出現一次，除非 replace_all 為 true。",
-		Schema: schema([]string{"path", "old_text", "new_text", "blocks"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "path": str("檔案路徑"), "old_text": str("要被取代的原文"), "new_text": str("新的內容"), "replace_all": flag("取代所有出現的地方"), "blocks": blocksArg})},
-	{Name: "delete_file", Description: "刪除檔案，並標記它屬於哪個積木。",
-		Schema: schema([]string{"path", "blocks"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "path": str("檔案路徑"), "blocks": blocksArg})},
-	{Name: "mark", Description: "標記檔案變更屬於哪些積木：指令造成、還沒標記的變更要用它補標；已標記的變更也可以再標給其他積木（重複標記代表這個改動也被那些功能包含）。",
-		Schema: schema([]string{"paths", "blocks"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "檔案路徑"}, "blocks": blocksArg, "note": str("說明（選填）")})},
-	{Name: "doc_mismatch", Description: "標記某個功能還不符合工作文檔（.tealprint/project.md 或這次的需求工作文檔），並寫出哪裡不符；做到符合之後用 conforms=true 取消標記。使用者會在積木圖的「不符文檔」檢視看到。",
-		Schema: schema([]string{"block"}, map[string]any{"block": str("積木 id"), "reason": str("哪裡不符合文檔（一兩句話）"), "conforms": map[string]any{"type": "boolean", "description": "已經符合文檔：取消標記"}})},
+	{Name: "write_file", Description: "建立或整個覆寫檔案。修改既有檔案的一部分請用 edit_file。",
+		Schema: schema([]string{"path", "content"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "path": str("檔案路徑"), "content": str("完整內容")})},
+	{Name: "edit_file", Description: "把檔案裡的 old_text 換成 new_text。old_text 必須和檔案內容完全一致（包含縮排），且只出現一次，除非 replace_all 為 true。",
+		Schema: schema([]string{"path", "old_text", "new_text"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "path": str("檔案路徑"), "old_text": str("要被取代的原文"), "new_text": str("新的內容"), "replace_all": flag("取代所有出現的地方")})},
+	{Name: "delete_file", Description: "刪除檔案。",
+		Schema: schema([]string{"path"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "path": str("檔案路徑")})},
+	{Name: "bind_intent", Description: "施工結束前回報：這次的改動分成哪幾個使用者意圖，每個意圖改到哪些檔案、對到主文檔哪些文句。TealPrint 會為每個意圖寫一個 tig commit，並把 hashid 寫進文句。專案還沒加入 tig 時不用回報。",
+		Schema: schema([]string{"commits"}, map[string]any{
+			"commits": map[string]any{"type": "array", "description": "每個意圖一個 commit", "items": map[string]any{"type": "object", "required": []string{"intent", "paths"}, "properties": map[string]any{
+				"intent": str("這批改動的意圖（一句話）"),
+				"paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "這個意圖改到的檔案；一個檔案可以屬於多個意圖"},
+				"sentences": map[string]any{"type": "array", "description": "它對到主文檔的哪些文句", "items": map[string]any{"type": "object", "required": []string{"text"}, "properties": map[string]any{
+					"text": str("文句（一行，照抄文檔原文，不含 hashid）；文檔沒有這句時會新增"), "under": str("新文句要放在哪個小節標題底下"), "doc": str("文檔路徑，預設是主文檔"),
+				}}},
+			}}},
+			"marks": map[string]any{"type": "array", "description": "對到現有 hashid 的文句（沒有新的改動）", "items": map[string]any{"type": "object", "required": []string{"text", "commits"}, "properties": map[string]any{
+				"text": str("文句（一行，不含 hashid）"), "under": str("新文句要放在哪個小節標題底下"), "doc": str("文檔路徑，預設是主文檔"),
+				"commits": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "現有的 hashid；#1 代表這次回報的第一個 commit"},
+			}}},
+			"fold": map[string]any{"type": "array", "description": "要收起折疊的 hashid（可選），原有的不會消失", "items": map[string]any{"type": "object", "required": []string{"intent", "commits"}, "properties": map[string]any{
+				"intent":  str("收起之後的意圖（一句話）"),
+				"commits": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要收起的 hashid，至少兩個；#1 代表這次回報的第一個 commit"},
+			}}},
+		})},
 	{Name: "search", Description: "用正規表示式搜尋檔案內容，回傳「檔案:行號: 內容」。",
 		Schema: schema([]string{"pattern"}, map[string]any{"pattern": str("正規表示式（Go 語法）"), "path": str("只搜尋這個資料夾或檔案"), "glob": str("只搜尋符合的檔名，例如 *.go")})},
-	{Name: "run_command", Description: "在專案根目錄執行一行指令，回傳輸出與結束碼。purpose 是 check（建置、測試、查看，不打算改東西）或 change（安裝或卸載套件、產生程式碼、格式化等會改東西的指令）；change 必須填 block。安裝與卸載套件一定算 change。指令造成的檔案變更會自動標記到 block。不要執行會等待輸入的指令。",
-		Schema: schema([]string{"command", "purpose"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "command": str("要執行的指令"), "purpose": map[string]any{"type": "string", "enum": []string{"check", "change"}}, "blocks": blocksArg, "timeout_seconds": num("逾時秒數，預設 120，最多 600")})},
+	{Name: "run_command", Description: "在專案根目錄執行一行指令，回傳輸出與結束碼。purpose 是 check（建置、測試、查看，不打算改東西）或 change（安裝或卸載套件、產生程式碼、格式化等會改東西的指令）。安裝與卸載套件一定算 change。指令造成的檔案變更會自動記錄。不要執行會等待輸入的指令。",
+		Schema: schema([]string{"command", "purpose"}, map[string]any{"label": str("用一句白話說明這個改動做了什麼（給使用者看，例如「加入暴擊倍率設定」）"), "command": str("要執行的指令"), "purpose": map[string]any{"type": "string", "enum": []string{"check", "change"}}, "timeout_seconds": num("逾時秒數，預設 120，最多 600")})},
 	{Name: "declare_parameter", Description: "宣告功能裡可以調整的設定（色系、物理屬性、數值、開關…），使用者就能在積木的參數頁直接改，不必再請 AI 寫程式。line 是含有這個值的那一行程式碼（照抄），value 是那一行裡的值（照程式碼寫法，例如 9.8、#2de2e6、true）。",
-		Schema: schema([]string{"block", "name", "label", "kind", "path", "line", "value"}, map[string]any{
-			"block": str("這個參數屬於哪個積木（id）"), "name": str("英文短名，例如 gravity"), "label": str("給使用者看的名稱，例如 重力"),
+		Schema: schema([]string{"name", "label", "kind", "path", "line", "value"}, map[string]any{
+			"name": str("英文短名，例如 gravity"), "label": str("給使用者看的名稱，例如 重力"),
 			"kind": map[string]any{"type": "string", "enum": []string{"color", "number", "integer", "boolean", "choice", "text"}},
 			"path": str("檔案路徑"), "line": str("含有這個值的那一行程式碼"), "value": str("那一行裡的值"),
 			"group": str("分組，例如 色系、物理、數值"), "unit": str("單位，例如 m/s²、秒"), "note": str("說明（選填）"),
@@ -79,24 +93,19 @@ var localTools = []llm.Tool{
 		Schema: schema([]string{"summary"}, map[string]any{"summary": str("給使用者看的施工說明（繁體中文）")})},
 }
 
-var blocksArg = map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1,
-	"description": "這個改動屬於哪些積木（積木 id）。每個實際改動都必須標記；同一個改動被幾個功能包含，就把它們都標上"}
-
 // workspace runs the local tools for one project folder.
 type workspace struct {
 	root    string
 	shell   func(command string) []string
 	harness *mcp.ClientSession // TealPrint's own tools; nil without MCP
-	blocks  []build.BlockRef
 	on      func(build.Action)
-	// unmarked are changes commands made that no block accounts for yet;
-	// marked are the changes already marked (they can be marked again).
-	unmarked map[string]string
 	// permit asks TealPrint before every command; env has no secrets.
 	permit func(ctx context.Context, command string) build.Permission
-	// declare adds a parameter to a block (nil: parameters cannot be declared).
-	declare func(ctx context.Context, block string, d build.ParameterDecl) (string, error)
-	conform func(ctx context.Context, block, reason string) error
+	// writes says why files may not change now ("" they may).
+	writes func() string
+	// declare adds a parameter (nil: parameters cannot be declared).
+	declare func(ctx context.Context, d build.ParameterDecl) (string, error)
+	bind    func(ctx context.Context, b build.Binding) error
 	env     []string
 	// label is the human label the current tool call gave its change.
 	label  string
@@ -123,6 +132,9 @@ func (w *workspace) resolve(p string) (string, error) {
 	}
 	if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
 		return "", errors.New("不能碰 .git；Git 由 TealPrint 管理")
+	}
+	if rel == ".tig" || strings.HasPrefix(rel, ".tig"+string(filepath.Separator)) {
+		return "", errors.New("不能碰 .tig；commit 由 TealPrint 寫，用 bind_intent 回報")
 	}
 	// Links and junctions inside the project could lead out of it: the file
 	// tools never go through one.
@@ -164,39 +176,38 @@ func (w *workspace) rel(full string) string {
 // run executes one local tool; the string is the result shown to the model.
 func (w *workspace) run(ctx context.Context, name string, input json.RawMessage) (string, error) {
 	var in struct {
-		Path           string   `json:"path"`
-		Recursive      *bool    `json:"recursive"`
-		Offset         int      `json:"offset"`
-		Limit          int      `json:"limit"`
-		Content        string   `json:"content"`
-		OldText        string   `json:"old_text"`
-		NewText        string   `json:"new_text"`
-		ReplaceAll     bool     `json:"replace_all"`
-		Pattern        string   `json:"pattern"`
-		Glob           string   `json:"glob"`
-		Command        string   `json:"command"`
-		TimeoutSeconds int      `json:"timeout_seconds"`
-		Block          string   `json:"block"`
-		Blocks         []string `json:"blocks"`
-		Purpose        string   `json:"purpose"`
-		Paths          []string `json:"paths"`
-		Note           string   `json:"note"`
-		Label          string   `json:"label"`
+		Path           string `json:"path"`
+		Recursive      *bool  `json:"recursive"`
+		Offset         int    `json:"offset"`
+		Limit          int    `json:"limit"`
+		Content        string `json:"content"`
+		OldText        string `json:"old_text"`
+		NewText        string `json:"new_text"`
+		ReplaceAll     bool   `json:"replace_all"`
+		Pattern        string `json:"pattern"`
+		Glob           string `json:"glob"`
+		Command        string `json:"command"`
+		TimeoutSeconds int    `json:"timeout_seconds"`
+		Purpose        string `json:"purpose"`
+		Note           string `json:"note"`
+		Label          string `json:"label"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return "", fmt.Errorf("參數不是有效的 JSON：%w", err)
 	}
 	w.label = strings.TrimSpace(in.Label) // the human label of the change this call makes
+	// The read-only mode (item 2): nothing that changes files.
+	if (name == "write_file" || name == "edit_file" || name == "delete_file") && w.writes != nil {
+		if why := w.writes(); why != "" {
+			return "", errors.New(why)
+		}
+	}
 	switch name {
 	case "list_files":
 		return w.list(in.Path, in.Recursive == nil || *in.Recursive)
 	case "read_file":
 		return w.read(in.Path, in.Offset, in.Limit)
 	case "write_file":
-		block, err := w.resolveBlocks(in.Blocks, in.Block)
-		if err != nil {
-			return "", err
-		}
 		full, err := w.resolve(in.Path)
 		if err != nil {
 			return "", err
@@ -212,19 +223,11 @@ func (w *workspace) run(ctx context.Context, name string, input json.RawMessage)
 		if existed == nil {
 			m.Op, m.Detail = build.OpModify, diff(m.Path, string(old), in.Content)
 		}
-		hint := w.mark("write_file", block, m)
-		return fmt.Sprintf("已寫入 %s（%d 位元組），標記為「%s」%s", m.Path, len(in.Content), names(block), hint), nil
+		w.mark("write_file", m)
+		return fmt.Sprintf("已寫入 %s（%d 位元組）", m.Path, len(in.Content)), nil
 	case "edit_file":
-		block, err := w.resolveBlocks(in.Blocks, in.Block)
-		if err != nil {
-			return "", err
-		}
-		return w.edit(block, in.Path, in.OldText, in.NewText, in.ReplaceAll)
+		return w.edit(in.Path, in.OldText, in.NewText, in.ReplaceAll)
 	case "delete_file":
-		block, err := w.resolveBlocks(in.Blocks, in.Block)
-		if err != nil {
-			return "", err
-		}
 		full, err := w.resolve(in.Path)
 		if err != nil {
 			return "", err
@@ -240,34 +243,16 @@ func (w *workspace) run(ctx context.Context, name string, input json.RawMessage)
 		if isBinary(old) {
 			detail = "刪除了二進位檔"
 		}
-		hint := w.mark("delete_file", block, build.Mark{Op: build.OpDelete, Path: w.rel(full), Detail: detail})
-		return fmt.Sprintf("已刪除 %s，標記為「%s」%s", w.rel(full), names(block), hint), nil
-	case "mark":
-		block, err := w.resolveBlocks(in.Blocks, in.Block)
-		if err != nil {
-			return "", err
-		}
-		var done []string
-		for _, p := range in.Paths {
-			p = filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(p), "./"))
-			op, ok := w.unmarked[p]
-			if !ok {
-				if op, ok = w.marked[p]; !ok {
-					return "", fmt.Errorf("%s 不是這次施工改過的檔案", p)
-				}
-			}
-			w.mark("mark", block, build.Mark{Op: op, Path: p, Note: in.Note, Detail: w.fileDetail(p, op, "（之前的指令）")})
-			done = append(done, p)
-		}
-		return fmt.Sprintf("已把 %s 標記為「%s」", strings.Join(done, "、"), names(block)), nil
+		w.mark("delete_file", build.Mark{Op: build.OpDelete, Path: w.rel(full), Detail: detail})
+		return fmt.Sprintf("已刪除 %s", w.rel(full)), nil
 	case "search":
 		return w.search(in.Pattern, in.Path, in.Glob)
 	case "declare_parameter":
 		return w.declareParameter(ctx, input)
-	case "doc_mismatch":
-		return w.docMismatch(ctx, input)
+	case "bind_intent":
+		return w.bindIntent(ctx, input)
 	case "run_command":
-		return w.runCommand(ctx, in.Command, in.Purpose, in.Blocks, in.Block, in.TimeoutSeconds)
+		return w.runCommand(ctx, in.Command, in.Purpose, in.TimeoutSeconds)
 	}
 	return "", fmt.Errorf("沒有 %s 這個工具", name)
 }
@@ -348,7 +333,7 @@ func (w *workspace) read(path string, offset, limit int) (string, error) {
 	return b.String(), nil
 }
 
-func (w *workspace) edit(block []build.BlockRef, path, oldText, newText string, all bool) (string, error) {
+func (w *workspace) edit(path, oldText, newText string, all bool) (string, error) {
 	full, err := w.resolve(path)
 	if err != nil {
 		return "", err
@@ -381,8 +366,8 @@ func (w *workspace) edit(block []build.BlockRef, path, oldText, newText string, 
 	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
 		return "", err
 	}
-	hint := w.mark("edit_file", block, build.Mark{Op: build.OpModify, Path: w.rel(full), Detail: diff(w.rel(full), string(data), content)})
-	return fmt.Sprintf("已修改 %s（%d 處），標記為「%s」%s", w.rel(full), map[bool]int{true: n, false: 1}[all], names(block), hint), nil
+	w.mark("edit_file", build.Mark{Op: build.OpModify, Path: w.rel(full), Detail: diff(w.rel(full), string(data), content)})
+	return fmt.Sprintf("已修改 %s（%d 處）", w.rel(full), map[bool]int{true: n, false: 1}[all]), nil
 }
 
 func (w *workspace) search(pattern, path, glob string) (string, error) {
@@ -452,15 +437,8 @@ func (w *workspace) search(pattern, path, glob string) (string, error) {
 
 // runCommand runs a command and marks what it changed: the command itself
 // when it is meant to change things, and every file it touched.
-func (w *workspace) runCommand(ctx context.Context, command, purpose string, blockList []string, blockArg string, timeout int) (string, error) {
+func (w *workspace) runCommand(ctx context.Context, command, purpose string, timeout int) (string, error) {
 	op := commandOp(command, purpose)
-	var block []build.BlockRef
-	if op != "" || strings.TrimSpace(blockArg) != "" || len(blockList) > 0 {
-		var err error
-		if block, err = w.resolveBlocks(blockList, blockArg); err != nil {
-			return "", fmt.Errorf("會改變東西的指令（安裝、卸載、產生程式碼等）%w", err)
-		}
-	}
 	// The hand rules decide first (and may ask the user).
 	if perm := w.allow(ctx, command); !perm.OK {
 		return "", errors.New(perm.Reason)
@@ -472,22 +450,14 @@ func (w *workspace) runCommand(ctx context.Context, command, purpose string, blo
 	}
 	changed := changes(before, w.snapshot())
 	if op != "" {
-		w.mark("run_command", block, build.Mark{Op: op, Command: command, ExitCode: code, Detail: out})
+		w.mark("run_command", build.Mark{Op: op, Command: command, ExitCode: code, Detail: out})
 	}
-	var notes []string
 	for _, p := range sortedKeys(changed) {
-		if len(block) > 0 {
-			w.mark("run_command", block, build.Mark{Op: changed[p], Path: p, Command: command, Detail: w.fileDetail(p, changed[p], command)})
-			continue
-		}
-		w.unmarked[p] = changed[p]
-		notes = append(notes, fmt.Sprintf("%s（%s）", p, opText(changed[p])))
+		w.mark("run_command", build.Mark{Op: changed[p], Path: p, Command: command, Detail: w.fileDetail(p, changed[p], command)})
 	}
 	result := fmt.Sprintf("%s\n（結束碼 %d）", out, code)
-	if len(notes) > 0 {
-		result += "\n這個指令改了以下檔案但沒有標記積木，請用 mark 標記：" + strings.Join(notes, "、")
-	} else if len(changed) > 0 {
-		result += fmt.Sprintf("\n指令改了 %d 個檔案，已標記為「%s」", len(changed), names(block))
+	if len(changed) > 0 {
+		result += fmt.Sprintf("\n指令改了 %d 個檔案", len(changed))
 	}
 	return result, nil
 }
@@ -556,16 +526,9 @@ func (w *workspace) allow(ctx context.Context, command string) build.Permission 
 
 // declareParameter is the declare_parameter tool.
 func (w *workspace) declareParameter(ctx context.Context, input json.RawMessage) (string, error) {
-	var in struct {
-		build.ParameterDecl
-		Block string `json:"block"`
-	}
+	var in build.ParameterDecl
 	if err := json.Unmarshal(input, &in); err != nil {
 		return "", fmt.Errorf("參數不是有效的 JSON：%w", err)
-	}
-	block, err := w.resolveBlock(in.Block)
-	if err != nil {
-		return "", err
 	}
 	if _, err := w.resolve(in.Path); err != nil {
 		return "", err
@@ -573,42 +536,25 @@ func (w *workspace) declareParameter(ctx context.Context, input json.RawMessage)
 	if w.declare == nil {
 		return "", errors.New("這次施工不能宣告參數")
 	}
-	if _, err := w.declare(ctx, block.ID, in.ParameterDecl); err != nil {
+	if _, err := w.declare(ctx, in); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("已把「%s」宣告為「%s」的參數（暫定，使用者確認後可以在參數頁調整）", in.Label, block.Name), nil
+	return fmt.Sprintf("已把「%s」宣告為參數（暫定，使用者確認後可以直接調整）", in.Label), nil
 }
 
-// docMismatch marks a feature as not (or again) conforming to the working document.
-func (w *workspace) docMismatch(ctx context.Context, input json.RawMessage) (string, error) {
-	var in struct {
-		Block    string `json:"block"`
-		Reason   string `json:"reason"`
-		Conforms bool   `json:"conforms"`
+// bindIntent takes the report of which intents the changes carried out.
+func (w *workspace) bindIntent(ctx context.Context, input json.RawMessage) (string, error) {
+	if w.bind == nil {
+		return "這次施工不用回報。", nil
 	}
-	if err := json.Unmarshal(input, &in); err != nil {
+	var b build.Binding
+	if err := json.Unmarshal(input, &b); err != nil {
 		return "", fmt.Errorf("參數不是有效的 JSON：%w", err)
 	}
-	block, err := w.resolveBlock(in.Block)
-	if err != nil {
+	if err := w.bind(ctx, b); err != nil {
 		return "", err
 	}
-	if w.conform == nil {
-		return "", errors.New("這次施工不能標記文檔符合與否")
-	}
-	reason := in.Reason
-	if in.Conforms {
-		reason = ""
-	} else if strings.TrimSpace(reason) == "" {
-		return "", errors.New("請寫出哪裡不符合文檔")
-	}
-	if err := w.conform(ctx, block.ID, reason); err != nil {
-		return "", err
-	}
-	if reason == "" {
-		return fmt.Sprintf("「%s」已標成符合文檔", block.Name), nil
-	}
-	return fmt.Sprintf("已把「%s」標成還不符合文檔：%s", block.Name, reason), nil
+	return "已記下；施工結束時 TealPrint 會寫 commit 和文句的 hashid。", nil
 }
 
 // maxImage is the largest picture read_file hands to the model.

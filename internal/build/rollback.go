@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
+	"github.com/h94u041/tig"
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/graph"
@@ -49,31 +50,24 @@ type RollbackMark struct {
 // PlanRollback lists what rolling a block back involves.
 func PlanRollback(ctx context.Context, p Project, blockID string) (RollbackPlan, error) {
 	plan := RollbackPlan{Block: blockID, Marks: []RollbackMark{}, BatchMarks: []RollbackMark{}, Dependents: []string{}}
-	var inside map[string]bool
-	var names map[string]string
-	found := false
-	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		n, ok := g.Node(blockID)
-		if !ok || n.Type != "Block" {
-			return
-		}
-		found = true
-		plan.Name = str(n.Attrs["name"])
-		inside = subtree(g, blockID)
-		names = map[string]string{}
-		for _, x := range g.Nodes() {
-			names[x.ID] = str(x.Attrs["name"])
-		}
-		for _, e := range g.Edges() {
-			if e.Type == "depends_on" && inside[e.To] && !inside[e.From] {
-				plan.Dependents = append(plan.Dependents, names[e.From])
-			}
-		}
-	})
+	pic, _ := PictureOf(ctx, p)
+	b, found := pic.Block(blockID)
 	if !found {
 		return plan, fmt.Errorf("%w：找不到這個積木", ErrResolution)
 	}
-	sort.Strings(plan.Dependents)
+	plan.Name = b.Name
+	mineFiles := map[string]bool{}
+	for _, f := range b.Files {
+		mineFiles[f] = true
+	}
+	others := map[string]bool{}
+	for _, o := range pic.Blocks {
+		if o.ID != blockID {
+			for _, f := range o.Files {
+				others[f] = true
+			}
+		}
+	}
 	marks, err := ReadMarks(ctx, p.Engine.Log())
 	if err != nil {
 		return plan, err
@@ -82,11 +76,11 @@ func PlanRollback(ctx context.Context, p Project, blockID string) (RollbackPlan,
 	mine := map[int64]bool{}
 	for i := len(marks) - 1; i >= 0; i-- {
 		m := marks[i]
-		if m.Reverted() || !touches(m.Blocks, inside) {
+		if m.Reverted() || !mineFiles[m.Path()] {
 			continue
 		}
 		rm := rollbackMark(m)
-		rm.Shared = !allIn(m.Blocks, inside)
+		rm.Shared = others[m.Path()]
 		plan.Marks = append(plan.Marks, rm)
 		mine[m.Seq] = true
 		if m.ChangeSet != "" {
@@ -107,24 +101,6 @@ func rollbackMark(m MarkRecord) RollbackMark {
 	op := str(m.Fields["op"])
 	return RollbackMark{Seq: m.Seq, Label: m.Label(), Op: op, Path: m.Path(), Blocks: m.Blocks,
 		Automatic: m.Path() != "" && (op == OpAdd || op == OpModify || op == OpDelete || op == opBaseline)}
-}
-
-func touches(blocks []string, inside map[string]bool) bool {
-	for _, b := range blocks {
-		if inside[b] {
-			return true
-		}
-	}
-	return false
-}
-
-func allIn(blocks []string, inside map[string]bool) bool {
-	for _, b := range blocks {
-		if !inside[b] {
-			return false
-		}
-	}
-	return true
 }
 
 // RollbackChoice is what the user chose to take back directly.
@@ -172,6 +148,12 @@ func RollbackDirect(ctx context.Context, p Project, blockID string, choice Rollb
 	if err != nil {
 		return res, err
 	}
+	var pre Snapshot
+	if p.Joined() {
+		if pre, err = Snap(ctx, p, tig.ReasonUpdate, events.ActorUser); err != nil {
+			return res, err
+		}
+	}
 	var drafts []events.Draft
 	var touched []string
 	for i := len(marks) - 1; i >= 0; i-- { // newest first
@@ -203,6 +185,15 @@ func RollbackDirect(ctx context.Context, p Project, blockID string, choice Rollb
 	}
 	if err := afterFiles(ctx, p, touched); err != nil {
 		return res, err
+	}
+	if p.Joined() && len(touched) > 0 {
+		post, err := Snap(ctx, p, tig.ReasonUpdate, events.ActorUser)
+		if err == nil {
+			err = putEditCommit(ctx, p.Tig(), "回滾積木", tig.ResultRolledBack, pre, post, events.ActorUser, nil)
+		}
+		if err != nil {
+			log.Printf("tig: rollback of %s: %v", blockID, err)
+		}
 	}
 	return res, AdvanceBaseline(ctx, p, touched, "回滾積木")
 }

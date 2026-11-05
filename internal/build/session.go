@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
+	"tealprint/internal/graph"
 	"tealprint/internal/ids"
 	"tealprint/internal/llm"
 )
@@ -29,40 +31,40 @@ type session struct {
 	model  string
 }
 
-func (r *Runner) sessionOf(projectID string) *session {
+func (r *Runner) sessionOf(csID string) *session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sessions == nil {
 		r.sessions = map[string]*session{}
 	}
-	return r.sessions[projectID]
+	return r.sessions[csID]
 }
 
-func (r *Runner) openSession(projectID, effort, model string) *session {
+func (r *Runner) openSession(csID, effort, model string) *session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sessions == nil {
 		r.sessions = map[string]*session{}
 	}
 	s := &session{effort: effort, model: model}
-	r.sessions[projectID] = s
+	r.sessions[csID] = s
 	return s
 }
 
-func (r *Runner) closeSession(projectID string) {
+func (r *Runner) closeSession(csID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.sessions, projectID)
+	delete(r.sessions, csID)
 }
 
 // ErrNotRunning means the construction is not running (nothing to talk to).
 var ErrNotRunning = errors.New("這個提案沒有在施工")
 
 func (r *Runner) running(projectID, csID string) (*session, error) {
-	if active, ok := r.Active(projectID); !ok || active != csID {
+	if !r.Building(projectID, csID) {
 		return nil, ErrNotRunning
 	}
-	s := r.sessionOf(projectID)
+	s := r.sessionOf(csID)
 	if s == nil {
 		return nil, ErrNotRunning
 	}
@@ -161,7 +163,11 @@ func (r *Runner) ask(ctx context.Context, p Project, csID string, q Ask) (string
 	}); err != nil {
 		return "", err
 	}
-	r.progress(ctx, p, csID, "ask", 0.5, "施工者在等你回答："+q.Text)
+	if d, ok := DecideQuestion(ctx, p, PointAsk, qid); ok {
+		r.progress(ctx, p, csID, "ask", 0.5, "暢通模式：AI 回答了施工者的問題「"+q.Text+"」："+d.Answer)
+	} else {
+		r.progress(ctx, p, csID, "ask", 0.5, "施工者在等你回答："+q.Text)
+	}
 	answer := waitAnswer(ctx, p.Engine, qid)
 	if answer == "" {
 		return "", ErrStopped
@@ -170,25 +176,33 @@ func (r *Runner) ask(ctx context.Context, p Project, csID string, q Ask) (string
 }
 
 // recordUsage keeps one model call's tokens and estimated price.
-func (r *Runner) recordUsage(ctx context.Context, p Project, csID, model string, u llm.Usage) {
+func (r *Runner) recordUsage(ctx context.Context, p Project, csID, model, billing string, u llm.Usage) {
 	cost, known := llm.Cost(model, u)
-	raw, _ := json.Marshal(map[string]any{"changeSet": csID, "task": llm.TaskBuild, "model": model, "usage": u, "cost": cost, "priced": known})
+	if billing == llm.BillingSubscription {
+		cost, known = 0, true // the subscription paid; no API price applies
+	}
+	raw, _ := json.Marshal(map[string]any{"changeSet": csID, "task": llm.TaskBuild, "model": model, "usage": u, "cost": cost, "priced": known, "billing": billing})
 	p.Engine.Record(ctx, []events.Draft{{ID: ids.New(), Type: "LLMUsage", Stream: events.StreamAction, Actor: events.ActorTealPrint, Payload: raw}})
 }
 
 // Usage sums the model calls of a construction (its planning included) or,
 // with csID "", of the whole project.
 type Usage struct {
-	Calls   int                `json:"calls"`
-	Tokens  llm.Usage          `json:"tokens"`
-	Cost    float64            `json:"cost"`
-	Unknown int                `json:"unknown"` // calls whose model has no price
-	ByModel map[string]float64 `json:"byModel"`
+	Calls   int       `json:"calls"`
+	Tokens  llm.Usage `json:"tokens"`
+	Cost    float64   `json:"cost"`
+	Unknown int       `json:"unknown"` // calls whose model has no price
+	// Subscription counts calls a Claude subscription paid for (through Claude Code).
+	Subscription int                `json:"subscription"`
+	ByModel      map[string]float64 `json:"byModel"`
+	// Total is every token (input, output and cache); ByModelTokens the same per model.
+	Total         int64            `json:"total"`
+	ByModelTokens map[string]int64 `json:"byModelTokens"`
 }
 
 // SumUsage reads the record and adds up usage.
 func SumUsage(ctx context.Context, p Project, csID string) (Usage, error) {
-	u := Usage{ByModel: map[string]float64{}}
+	u := Usage{ByModel: map[string]float64{}, ByModelTokens: map[string]int64{}}
 	request := ""
 	if csID != "" {
 		if cs, ok := p.Engine.Projection().Detail(csID); ok {
@@ -204,6 +218,7 @@ func SumUsage(ctx context.Context, p Project, csID string) (Usage, error) {
 			Request   string    `json:"request"`
 			Model     string    `json:"model"`
 			Usage     llm.Usage `json:"usage"`
+			Billing   string    `json:"billing"`
 		}
 		if json.Unmarshal(e.Payload, &f) != nil {
 			return nil
@@ -216,6 +231,13 @@ func SumUsage(ctx context.Context, p Project, csID string) (Usage, error) {
 		u.Tokens.OutputTokens += f.Usage.OutputTokens
 		u.Tokens.CacheRead += f.Usage.CacheRead
 		u.Tokens.CacheWrite += f.Usage.CacheWrite
+		all := f.Usage.InputTokens + f.Usage.OutputTokens + f.Usage.CacheRead + f.Usage.CacheWrite
+		u.Total += all
+		u.ByModelTokens[f.Model] += all
+		if f.Billing == llm.BillingSubscription {
+			u.Subscription++ // paid by the subscription: no API price
+			return nil
+		}
 		cost, known := llm.Cost(f.Model, f.Usage)
 		if !known {
 			u.Unknown++
@@ -225,4 +247,55 @@ func SumUsage(ctx context.Context, p Project, csID string) (Usage, error) {
 		return nil
 	})
 	return u, err
+}
+
+// converse is the Converse of a construction's job: a conversation of its
+// own (item 3). On the block's or the project's conversation every step read
+// that conversation's whole history again — in orgtree 370,000 tokens a
+// step. What it built still reaches them: their next turn brings its result.
+func (r *Runner) converse(p Project, csID string) func(llm.Completer) llm.Completer {
+	if r.Converse == nil {
+		return nil
+	}
+	return func(inner llm.Completer) llm.Completer { return r.Converse(p, ConstructionObject(csID), inner) }
+}
+
+// constructionPrefix marks a construction's own conversation among the objects
+// conversations are kept for (blocks; "" the project).
+const constructionPrefix = "施工:"
+
+// ConstructionObject is the conversation object of a construction.
+func ConstructionObject(csID string) string { return constructionPrefix + csID }
+
+// ConstructionOf is the ChangeSet a conversation object is the construction
+// of, or "" when it is a block's or the project's.
+func ConstructionOf(object string) string {
+	id, ok := strings.CutPrefix(object, constructionPrefix)
+	if !ok {
+		return ""
+	}
+	return id
+}
+
+// Object is what a ChangeSet is about: the one block its items work on, or
+// "" (the project) when it works on several or none.
+func Object(g *graph.Graph, csID string) string {
+	n, ok := g.Node(csID)
+	if !ok {
+		return ""
+	}
+	seen := map[string]bool{}
+	items, _ := n.Attrs["items"].([]any)
+	for _, raw := range items {
+		if it, ok := raw.(map[string]any); ok && str(it["block"]) != "" {
+			seen[str(it["block"])] = true
+		}
+	}
+	if len(seen) != 1 {
+		return ""
+	}
+	for b := range seen {
+		return b
+	}
+	return ""
 }

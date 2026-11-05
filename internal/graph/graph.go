@@ -34,6 +34,10 @@ type Edge struct {
 	From  string         `json:"from"`
 	To    string         `json:"to"`
 	Attrs map[string]any `json:"attrs,omitempty"`
+	// Actor drew it; anyone but the user (or the seed) makes it provisional
+	// until the user confirms it (spec 5.5).
+	Actor       string `json:"actor,omitempty"`
+	Provisional bool   `json:"provisional,omitempty"`
 }
 
 // Graph is an in-memory graph. It is not safe for concurrent use; callers

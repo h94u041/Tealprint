@@ -21,7 +21,7 @@ type Readiness struct {
 	Languages    []string `json:"languages"` // from marker files at the root
 	TestCommand  []string `json:"testCommand"`
 	Ignored      []string `json:"ignored"` // folder names from .gitignore
-	Ready        bool     `json:"ready"`   // construction can start
+	Ready        bool     `json:"ready"`   // construction can start (always: Git is optional)
 }
 
 // markers recognize a project's languages from files at its root.
@@ -43,7 +43,8 @@ var markers = []struct{ file, language string }{
 
 // Inspect looks at a project folder without changing it.
 func Inspect(ctx context.Context, root string) Readiness {
-	r := Readiness{Languages: []string{}, Ignored: GitignoreDirs(root), TestCommand: DefaultTestCommand(root)}
+	// Construction never needs Git: TealPrint keeps its own snapshots.
+	r := Readiness{Languages: []string{}, Ignored: GitignoreDirs(root), TestCommand: DefaultTestCommand(root), Ready: true}
 	seen := map[string]bool{}
 	add := func(l string) {
 		if !seen[l] {
@@ -78,7 +79,6 @@ func Inspect(ctx context.Context, root string) Readiness {
 	if paths, err := dirtyPaths(ctx, root); err == nil {
 		r.Changed = len(paths)
 	}
-	r.Ready = r.HasCommits
 	return r
 }
 

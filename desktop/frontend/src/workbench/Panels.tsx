@@ -1,58 +1,34 @@
 import { useEffect, useState } from "react";
-import type { CoreClient, DriftReport, ProjectInfo, StreamEvent, UsageSum } from "../api/client";
+import type { CoreClient, ProjectInfo, StreamEvent, TigReport, UsageSum } from "../api/client";
 import { IconAdd, IconBlocks, IconError, IconInfo, IconProject, IconWarning } from "./Icons";
+import { tigProblems } from "./Commit";
 
 // The bottom panel's views (like VS Code's Problems and Output) and the
 // welcome page shown when no project is open.
 
-/** Problems: the blueprint compared with the code (drift, spec 9). */
-export function ProblemsPanel(props: { report: DriftReport | null; error: string | null; client: CoreClient | null; names: Map<string, string>; onOpen: (block: string) => void }) {
-  const { report, error } = props;
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
+/** Problems: the documents compared with what tig knows (spec 32). */
+export function ProblemsPanel(props: { tig: TigReport | null; onOpenFile: (path: string, line?: number) => void }) {
   const [filter, setFilter] = useState("");
-  if (error) return <div className="panel-message error-text">{error}</div>;
-  if (!report) return <div className="panel-message">檢查中…</div>;
-  const unowned = report.findings.filter((f) => f.kind === "unowned_file").length;
-  const adopt = async () => {
-    if (!props.client) return;
-    setBusy(true);
-    try {
-      const r = await props.client.adopt();
-      setNote(r.adopted ? `標出了 ${r.adopted} 個暫定積木，在「圖紙上沒有的程式碼」裡` : "積木圖還是空的：請先建立積木圖");
-    } catch (e) {
-      setNote(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const shown = report.findings.filter((f) => !filter || f.message.includes(filter));
+  if (!props.tig) return <div className="panel-message">檢查中…</div>;
+  const all = tigProblems(props.tig);
+  const shown = all.filter((f) => !filter || f.message.includes(filter));
   return (
     <div className="problems">
       <div className="panel-toolbar">
-        <input className="vsc-input small" value={filter} placeholder="篩選（例如：缺塊、沒有歸屬）" onChange={(e) => setFilter(e.target.value)} />
-        <span className="hint">
-          掃描 {report.files} 個檔案 · {report.errors} 個錯誤 · {report.warnings} 個警告
-        </span>
-        {unowned > 0 && (
-          <button className="vsc-button secondary small" disabled={busy} onClick={adopt} title="每個資料夾一個半透明的暫定積木；不處理而繼續施工就會轉成確定">
-            把 {unowned} 個沒有歸屬的檔案標成暫定積木
-          </button>
-        )}
-        {note && <span className="hint">{note}</span>}
+        <input className="vsc-input small" value={filter} placeholder="篩選" onChange={(e) => setFilter(e.target.value)} />
+        <span className="hint">{props.tig.marks ?? 0} 個標記 · {all.length} 個問題</span>
       </div>
-      {report.findings.length === 0 && (
+      {all.length === 0 && (
         <div className="panel-message">
-          <IconInfo size={14} /> 沒有問題：每個檔案都有對應的功能積木，狀態與依賴也和程式碼一致。
+          <IconInfo size={14} /> 沒有問題：文句上的 hashid 都找得到，程式也沒有走離文句。
         </div>
       )}
       <div className="problem-list">
-        {shown.map((f, i) => (
-          <div key={i} className={`problem ${f.severity} ${f.block ? "clickable" : ""}`} onClick={() => f.block && props.onOpen(f.block)} title={f.block ? "打開這個積木處理" : undefined}>
+        {shown.map((f) => (
+          <div key={f.key} className={`problem ${f.severity} ${f.path ? "clickable" : ""}`} onClick={() => f.path && props.onOpenFile(f.path, f.line)}>
             {f.severity === "error" ? <IconError size={14} className="sev error" /> : <IconWarning size={14} className="sev warning" />}
             <span className="problem-msg">{f.message}</span>
-            {f.block && <span className="problem-where">{props.names.get(f.block) ?? f.block}</span>}
-            {f.path && <span className="problem-where mono">{f.path}</span>}
+            {f.path && <span className="problem-where mono">{f.path}{f.line ? `:${f.line}` : ""}</span>}
           </div>
         ))}
       </div>
@@ -109,7 +85,6 @@ export function OutputPanel({ events }: { events: (StreamEvent & { at: string })
   );
 }
 
-/** Usage: the project's model calls and their estimated price. */
 export function UsagePanel({ client, version }: { client: CoreClient | null; version: number }) {
   const [u, setU] = useState<UsageSum | null>(null);
   useEffect(() => {
@@ -122,8 +97,8 @@ export function UsagePanel({ client, version }: { client: CoreClient | null; ver
     <div className="usage-panel">
       <div className="usage-total">
         <div>
-          <div className="usage-num">US${u.cost.toFixed(2)}</div>
-          <div className="hint">這個專案的估計花費</div>
+          <div className="usage-num">{k(u.total)}</div>
+          <div className="hint">這個專案的總 token</div>
         </div>
         <div>
           <div className="usage-num">{u.calls}</div>
@@ -139,20 +114,23 @@ export function UsagePanel({ client, version }: { client: CoreClient | null; ver
         </div>
         <div>
           <div className="usage-num">{k(t.cacheRead)}</div>
-          <div className="hint">快取讀取（便宜）</div>
+          <div className="hint">快取讀取</div>
+        </div>
+        <div>
+          <div className="usage-num">{k(t.cacheWrite)}</div>
+          <div className="hint">快取寫入</div>
         </div>
       </div>
       <table className="usage-table">
         <tbody>
-          {Object.entries(u.byModel).map(([m, c]) => (
+          {Object.entries(u.byModelTokens).map(([m, n]) => (
             <tr key={m}>
               <td className="mono">{m || "（未知模型）"}</td>
-              <td>US${c.toFixed(3)}</td>
+              <td>{k(n)} tokens</td>
             </tr>
           ))}
         </tbody>
       </table>
-      {u.unknown > 0 && <div className="hint">{u.unknown} 次呼叫的模型沒有價格資料，沒有算進花費。</div>}
     </div>
   );
 }
@@ -169,7 +147,7 @@ export function Welcome(props: { projects: ProjectInfo[]; onAdd: () => void; onO
         <div>
           <h2>開始</h2>
           <button className="welcome-link" onClick={props.onAdd}>
-            <IconAdd size={16} /> 新增專案…
+            <IconAdd size={16} /> 開啟資料夾…
           </button>
           <button className="welcome-link" onClick={props.onSettings}>
             <IconBlocks size={16} /> 設定 AI 模型與 API key…

@@ -13,31 +13,47 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"sync"
 	"time"
 
+	"github.com/h94u041/tig"
+	agentcc "tealprint/capabilities/agent/claudecode"
+	agentgemini "tealprint/capabilities/agent/geminicli"
 	"tealprint/capabilities/builder/agent"
 	"tealprint/capabilities/builder/claudecode"
 	"tealprint/capabilities/llm/anthropic"
+	claudecodellm "tealprint/capabilities/llm/claudecode"
+	"tealprint/capabilities/llm/codexcli"
+	"tealprint/capabilities/llm/geminicli"
 	"tealprint/capabilities/llm/openaicompat"
 	"tealprint/capabilities/resolver/gocode"
+	"tealprint/capabilities/search/fts"
 	"tealprint/capabilities/secret/dpapi"
 	"tealprint/capabilities/store/sqlite"
+	"tealprint/capabilities/tray/win32"
+	"tealprint/internal/agentapi"
+	"tealprint/internal/agentcmd"
 	"tealprint/internal/aiconfig"
 	"tealprint/internal/api"
+	"tealprint/internal/blocks"
 	"tealprint/internal/build"
-	"tealprint/internal/drift"
-	"tealprint/internal/engine"
+	"tealprint/internal/convo"
+	"tealprint/internal/docs"
 	"tealprint/internal/events"
 	"tealprint/internal/flowapi"
-	"tealprint/internal/graph"
 	"tealprint/internal/hands"
 	"tealprint/internal/llm"
 	"tealprint/internal/mcpserver"
+	"tealprint/internal/mcpsrc"
+	"tealprint/internal/plan"
 	"tealprint/internal/policy"
 	"tealprint/internal/project"
 	"tealprint/internal/projectapi"
-	"tealprint/internal/seed"
+	"tealprint/internal/resident"
+	"tealprint/internal/search"
 	"tealprint/internal/store"
+	"tealprint/internal/verify"
 	"tealprint/internal/versions"
 )
 
@@ -59,8 +75,8 @@ func run() error {
 	home := flag.String("home", defaultHome(), "TealPrint folder (project list, settings, project data)")
 	addr := flag.String("addr", "127.0.0.1:7477", "listen address (loopback only)")
 	selfRepo := flag.String("repo", "", "TealPrint's own source folder; registers it as a self-hosted project")
-	syncBlueprint := flag.Bool("sync-blueprint", true, "bring self-hosted projects to the current blueprint at startup (keeps user settings)")
-	parentPID := flag.Int("parent-pid", 0, "exit when this process exits (set by the desktop app)")
+	parentPID := flag.Int("parent-pid", 0, "end with this process, after a running construction (set by the desktop app)")
+	desktopExe := flag.String("desktop", "", "the desktop app, to open again from the tray (set by the desktop app)")
 	check := flag.Bool("check", false, "verify that this build can read every project's event log, then exit")
 	flag.Parse()
 
@@ -101,18 +117,6 @@ func run() error {
 		func(dir string) (store.Store, error) { return sqlite.Open(dir) },
 		func(ctx context.Context, rt *project.Runtime) error {
 			rt.Engine.SetGuard(policy.Guard) // who may decide what (spec 5)
-			if !rt.Info.SelfHost || !*syncBlueprint {
-				return nil
-			}
-			var cmds []engine.Command
-			rt.Projection.Read(func(g *graph.Graph, _ int64) { cmds = seed.Plan(g) })
-			if len(cmds) == 0 {
-				return nil
-			}
-			if _, err := rt.Engine.Execute(ctx, events.ActorSeed, cmds); err != nil {
-				return fmt.Errorf("sync blueprint: %w", err)
-			}
-			log.Printf("%s: blueprint synced (%d changes)", rt.Info.Name, len(cmds))
 			return nil
 		})
 	defer manager.Close()
@@ -124,7 +128,7 @@ func run() error {
 		}
 	}
 
-	gateway, err := llm.NewGateway(filepath.Join(*home, "llm.json"), dpapi.New(filepath.Join(*home, "secrets")), anthropic.New(), openaicompat.New())
+	gateway, err := llm.NewGateway(filepath.Join(*home, "llm.json"), dpapi.New(filepath.Join(*home, "secrets")), anthropic.New(), openaicompat.New(), claudecodellm.New(), geminicli.New(), codexcli.New())
 	if err != nil {
 		return err
 	}
@@ -132,6 +136,8 @@ func run() error {
 	server := api.New(projects{manager}, userToken)
 	aiconfig.Mount(server, gateway)
 
+	var opened sync.Map   // projects opened in this run
+	var flow flowapi.Deps // set below; taking over an empty project needs it
 	buildProject := func(ctx context.Context, id string) (build.Project, error) {
 		rt, err := manager.Runtime(ctx, id)
 		if err != nil {
@@ -142,10 +148,25 @@ func run() error {
 		if rt.Info.Builder == project.BuilderClaudeCode {
 			builder = &claudecode.Builder{} // held to the same rules through its hooks
 		}
-		return build.Project{ID: id, Root: root, Engine: rt.Engine, Objects: rt.Store, Builder: builder,
-			Scan: func() (drift.Code, error) { return gocode.Scan(root, opts) },
+		p := build.Project{ID: id, Root: root, Engine: rt.Engine, Objects: rt.Store, Builder: builder,
+			// Snapshots: the folders that are not the project's own files, and
+			// where the cache of unchanged files is kept.
+			Skip: snapshotSkip(opts), Cache: rt.Info.DataDir,
 			// The project's rules for the builder's hands.
-			Hands: hands.Settings{Level: rt.Info.HandLevel, Allowed: rt.Info.AllowedCommands, Root: root, Home: *home},
+			Hands: hands.Settings{Level: rt.Info.HandLevel, Mode: rt.Info.PermissionMode, Allowed: rt.Info.AllowedCommands, Root: root, Home: *home},
+			// The permission mode as it is now: it can change during construction.
+			Mode: func() string {
+				info, _ := reg.Get(id)
+				return info.PermissionMode
+			},
+			// How many build at once, as it is now (並行施工).
+			Parallel: func() int {
+				info, _ := reg.Get(id)
+				return info.Parallel
+			},
+			Sources: mcpsrc.On(rt.Info.MCPSources),
+			// 暢通 (W1): the AI decides in the user's place.
+			Decide: smoothDecider(rt.Info.Smooth, gateway),
 			Remember: func(command string) error {
 				_, err := reg.Update(id, func(p *project.Info) error {
 					p.AllowedCommands = append(p.AllowedCommands, command)
@@ -153,10 +174,55 @@ func run() error {
 				})
 				return err
 			},
-		}, nil
+		}
+		// Opening a project is a key moment for tig: once per run, in the background.
+		if _, seen := opened.LoadOrStore(id, true); !seen {
+			// Managing a folder: its .tealprint folder, kept when it is there.
+			if err := os.MkdirAll(filepath.Join(root, ".tealprint"), 0o755); err != nil {
+				log.Printf(".tealprint of %s: %v", id, err)
+			}
+			// A project has its .tig from the moment it is opened (spec 32).
+			if err := build.OpenTig(ctx, p, events.ActorTealPrint); err != nil {
+				log.Printf("tig of %s: %v", id, err)
+			}
+			// The project document was renamed to .tealprint/tealprint.md.
+			if moved, err := docs.MigrateProjectDoc(ctx, p.Engine, root); err != nil {
+				log.Printf("project document of %s: %v", id, err)
+			} else if len(moved) > 0 {
+				build.AdvanceBaseline(ctx, p, moved, "專案總文檔改名成 tealprint.md")
+			}
+			// Lines edited while it was closed, and old bold marks, come up to date.
+			if _, err := build.SyncLines(ctx, p, events.ActorTealPrint, "同步文檔的行標記"); err != nil {
+				log.Printf("sync lines of %s: %v", id, err)
+			}
+			// Planning left by the last run (TealPrint closed while planning) is interrupted.
+			flowapi.RecoverPlanning(ctx, p)
+			go func() {
+				ctx0 := context.Background()
+				if _, err := build.Snap(ctx0, p, tig.ReasonOpen, events.ActorTealPrint); err != nil {
+					log.Printf("tig: snapshot on open %s: %v", id, err)
+				}
+			}()
+		}
+		return p, nil
+	}
+	// A project's conversations (kept by Claude Code when a subscription is used).
+	keeper := func(p build.Project) convo.Keeper {
+		name := p.ID
+		if info, ok := reg.Get(p.ID); ok {
+			name = info.Name
+		}
+		return convo.Keeper{Engine: p.Engine, Root: p.Root, Project: name, Picture: func(ctx context.Context) blocks.Picture {
+			pic, _ := build.PictureOf(ctx, p)
+			return pic
+		}}
 	}
 	runner := &build.Runner{
+		Converse: func(p build.Project, object string, inner llm.Completer) llm.Completer {
+			return keeper(p).For(object, inner)
+		},
 		Builder: &agent.Builder{LLM: gateway}, // the built-in coding agent, on the model set for "build"
+		Terms:   gateway,                      // term drift, on the model set for "terms"
 		Tokens:  server,
 		MCPURL:  func(id string) string { return "http://" + *addr + "/v1/projects/" + id + "/mcp" },
 		// The user's test command for the project, or the detected one.
@@ -167,26 +233,82 @@ func run() error {
 			return build.DefaultTestCommand(root)
 		},
 	}
-	flowapi.Mount(server, flowapi.Deps{
+	retrieval := &search.Pool{Open: fts.Open}
+	verifier := verify.NewManager()
+	defer retrieval.Close()
+	flow = flowapi.Deps{
 		Project: buildProject,
 		Files: func(ctx context.Context, id string) ([]string, error) {
-			p, err := buildProject(ctx, id)
-			if err != nil {
-				return nil, err
+			info, ok := reg.Get(id)
+			if !ok {
+				return nil, fmt.Errorf("找不到專案 %s", id)
 			}
-			code, err := p.Scan()
+			code, err := gocode.Scan(info.Root, scanOptions(info))
 			return code.Files, err
 		},
 		Planner: gateway,
+		Talk:    func(p build.Project) plan.Completer { return keeper(p).Wrap(gateway) },
 		// Construction waits for the project's working document (spec 7).
 		RequireProjectDoc: true,
 		Runner:            runner,
 		Safety:            policy.SafetyNet{BlockRollback: true}, // spec 8: a block can be rolled back on its own
 		Background:        ctx,
-	})
+		// Retrieval: one full-text index per project, in its data folder.
+		Search: retrieval,
+		// Verifications you run (spec 28) stop when the core ends.
+		Verify: verifier,
+	}
+	defer verifier.StopAll()
+	flowapi.Mount(server, flow)
 	mountVersions(server, *home, func(id string) bool { _, busy := runner.Active(id); return busy }, reg)
 	projectapi.Mount(server, projectapi.Deps{Registry: reg, Active: func(id string) bool { _, busy := runner.Active(id); return busy }})
-	mcpserver.Mount(server, mcpserver.Deps{Project: buildProject, Active: runner.Active})
+	mcpserver.Mount(server, mcpserver.Deps{Project: buildProject, Active: runner.ActiveFor})
+	// The agent's commands and Remote Control, on the project's conversation (R1–R4).
+	remotes := agentcmd.NewRemotes()
+	defer remotes.StopAll()
+	agentapi.Mount(server, agentapi.Deps{
+		Project: buildProject,
+		Keeper:  keeper,
+		Agents:  []agentcmd.Agent{agentcc.New(), agentgemini.New()},
+		Remotes: remotes,
+		Direct: func(id string) []string {
+			info, _ := reg.Get(id)
+			return info.DirectAgentCommands
+		},
+		Allow: func(id, command string) error {
+			_, err := reg.Update(id, func(p *project.Info) error {
+				if !slices.Contains(p.DirectAgentCommands, command) {
+					p.DirectAgentCommands = append(p.DirectAgentCommands, command)
+				}
+				return nil
+			})
+			return err
+		},
+	})
+
+	// When the core ends: with the desktop app, after a running construction,
+	// or never while resident (spec 3.1).
+	desktop := *desktopExe
+	if desktop == "" {
+		desktop = besideCore("tealprint-desktop.exe")
+	}
+	stay := &resident.Keeper{Home: *home, Busy: runner.Busy, Desktop: desktop, Token: userToken,
+		Tray: &win32.Tray{IconFrom: desktop}}
+	runner.Finished = func(p build.Project, csID, goal, status string, stopped bool) {
+		title := "TealPrint"
+		if info, ok := reg.Get(p.ID); ok {
+			title += " · " + info.Name
+		}
+		switch {
+		case stopped:
+			stay.Notify(title, "施工已停下："+goal)
+		case status == policy.StatusBuilt:
+			stay.Notify(title, "施工完成，等你確認："+goal)
+		default:
+			stay.Notify(title, "施工沒有成功："+goal)
+		}
+	}
+	resident.Mount(server, stay)
 	srv := &http.Server{Addr: *addr, Handler: api.WithCORS(server.Handler(), api.DefaultOrigins), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
@@ -194,10 +316,12 @@ func run() error {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)
-	parentGone := make(chan struct{})
 	if *parentPID > 0 {
-		go watchParent(*parentPID, parentGone)
+		stay.WatchPID(*parentPID)
 	}
+	done, ended := make(chan struct{}), make(chan struct{})
+	defer close(done)
+	go func() { stay.Run(done, time.Second); close(ended) }()
 	select {
 	case err := <-errc:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -205,8 +329,8 @@ func run() error {
 		}
 	case <-stop:
 		log.Printf("shutting down")
-	case <-parentGone:
-		log.Printf("desktop app exited, shutting down")
+	case <-ended:
+		log.Printf("desktop app closed and no construction running, shutting down")
 	}
 	shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -261,49 +385,43 @@ func (p projects) Runtime(ctx context.Context, id string) (api.Runtime, error) {
 	if err != nil {
 		return api.Runtime{}, err
 	}
-	opts := scanOptions(rt.Info)
-	root := rt.Info.Root
 	return api.Runtime{
 		Engine: rt.Engine,
 		Types:  rt.Types,
-		Drift: func(ctx context.Context) (any, error) {
-			code, err := gocode.Scan(root, opts)
-			if err != nil {
-				return nil, err
-			}
-			var report drift.Report
-			rt.Projection.Read(func(g *graph.Graph, _ int64) { report = drift.Check(g, code) })
-			// Marked changes that are no longer in the code (spec 9).
-			fs, err := build.MarkFindings(ctx, rt.Engine.Log(), rt.Store, root)
-			if err != nil {
-				return nil, err
-			}
-			report.Add(fs...)
-			return report, nil
-		},
 	}, nil
 }
 
-// scanOptions picks how a project's code is scanned for drift checks.
+// scanOptions picks how a project's code is scanned.
 func scanOptions(p project.Info) gocode.Options {
-	if p.SelfHost {
-		return seed.ScanOptions()
-	}
 	opts := gocode.GenericOptions()
 	opts.SkipDirs = append(opts.SkipDirs, p.Ignore...)
 	opts.SkipDirs = append(opts.SkipDirs, build.GitignoreDirs(p.Root)...)
 	return opts
 }
 
-// watchParent closes gone when the parent process exits, so a crashed or
-// force-killed desktop app does not leave the core running.
-func watchParent(pid int, gone chan<- struct{}) {
-	defer close(gone)
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return
+// snapshotSkip are the folders a snapshot of a project without Git leaves
+// out: what the scan skips, except test data (it is the project's own).
+func snapshotSkip(opts gocode.Options) []string {
+	var out []string
+	for _, d := range append(append([]string{}, gocode.DefaultSkipDirs...), opts.SkipDirs...) {
+		if d != "testdata" {
+			out = append(out, d)
+		}
 	}
-	p.Wait()
+	return out
+}
+
+// besideCore returns a file next to the core's executable, or "".
+func besideCore(name string) string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	p := filepath.Join(filepath.Dir(exe), name)
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
 }
 
 func dirExists(p string) bool {
@@ -312,3 +430,11 @@ func dirExists(p string) bool {
 }
 
 func defaultHome() string { return versions.DefaultHome() }
+
+// smoothDecider is the AI deciding in the user's place when the project is 暢通 (W1); nil asks the user.
+func smoothDecider(on bool, c llm.Completer) build.Decider {
+	if !on {
+		return nil
+	}
+	return build.AIDecider(c)
+}

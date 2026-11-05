@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"sort"
+	"slices"
 	"strings"
 
 	"tealprint/internal/engine"
@@ -36,9 +36,9 @@ type ParameterDecl struct {
 	Note    string   `json:"note,omitempty"`
 }
 
-// DeclareParameter adds a parameter to a block after checking that its line
+// DeclareParameter adds a parameter after checking that its line
 // is in the code exactly once. An AI's declaration is provisional.
-func DeclareParameter(ctx context.Context, p Project, actor, block string, d ParameterDecl) (string, error) {
+func DeclareParameter(ctx context.Context, p Project, actor string, d ParameterDecl) (string, error) {
 	known := false
 	for _, k := range params.Kinds {
 		known = known || k == d.Kind
@@ -64,9 +64,6 @@ func DeclareParameter(ctx context.Context, p Project, actor, block string, d Par
 	if err != nil {
 		return "", fmt.Errorf("%w：%v", ErrResolution, err)
 	}
-	if b, ok := p.Engine.Projection().Detail(block); !ok || b.Node.Type != "Block" {
-		return "", fmt.Errorf("%w：找不到這個積木", ErrResolution)
-	}
 	id := ids.New()
 	attrs := map[string]any{
 		"name": d.Label, "key": d.Name, "kind": d.Kind, "path": d.Path, "template": tpl, "value": current,
@@ -82,7 +79,6 @@ func DeclareParameter(ctx context.Context, p Project, actor, block string, d Par
 	}
 	_, err = p.Engine.Execute(ctx, actor, []engine.Command{
 		command(engine.CreateNode, 0, map[string]any{"id": id, "type": "Parameter", "attrs": attrs}),
-		command(engine.CreateEdge, 0, map[string]any{"type": "configures", "from": id, "to": block}),
 	})
 	return id, err
 }
@@ -116,22 +112,19 @@ type ParameterView struct {
 }
 
 // Parameters lists the parameters of a block and the features inside it.
-func Parameters(p Project, block string) []ParameterView {
+func Parameters(ctx context.Context, p Project, block string) []ParameterView {
 	out := []ParameterView{}
+	pic, _ := PictureOf(ctx, p)
+	b, ok := pic.Block(block)
+	if !ok {
+		return out
+	}
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		inside := subtree(g, block)
-		for _, e := range g.Edges() {
-			if e.Type != "configures" || !inside[e.To] {
+		for _, n := range g.Nodes() {
+			if n.Type != "Parameter" || !slices.Contains(b.Files, str(n.Attrs["path"])) {
 				continue
 			}
-			n, ok := g.Node(e.From)
-			if !ok {
-				continue
-			}
-			v := ParameterView{ID: n.ID, Block: e.To, Attrs: maps.Clone(n.Attrs), Provisional: n.Provisional, Revision: n.Revision} // a copy: attrs change in place
-			if b, ok := g.Node(e.To); ok {
-				v.Feature = str(b.Attrs["name"])
-			}
+			v := ParameterView{ID: n.ID, Block: block, Feature: b.Name, Attrs: maps.Clone(n.Attrs), Provisional: n.Provisional, Revision: n.Revision} // a copy: attrs change in place
 			if cur, err := params.Read(p.Root, spec(n)); err != nil {
 				v.Problem = err.Error()
 			} else {
@@ -140,27 +133,17 @@ func Parameters(p Project, block string) []ParameterView {
 			out = append(out, v)
 		}
 	})
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		return a.Feature+str(a.Attrs["group"])+str(a.Attrs["name"]) < b.Feature+str(b.Attrs["group"])+str(b.Attrs["name"])
-	})
 	return out
 }
 
 // SetParameter is the user changing a parameter: the value in the code
-// changes, and the change is marked to the block (so it can be taken back).
+// changes, and the change goes on record (so it can be taken back).
 func SetParameter(ctx context.Context, p Project, id, value string) (string, error) {
 	var n *graph.Node
-	block := ""
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
 		if node, ok := g.Node(id); ok && node.Type == "Parameter" {
 			c := *node
 			n = &c
-			for _, e := range g.Edges() {
-				if e.Type == "configures" && e.From == id {
-					block = e.To
-				}
-			}
 		}
 	})
 	if n == nil {
@@ -184,7 +167,7 @@ func SetParameter(ctx context.Context, p Project, id, value string) (string, err
 	label := str(n.Attrs["name"])
 	line := func(v string) string { return strings.Replace(s.Template, params.Placeholder, v, 1) }
 	raw, _ := json.Marshal(map[string]any{
-		"blocks": []string{block}, "op": OpModify, "path": s.Path, "parameter": id, "from": current, "to": next,
+		"op": OpModify, "path": s.Path, "parameter": id, "from": current, "to": next,
 		"label":   fmt.Sprintf("「%s」從 %s 改成 %s", label, current, next),
 		"preview": fmt.Sprintf("--- %s\n+++ %s\n-%s\n+%s\n", s.Path, s.Path, line(current), line(next)),
 	})

@@ -2,20 +2,32 @@ package build_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"tealprint/internal/build"
+	"tealprint/internal/engine"
+	"tealprint/internal/events"
+	"tealprint/internal/ids"
 )
+
+func recordMark(t *testing.T, en *engine.Engine, fields map[string]any) {
+	t.Helper()
+	raw, _ := json.Marshal(fields)
+	if _, err := en.Record(context.Background(), []events.Draft{{ID: ids.New(), Type: "ChangeMarked", Stream: events.StreamAction, Actor: events.ActorAgent, Payload: raw}}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // The user's CRUD over changes: label (update) and take back (delete), on record.
 func TestLabelAndRevertChanges(t *testing.T) {
 	dir := gitRepo(t)
 	p, en := setup(t, dir)
 	ctx := context.Background()
-	if _, err := build.Approve(ctx, en, "cs"); err != nil {
+	if _, err := build.Approve(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
 	}
 	r := &build.Runner{Builder: &markingBuilder{dir: dir}, Tokens: &tokens{}, MCPURL: func(string) string { return "" }}
@@ -41,19 +53,11 @@ func TestLabelAndRevertChanges(t *testing.T) {
 	if _, err := build.RevertMark(ctx, p, install.Seq, false); !errors.Is(err, build.ErrResolution) {
 		t.Errorf("revert an install = %v", err)
 	}
-	// A change other features contain needs confirm.
-	c, err := build.RevertMark(ctx, p, menu.Seq, false)
-	if !errors.Is(err, build.ErrNeedsConfirm) || len(c.Shared) != 1 {
-		t.Fatalf("revert shared = %+v %v", c, err)
-	}
-	if _, err := build.RevertMark(ctx, p, menu.Seq, true); err != nil {
+	if _, err := build.RevertMark(ctx, p, menu.Seq, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "src", "ui", "menu.ts")); err == nil {
 		t.Error("the added file is still there")
-	}
-	if b, _ := owner(en, "src/ui/menu.ts"); len(b) != 0 {
-		t.Errorf("a block still claims the removed file: %v", b)
 	}
 	// A modified file goes back to how it was before the construction.
 	if _, err := build.RevertMark(ctx, p, dmg.Seq, false); err != nil {
@@ -71,10 +75,10 @@ func TestLabelAndRevertChanges(t *testing.T) {
 	}
 
 	// A later construction's change to the same file is named before reverting.
-	recordMark(t, en, []string{"combat"}, map[string]any{"op": "modify", "path": "src/map/grid.ts", "changeSet": "cs"})
-	recordMark(t, en, []string{"map"}, map[string]any{"op": "modify", "path": "src/map/grid.ts", "changeSet": "later", "label": "地圖變大"})
+	recordMark(t, en, map[string]any{"op": "modify", "path": "src/map/grid.ts", "changeSet": "cs"})
+	recordMark(t, en, map[string]any{"op": "modify", "path": "src/map/grid.ts", "changeSet": "later", "label": "地圖變大"})
 	marks, _ = build.ReadMarks(ctx, en.Log())
-	c, _, _ = build.CheckRevert(ctx, p, marks[3].Seq)
+	c, _, _ := build.CheckRevert(ctx, p, marks[3].Seq)
 	if len(c.Later) != 1 || c.Later[0] != "地圖變大" {
 		t.Errorf("later = %v", c.Later)
 	}

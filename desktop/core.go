@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -33,11 +36,19 @@ type Connection struct {
 type Core struct {
 	conn Connection
 	cmd  *exec.Cmd
+	// handingOver: Restart is starting another version, whose app waits for
+	// this core to stop.
+	handingOver bool
 }
 
+// ErrOpenedByCore: a core was running without this app knowing its token, so
+// the core opened a window of its own; this app just ends.
+var ErrOpenedByCore = errors.New("the running core opened TealPrint")
+
 // StartCore starts tealprint-core next to this executable, unless one is already
-// listening. An already running core belongs to someone else, so its token must
-// be given through TEALPRINT_USER_TOKEN.
+// listening. A running core knows the user token and this app does not (unless
+// it was given through TEALPRINT_USER_TOKEN): it is asked to open TealPrint
+// itself (ErrOpenedByCore), so the token is never written anywhere.
 func StartCore() (*Core, error) {
 	addr := envOr("TEALPRINT_CORE_ADDR", defaultCoreAddr)
 	c := &Core{conn: Connection{BaseURL: "http://" + addr}}
@@ -51,7 +62,14 @@ func StartCore() (*Core, error) {
 	if healthy(c.conn.BaseURL) {
 		c.conn.Token = os.Getenv("TEALPRINT_USER_TOKEN")
 		if c.conn.Token == "" {
-			return nil, errors.New("a core is already running on " + addr + "; set TEALPRINT_USER_TOKEN to connect to it")
+			if err := askCore(c.conn.BaseURL, "/v1/desktop/open", "", nil); err != nil {
+				return nil, fmt.Errorf("a core is already running on %s and could not open TealPrint: %w", addr, err)
+			}
+			return nil, ErrOpenedByCore
+		}
+		// The core stays while this app is open.
+		if err := askCore(c.conn.BaseURL, "/v1/desktop/attach", c.conn.Token, map[string]int{"pid": os.Getpid()}); err != nil {
+			log.Printf("attach to core: %v", err)
 		}
 		return c, nil
 	}
@@ -63,6 +81,9 @@ func StartCore() (*Core, error) {
 	c.conn.Token = newToken()
 	c.conn.StartedByApp = true
 	args := []string{"-addr", addr, "-parent-pid", strconv.Itoa(os.Getpid())}
+	if exe, err := os.Executable(); err == nil {
+		args = append(args, "-desktop", exe) // opened again from the tray
+	}
 	root := repoRoot(bin)
 	if root == "" {
 		// A version built by TealPrint lives outside the source folder.
@@ -84,7 +105,7 @@ func StartCore() (*Core, error) {
 	deadline := time.Now().Add(10 * time.Second)
 	for !healthy(c.conn.BaseURL) {
 		if time.Now().After(deadline) {
-			c.stop()
+			c.kill()
 			return nil, errors.New("core did not become healthy within 10s")
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -108,6 +129,7 @@ func (c *Core) Restart() error {
 	if err := handOver(versions.Target(versions.DefaultHome(), exe)); err != nil {
 		return err
 	}
+	c.handingOver = true
 	application.Get().Quit()
 	return nil
 }
@@ -121,9 +143,16 @@ func (c *Core) PickFolder() (string, error) {
 		PromptForSingleSelection()
 }
 
-// stop ends the core if this app started it. Default runtime mode: the core
-// ends with the app (spec 3.1); resident mode comes in M5.
+// stop runs when the app quits. The core ends by itself (spec 3.1): after a
+// running construction, or not at all in resident mode. Only a hand-over to
+// another version stops it right away, so that version can start its own.
 func (c *Core) stop() {
+	if c.handingOver {
+		c.kill()
+	}
+}
+
+func (c *Core) kill() {
 	if c.cmd == nil || c.cmd.Process == nil {
 		return
 	}
@@ -166,6 +195,31 @@ func repoRoot(bin string) string {
 		dir = filepath.Dir(dir)
 	}
 	return ""
+}
+
+// askCore posts to the core; token "" for a route that needs none.
+func askCore(baseURL, path, token string, body any) error {
+	raw, _ := json.Marshal(body)
+	req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-TealPrint", "desktop")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%s: %s %s", path, resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
 }
 
 func healthy(baseURL string) bool {

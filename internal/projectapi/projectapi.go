@@ -6,12 +6,15 @@ package projectapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"tealprint/internal/api"
 	"tealprint/internal/build"
 	"tealprint/internal/hands"
+	"tealprint/internal/mcpsrc"
 	"tealprint/internal/project"
 )
 
@@ -71,15 +74,23 @@ func (h handlers) setup(w http.ResponseWriter, r *http.Request) {
 // update changes only the fields present in the body.
 func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name        *string   `json:"name"`
-		Root        *string   `json:"root"`
-		TestCommand *string   `json:"testCommand"`
-		NoTests     *bool     `json:"noTests"`
-		Ignore      *[]string `json:"ignore"`
-		HandLevel   *string   `json:"handLevel"`
-		Builder     *string   `json:"builder"`
+		Name           *string   `json:"name"`
+		Root           *string   `json:"root"`
+		TestCommand    *string   `json:"testCommand"`
+		NoTests        *bool     `json:"noTests"`
+		Ignore         *[]string `json:"ignore"`
+		HandLevel      *string   `json:"handLevel"`
+		PermissionMode *string   `json:"permissionMode"`
+		Parallel       *int      `json:"parallel"`
+		Builder        *string   `json:"builder"`
 		// AllowedCommands replaces the list (to take commands back).
 		AllowedCommands *[]string `json:"allowedCommands"`
+		// MCPSources replaces the plugged-in MCP servers (U8).
+		MCPSources *[]mcpsrc.Source `json:"mcpSources"`
+		// Smooth turns 暢通 on or off (W1).
+		Smooth *bool `json:"smooth"`
+		// DirectAgentCommands replaces the agent commands run without asking (R4).
+		DirectAgentCommands *[]string `json:"directAgentCommands"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		api.WriteError(w, http.StatusBadRequest, err)
@@ -113,8 +124,38 @@ func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 			}
 			p.HandLevel = *req.HandLevel
 		}
+		if req.PermissionMode != nil {
+			if !slices.Contains(hands.Modes, *req.PermissionMode) {
+				return errors.New("權限模式只能是預設（空白）、acceptEdits、plan 或 bypass")
+			}
+			p.PermissionMode = *req.PermissionMode
+		}
+		if req.Parallel != nil {
+			if *req.Parallel < 1 || *req.Parallel > build.MaxParallel {
+				return fmt.Errorf("同時施工的數量只能是 1 到 %d", build.MaxParallel)
+			}
+			p.Parallel = *req.Parallel
+		}
 		if req.AllowedCommands != nil {
 			p.AllowedCommands = *req.AllowedCommands
+		}
+		if req.MCPSources != nil {
+			list := *req.MCPSources
+			for i := range list {
+				list[i].Name = strings.TrimSpace(list[i].Name)
+				list[i].URL = strings.TrimSpace(list[i].URL)
+				list[i].Command = strings.TrimSpace(list[i].Command)
+			}
+			if err := mcpsrc.Check(list); err != nil {
+				return err
+			}
+			p.MCPSources = list
+		}
+		if req.Smooth != nil {
+			p.Smooth = *req.Smooth
+		}
+		if req.DirectAgentCommands != nil {
+			p.DirectAgentCommands = *req.DirectAgentCommands
 		}
 		if req.Builder != nil {
 			if *req.Builder != "" && *req.Builder != project.BuilderClaudeCode {

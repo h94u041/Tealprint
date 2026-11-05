@@ -7,3 +7,6 @@ desktop/frontend/node_modules/
 desktop/frontend/dist/
 desktop/frontend/bindings/
 desktop/build/windows/nsis/MicrosoftEdgeWebview2Setup.exe
+
+# taste-skill working files (design checks)
+.taste-skill/

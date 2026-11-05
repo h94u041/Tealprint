@@ -97,15 +97,12 @@ func CheckRevert(ctx context.Context, p Project, seq int64) (RevertCheck, *MarkR
 			c.Later = append(c.Later, o.Label())
 		}
 	}
-	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		if len(m.Blocks) > 1 {
-			for _, b := range m.Blocks[1:] {
-				if n, ok := g.Node(b); ok {
-					c.Shared = append(c.Shared, str(n.Attrs["name"]))
-				}
-			}
+	pic, _ := PictureOf(ctx, p)
+	if in := pic.Of("", m.Path()); len(in) > 1 {
+		for _, b := range in[1:] {
+			c.Shared = append(c.Shared, b.Name)
 		}
-	})
+	}
 	return c, m, nil
 }
 
@@ -147,7 +144,7 @@ func RevertMark(ctx context.Context, p Project, seq int64, confirm bool) (Revert
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return c, err
 	}
-	if err := Restore(ctx, p.Root, snap, p.Objects, []string{m.Path()}); err != nil {
+	if err := Restore(ctx, p, snap, []string{m.Path()}); err != nil {
 		return c, err
 	}
 	// Every mark of this file from this construction and later ones is taken back.
@@ -192,15 +189,4 @@ func RevertMark(ctx context.Context, p Project, seq int64, confirm bool) (Revert
 		_, err = p.Engine.Execute(ctx, events.ActorUser, cmds)
 	}
 	return c, err
-}
-
-// Scope is the blocks a request is locked to, and the features inside them.
-func Scope(g *graph.Graph, blocks []string) map[string]bool {
-	out := map[string]bool{}
-	for _, b := range blocks {
-		for id := range subtree(g, b) {
-			out[id] = true
-		}
-	}
-	return out
 }

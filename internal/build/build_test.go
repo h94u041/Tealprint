@@ -9,11 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"tealprint/capabilities/resolver/gocode"
 	"tealprint/capabilities/store/memory"
 	"tealprint/internal/build"
 	"tealprint/internal/capability"
-	"tealprint/internal/drift"
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/policy"
@@ -108,28 +106,18 @@ func setup(t *testing.T, dir string) (build.Project, *engine.Engine) {
 		}
 	}
 	must(events.ActorUser,
-		cmd(engine.CreateNode, 0, map[string]any{"id": "combat", "type": "Block", "attrs": map[string]any{"name": "戰鬥", "status": "constructed"}}),
-		cmd(engine.CreateNode, 0, map[string]any{"id": "map", "type": "Block", "attrs": map[string]any{"name": "地圖", "status": "constructed"}}),
-		cmd(engine.CreateNode, 0, map[string]any{"id": "a1", "type": "Artifact", "attrs": map[string]any{"path": "src/combat"}}),
-		cmd(engine.CreateNode, 0, map[string]any{"id": "a2", "type": "Artifact", "attrs": map[string]any{"path": "src/map"}}),
-		cmd(engine.CreateEdge, 0, map[string]any{"type": "binds", "from": "combat", "to": "a1"}),
-		cmd(engine.CreateEdge, 0, map[string]any{"type": "binds", "from": "map", "to": "a2"}),
 		cmd(engine.CreateNode, 0, map[string]any{"id": "req", "type": "Request", "attrs": map[string]any{"text": "支援暴擊"}}),
 		cmd(engine.CreateNode, 0, map[string]any{"id": "rule", "type": "Constraint", "attrs": map[string]any{"text": "暴擊倍率不能超過 3"}}),
-		cmd(engine.CreateEdge, 0, map[string]any{"type": "constrains", "from": "rule", "to": "combat"}),
 	)
-	// The proposal comes from the AI.
+	// The proposal comes from the AI: the set the construction is handed.
 	must(events.ActorTealPrint,
 		cmd(engine.CreateNode, 0, map[string]any{"id": "cs", "type": "ChangeSet", "attrs": map[string]any{
 			"goal": "支援暴擊", "status": policy.StatusProposed,
-			"items":     []map[string]any{{"block": "combat", "degree": "notable", "summary": "加入暴擊", "targetStatus": "constructed"}},
-			"newBlocks": []map[string]any{{"ref": "N1", "name": "暴擊設定", "description": "機率與倍率", "parent": "combat", "files": []string{}, "status": "planned"}},
-			"doneWhen":  []string{"暴擊時傷害加倍"},
+			"set":      map[string]any{"files": []string{"src/combat/damage.ts"}},
+			"doneWhen": []string{"暴擊時傷害加倍"},
 		}}),
 	)
-	p := build.Project{ID: "p", Root: dir, Engine: en, Objects: st, Scan: func() (drift.Code, error) {
-		return gocode.Scan(dir, gocode.GenericOptions())
-	}}
+	p := build.Project{ID: "p", Root: dir, Engine: en, Objects: st}
 	return p, en
 }
 
@@ -138,7 +126,7 @@ func TestApproveBuildCheckConfirm(t *testing.T) {
 	p, en := setup(t, dir)
 	ctx := context.Background()
 
-	needsBuild, err := build.Approve(ctx, en, "cs")
+	needsBuild, err := build.Approve(ctx, p, "cs")
 	if err != nil || !needsBuild {
 		t.Fatalf("approve = (%v, %v)", needsBuild, err)
 	}
@@ -164,8 +152,9 @@ func TestApproveBuildCheckConfirm(t *testing.T) {
 	if changed != "src/combat/crit.ts,src/combat/damage.ts,src/map/grid.ts" {
 		t.Errorf("changed = %s", changed)
 	}
-	if oos := res["outOfScope"].(map[string]any); oos["src/map/grid.ts"] != "地圖" || len(oos) != 1 {
-		t.Errorf("out of scope = %v", oos)
+	// What it changed beyond its set is on the result.
+	if out := strings.Join(toStrings(res["outside"]), ","); out != "src/combat/crit.ts,src/map/grid.ts" {
+		t.Errorf("outside = %s", out)
 	}
 
 	if err := build.Confirm(ctx, en, "cs"); err != nil {
@@ -184,7 +173,7 @@ func TestUndoRestoresTheWorkingTree(t *testing.T) {
 	dir := gitRepo(t)
 	p, en := setup(t, dir)
 	ctx := context.Background()
-	if _, err := build.Approve(ctx, en, "cs"); err != nil {
+	if _, err := build.Approve(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
 	}
 	r := &build.Runner{Builder: &fakeBuilder{dir: dir}, Tokens: &tokens{}, MCPURL: func(string) string { return "" }}

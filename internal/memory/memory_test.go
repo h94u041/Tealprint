@@ -78,7 +78,7 @@ func TestFeedbackPromotesNotesAndAsksForBigFacts(t *testing.T) {
 
 	for round := 0; round < policy.FeedbackThreshold; round++ {
 		var cmds []engine.Command
-		en.Projection().Read(func(g *graph.Graph, _ int64) { cmds = mem.Feedback(g, []string{"n1", "c1"}) })
+		en.Projection().Read(func(g *graph.Graph, _ int64) { cmds = mem.Feedback(g, []string{"n1", "c1"}, mem.DefaultLevels) })
 		if _, err := en.Execute(ctx, events.ActorTealPrint, cmds); err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
@@ -117,12 +117,48 @@ func TestObjectionStopsUseAndPromotion(t *testing.T) {
 	}
 	var cmds []engine.Command
 	en.Projection().Read(func(g *graph.Graph, _ int64) {
-		cmds = mem.Feedback(g, []string{"n1"})
+		cmds = mem.Feedback(g, []string{"n1"}, mem.DefaultLevels)
 		if len(mem.Relevant(g, nil)) != 0 {
 			t.Error("objected memory is still used")
 		}
 	})
 	if len(cmds) != 0 {
 		t.Fatal("objected memory still gets feedback")
+	}
+}
+
+// Promotion follows its confirmation level (spec 5.2): 事後提示 promotes and
+// leaves a notice; 每次問 asks every time, once per memory while the question
+// is out.
+func TestPromotionFollowsItsLevel(t *testing.T) {
+	en := setup(t)
+	ctx := context.Background()
+	run(t, en, events.ActorTealPrint, create("n1", "Note", "小筆記"), create("c1", "Constraint", "只影響一個積木的事實"))
+	levels := mem.Levels{Note: policy.Notify, Fact: policy.Always}
+	for round := 0; round < policy.FeedbackThreshold+2; round++ {
+		var cmds []engine.Command
+		en.Projection().Read(func(g *graph.Graph, _ int64) { cmds = mem.Feedback(g, []string{"n1", "c1"}, levels) })
+		if _, err := en.Execute(ctx, events.ActorTealPrint, cmds); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+	}
+	note, _ := en.Projection().Detail("n1")
+	if note.Node.Provisional || note.Node.Attrs["promotionNotice"] == nil {
+		t.Fatalf("事後提示: promoted with a notice; got provisional=%v %v", note.Node.Provisional, note.Node.Attrs)
+	}
+	fact, _ := en.Projection().Detail("c1")
+	if !fact.Node.Provisional {
+		t.Fatal("每次問: a small fact was promoted without asking")
+	}
+	questions := 0
+	en.Projection().Read(func(g *graph.Graph, _ int64) {
+		for _, n := range g.Nodes() {
+			if n.Type == "Question" && n.Attrs["kind"] == "promote" {
+				questions++
+			}
+		}
+	})
+	if questions != 1 {
+		t.Fatalf("asked %d times; want once while the question is out", questions)
 	}
 }

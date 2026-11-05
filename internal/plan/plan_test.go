@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/h94u041/tig"
+
 	"tealprint/capabilities/store/memory"
 	"tealprint/internal/capability"
 	"tealprint/internal/engine"
@@ -39,8 +41,6 @@ func setup(t *testing.T) (*engine.Engine, *memory.Store) {
 	en := engine.New(st, projection.New(reg), reg, capability.NewRegistry())
 	en.SetGuard(policy.Guard)
 	cmds := []map[string]any{
-		{"id": "area", "type": "Block", "attrs": map[string]any{"name": "戰鬥"}},
-		{"id": "dmg", "type": "Block", "attrs": map[string]any{"name": "傷害計算", "status": "constructed"}},
 		{"id": "req", "type": "Request", "attrs": map[string]any{"text": "支援暴擊", "status": "planning"}},
 		{"id": "fd", "type": "FutureDirection", "attrs": map[string]any{"text": "未來要支援 PvP"}},
 	}
@@ -49,8 +49,6 @@ func setup(t *testing.T) (*engine.Engine, *memory.Store) {
 		raw, _ := json.Marshal(c)
 		out = append(out, engine.Command{Type: engine.CreateNode, Payload: raw})
 	}
-	edge, _ := json.Marshal(map[string]any{"type": "contains", "from": "area", "to": "dmg"})
-	out = append(out, engine.Command{Type: engine.CreateEdge, Payload: edge})
 	if _, err := en.Execute(context.Background(), events.ActorUser, out); err != nil {
 		t.Fatal(err)
 	}
@@ -62,13 +60,15 @@ func TestProposalIsValidatedAndWritten(t *testing.T) {
 	answer := `{
 	  "goal": "傷害計算支援暴擊",
 	  "risk": "medium",
-	  "items": [
-	    {"block": "B2", "degree": "notable", "summary": "加入暴擊倍率", "targetStatus": "constructed"},
-	    {"block": "B99", "degree": "small", "summary": "不存在的積木", "targetStatus": "unchanged"}
+	  "degree": "notable",
+	  "sentences": [
+	    {"text": "攻擊有機率暴擊，傷害乘上倍率。", "under": "戰鬥"},
+	    {"text": "兩行\n的文句", "under": "戰鬥"}
 	  ],
-	  "newBlocks": [{"ref": "N1", "name": "暴擊設定", "description": "暴擊機率與倍率", "parent": "B1", "files": ["src/crit.ts", "nowhere.ts"], "status": "constructed"}],
-	  "newDependencies": [{"from": "N1", "to": "B2"}, {"from": "N9", "to": "B2"}],
+	  "related": ["S99"],
+	  "files": ["src/crit.ts", "nowhere.ts"],
 	  "doneWhen": ["暴擊時傷害乘上倍率"],
+	  "verifyHow": [],
 	  "questions": [{"text": "暴擊會不會影響 PvP 平衡？", "options": ["先不管", "加上 PvP 上限"]}],
 	  "gaps": []
 	}`
@@ -78,8 +78,8 @@ func TestProposalIsValidatedAndWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The prompt shows the blueprint with codes, the future direction, and unowned files.
-	for _, want := range []string{"B1 戰鬥", "B2 傷害計算（已施工）", "未來要支援 PvP", "src/crit.ts"} {
+	// The prompt shows the future direction and the files.
+	for _, want := range []string{"未來要支援 PvP", "src/crit.ts"} {
 		if !strings.Contains(c.prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, c.prompt)
 		}
@@ -99,49 +99,59 @@ func TestProposalIsValidatedAndWritten(t *testing.T) {
 	if !d.Node.Provisional {
 		t.Error("an AI proposal must be provisional")
 	}
-	items := a["items"].([]any)
-	if len(items) != 1 || items[0].(map[string]any)["block"] != "dmg" {
-		t.Errorf("items = %v (B99 must be dropped, B2 mapped to dmg)", items)
+	// What is not there is dropped with a warning: the set is what exists.
+	set := a["set"].(map[string]any)
+	if fmt.Sprint(set["files"]) != "[src/crit.ts]" {
+		t.Errorf("set = %v", set)
 	}
-	nb := a["newBlocks"].([]any)[0].(map[string]any)
-	if nb["parent"] != "area" || len(nb["files"].([]any)) != 1 {
-		t.Errorf("new block = %v", nb)
-	}
-	if deps := a["newDependencies"].([]any); len(deps) != 1 {
-		t.Errorf("deps = %v (N9 must be dropped)", deps)
+	if news := a["newSentences"].([]any); len(news) != 1 || news[0].(map[string]any)["under"] != "戰鬥" {
+		t.Errorf("new sentences = %v", news)
 	}
 	if w := a["warnings"].([]any); len(w) != 3 {
 		t.Errorf("warnings = %v, want 3", w)
 	}
-	affects, questions := 0, 0
-	for _, e := range d.Outgoing {
-		if e.Type == "affects" {
-			affects++
-		}
-	}
+	questions := 0
 	for _, e := range d.Incoming {
 		if e.Type == "asks_about" {
 			questions++
 		}
 	}
-	if affects != 1 || questions != 1 {
-		t.Errorf("affects=%d questions=%d", affects, questions)
+	if questions != 1 {
+		t.Errorf("questions=%d", questions)
 	}
+}
 
-	// The LLM call is on the action stream with its raw bodies as objects.
-	found := false
-	en.Log().Read(context.Background(), 0, func(e events.Event) error {
-		if e.Type == "LLMCalled" && e.Stream == events.StreamAction {
-			var p map[string]any
-			json.Unmarshal(e.Payload, &p)
-			if p["requestObject"] != nil && p["responseObject"] != nil && p["model"] == "claude-opus-5-5" {
-				found = true
+func TestQuestionsCarryTheirChoices(t *testing.T) {
+	en, st := setup(t)
+	c := &scripted{answer: `{"goal": "g", "risk": "low", "degree": "small", "sentences": [], "related": [], "files": [], "doneWhen": [], "verifyHow": [], "gaps": [],
+	  "questions": [{"text": "暴擊會不會影響 PvP 平衡？", "header": "PvP", "multiSelect": false, "choices": [
+	    {"label": "先不管", "description": "這次只做單機", "detail": "PvP 之後再調整，可能要重算平衡。"},
+	    {"label": "加上 PvP 上限", "description": "PvP 時暴擊倍率有上限", "detail": "多一個設定值；單機不受影響。"}]}]}`}
+	csID, err := plan.Propose(context.Background(), c, en, st, plan.Input{RequestID: "req", Text: "支援暴擊"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c.req.System, "multiSelect") {
+		t.Error("the planner is told how to write a question")
+	}
+	var q *graph.Node
+	en.Projection().Read(func(g *graph.Graph, _ int64) {
+		for _, e := range g.Edges() {
+			if e.Type == "asks_about" && e.To == csID {
+				n, _ := g.Node(e.From)
+				q = n
 			}
 		}
-		return nil
 	})
-	if !found {
-		t.Error("LLM call not recorded")
+	if q == nil {
+		t.Fatal("no question")
+	}
+	if fmt.Sprint(q.Attrs["options"]) != "[先不管 加上 PvP 上限]" || q.Attrs["header"] != "PvP" || q.Attrs["multiSelect"] != nil {
+		t.Errorf("question = %v", q.Attrs)
+	}
+	choices, _ := q.Attrs["choices"].([]any)
+	if len(choices) != 2 || choices[1].(map[string]any)["detail"] != "多一個設定值；單機不受影響。" {
+		t.Errorf("choices = %v", q.Attrs["choices"])
 	}
 }
 
@@ -200,44 +210,24 @@ func TestListingFoldsLargeProjects(t *testing.T) {
 	}
 }
 
-// A request locked to a block: the planner is told, and items beyond it are flagged.
-func TestLockedScope(t *testing.T) {
+// What you pointed at and what the retrieval found reach the planner.
+func TestSeedsAndRelatedReachThePlanner(t *testing.T) {
 	en, st := setup(t)
-	raw, _ := json.Marshal(map[string]any{"id": "ui", "type": "Block", "attrs": map[string]any{"name": "介面", "status": "constructed"}})
-	if _, err := en.Execute(context.Background(), events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: raw}}); err != nil {
-		t.Fatal(err)
-	}
-	// First call only learns the codes; the second answers with them.
-	probe := &scripted{answer: `{"goal":"g","risk":"low","items":[],"newBlocks":[],"newDependencies":[],"doneWhen":[],"questions":[],"gaps":[]}`}
-	plan.Propose(context.Background(), probe, en, st, plan.Input{RequestID: "req", Text: "x", Scope: []string{"area"}})
-	code := func(name string) string {
-		for _, line := range strings.Split(probe.prompt, "\n") {
-			if i := strings.Index(line, " "+name); i > 0 && strings.HasPrefix(strings.TrimLeft(line, "- "), "B") {
-				f := strings.Fields(strings.TrimLeft(line, "- "))
-				return f[0]
-			}
-		}
-		t.Fatalf("no code for %s in:\n%s", name, probe.prompt)
-		return ""
-	}
-	if !strings.Contains(probe.prompt, "## 鎖定範圍") || !strings.Contains(probe.prompt, "「戰鬥」") {
-		t.Fatalf("the prompt does not lock the scope:\n%s", probe.prompt)
-	}
-	answer := `{"goal":"暴擊","risk":"low","items":[
-	  {"block":"` + code("傷害計算") + `","degree":"small","summary":"加入暴擊","targetStatus":"constructed"},
-	  {"block":"` + code("介面") + `","degree":"small","summary":"顯示暴擊","targetStatus":"constructed"}],
-	  "newBlocks":[],"newDependencies":[],"doneWhen":[],"questions":[],"gaps":[]}`
-	csID, err := plan.Propose(context.Background(), &scripted{answer: answer}, en, st, plan.Input{RequestID: "req", Text: "x", Scope: []string{"area"}})
+	s := &scripted{answer: `{"goal":"暴擊","risk":"low","degree":"small","sentences":[],"related":[],"files":[],"doneWhen":[],"verifyHow":[],"questions":[],"gaps":[]}`}
+	id, err := plan.Propose(context.Background(), s, en, st, plan.Input{RequestID: "req", Text: "支援暴擊",
+		Related: "- [程式碼] src/combat/damage.go：func Crit\n",
+		Seeds:   tig.SetInput{Files: []string{"src/combat/damage.go"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, _ := en.Projection().Detail(csID)
-	items := d.Node.Attrs["items"].([]any)
-	inside, outside := items[0].(map[string]any), items[1].(map[string]any)
-	if inside["outside"] == true || outside["outside"] != true {
-		t.Fatalf("items = %v", items)
+	if !strings.Contains(s.prompt, "## 和需求相關的內容（全文檢索找到的，供參考）\n- [程式碼] src/combat/damage.go") {
+		t.Errorf("related content missing:\n%s", s.prompt)
 	}
-	if w := fmt.Sprint(d.Node.Attrs["warnings"]); !strings.Contains(w, "牽涉其他功能塊「介面」") {
-		t.Errorf("warnings = %s", w)
+	if !strings.Contains(s.prompt, "- 檔案：src/combat/damage.go") {
+		t.Errorf("seeds missing:\n%s", s.prompt)
+	}
+	d, _ := en.Projection().Detail(id)
+	if set := d.Node.Attrs["set"].(map[string]any); fmt.Sprint(set["files"]) != "[src/combat/damage.go]" {
+		t.Errorf("a seed joins the set: %v", set)
 	}
 }

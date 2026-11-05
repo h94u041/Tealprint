@@ -2,6 +2,11 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"tealprint/internal/events"
@@ -50,5 +55,49 @@ func TestSQLiteReopenKeepsChain(t *testing.T) {
 	}
 	if n, err := events.Verify(ctx, s); err != nil || n != 2 {
 		t.Fatalf("Verify after reopen = (%d, %v), want (2, nil)", n, err)
+	}
+}
+
+// Objects are compressed when that saves space; objects written before
+// compression (plain files) still read.
+func TestSQLiteCompressesObjects(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	text := []byte(strings.Repeat("package main // the same line again\n", 400))
+	h, err := s.PutObject(ctx, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := os.Stat(filepath.Join(dir, "objects", h[:2], h+".z"))
+	if err != nil {
+		t.Fatalf("not compressed: %v", err)
+	}
+	if z.Size() >= int64(len(text))/4 {
+		t.Fatalf("compressed to %d of %d bytes", z.Size(), len(text))
+	}
+	if got, err := s.GetObject(ctx, h); err != nil || string(got) != string(text) {
+		t.Fatalf("read back: %v", err)
+	}
+
+	plain := []byte(strings.Repeat("written by an earlier version\n", 100))
+	sum := sha256.Sum256(plain)
+	ph := hex.EncodeToString(sum[:])
+	os.MkdirAll(filepath.Join(dir, "objects", ph[:2]), 0o700)
+	if err := os.WriteFile(filepath.Join(dir, "objects", ph[:2], ph), plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetObject(ctx, ph); err != nil || string(got) != string(plain) {
+		t.Fatalf("plain object: %v", err)
+	}
+	if again, _ := s.PutObject(ctx, plain); again != ph {
+		t.Fatal("storing it again changed its hash")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "objects", ph[:2], ph+".z")); err == nil {
+		t.Fatal("an object already stored plain was stored again")
 	}
 }

@@ -1,21 +1,32 @@
-import { Fragment, ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
+import { DocRefsOff, DocText } from "./workbench/DocRefs";
+import { IconChevron } from "./workbench/Icons";
+import { parse, sectionLine, sections, type MdBlock, type MdSection } from "./workbench/md";
+import { Shut } from "./workbench/Shut";
 
-// A small Markdown renderer for what the builder says: headings, lists,
-// tables, code blocks, quotes, bold, inline code and links. It builds React
-// elements (never raw HTML), so nothing in the text can run as script.
+// A small Markdown renderer for what the builder says and for documents:
+// headings, lists, tables, code blocks, quotes, bold, inline code and links.
+// It builds React elements (never raw HTML), so nothing in the text can run
+// as script. A document can be folded (spec 27): each section shows its
+// heading and one line until clicked. In what is said (not a folded
+// document), quotes of documents are linked to their place (DocRefs).
 
-function inline(text: string, key: string): ReactNode[] {
+export function inline(text: string, key: string): ReactNode[] {
   const out: ReactNode[] = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)\s]+\))/g;
+  // A tig line mark (<tig l="c3d4e5"/>) is for tig, not for reading: it shows
+  // nothing, unless it is quoted as code.
+  const re = /(`[^`]+`|[ \t]*<tig(?:[ \t]+[A-Za-z][\w-]*="[^"\n]*")*[ \t]*\/>|\*\*[^*]+\*\*|\[[^\]]+\]\([^)\s]+\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let i = 0;
   while ((m = re.exec(text))) {
-    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m.index > last) out.push(<DocText key={`${key}-t${i}`} text={text.slice(last, m.index)} />);
     const t = m[0];
     const k = `${key}-${i++}`;
     if (t.startsWith("`")) out.push(<code key={k}>{t.slice(1, -1)}</code>);
-    else if (t.startsWith("**")) out.push(<b key={k}>{t.slice(2, -2)}</b>);
+    else if (t.trimStart().startsWith("<tig")) {
+      // nothing to read
+    } else if (t.startsWith("**")) out.push(<b key={k}><DocText text={t.slice(2, -2)} /></b>);
     else {
       const [, label, url] = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(t)!;
       out.push(
@@ -26,55 +37,36 @@ function inline(text: string, key: string): ReactNode[] {
     }
     last = m.index + t.length;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(<DocText key={`${key}-end`} text={text.slice(last)} />);
   return out;
 }
 
-const isTableRow = (l: string) => /^\s*\|.*\|\s*$/.test(l);
-const cells = (l: string) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-
-export default function Markdown({ text }: { text: string }) {
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    const key = `b${i}`;
-    // Code block.
-    const fence = /^\s*```(\S*)/.exec(line);
-    if (fence) {
-      const body: string[] = [];
-      i++;
-      while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++]);
-      i++;
-      blocks.push(
-        <pre key={key} className={`md-code ${fence[1] === "diff" ? "diff" : ""}`}>
-          {body.map((l, j) => (
-            <span key={j} className={fence[1] === "diff" ? (l.startsWith("+") ? "plus" : l.startsWith("-") ? "minus" : "") : ""}>
+function block(b: MdBlock, key: string): ReactNode {
+  switch (b.kind) {
+    case "code": {
+      const diff = b.lang === "diff";
+      return (
+        <pre key={key} className={`md-code ${diff ? "diff" : ""}`}>
+          {b.lines.map((l, j) => (
+            <span key={j} className={diff ? (l.startsWith("+") ? "plus" : l.startsWith("-") ? "minus" : "") : ""}>
               {l + "\n"}
             </span>
           ))}
-        </pre>,
+        </pre>
       );
-      continue;
     }
-    // Table: a header, a --- row, then rows.
-    if (isTableRow(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1])) {
-      const head = cells(line);
-      const rows: string[][] = [];
-      i += 2;
-      while (i < lines.length && isTableRow(lines[i])) rows.push(cells(lines[i++]));
-      blocks.push(
+    case "table":
+      return (
         <table key={key} className="md-table">
           <thead>
             <tr>
-              {head.map((c, j) => (
+              {b.head.map((c, j) => (
                 <th key={j}>{inline(c, `${key}h${j}`)}</th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {rows.map((r, ri) => (
+            {b.rows.map((r, ri) => (
               <tr key={ri}>
                 {r.map((c, j) => (
                   <td key={j}>{inline(c, `${key}r${ri}c${j}`)}</td>
@@ -82,67 +74,132 @@ export default function Markdown({ text }: { text: string }) {
               </tr>
             ))}
           </tbody>
-        </table>,
+        </table>
       );
-      continue;
-    }
-    // Lists.
-    if (/^\s*([-*]|\d+\.)\s+/.test(line)) {
-      const ordered = /^\s*\d+\./.test(line);
-      const items: string[] = [];
-      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
-      const List = ordered ? "ol" : "ul";
-      blocks.push(
+    case "list": {
+      const List = b.ordered ? "ol" : "ul";
+      return (
         <List key={key} className="md-list">
-          {items.map((it, j) => (
+          {b.items.map((it, j) => (
             <li key={j}>{inline(it, `${key}i${j}`)}</li>
           ))}
-        </List>,
+        </List>
       );
-      continue;
     }
-    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
-    if (heading) {
-      blocks.push(
-        <div key={key} className={`md-h md-h${heading[1].length}`}>
-          {inline(heading[2], key)}
-        </div>,
-      );
-      i++;
-      continue;
-    }
-    if (/^\s*>\s?/.test(line)) {
-      const quote: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) quote.push(lines[i++].replace(/^\s*>\s?/, ""));
-      blocks.push(
+    case "heading":
+      return heading(b, key);
+    case "quote":
+      return (
         <blockquote key={key} className="md-quote">
-          {quote.map((q, j) => (
+          {b.lines.map((q, j) => (
             <Fragment key={j}>
               {inline(q, `${key}q${j}`)}
               <br />
             </Fragment>
           ))}
-        </blockquote>,
+        </blockquote>
       );
-      continue;
-    }
-    if (line.trim() === "") {
-      i++;
-      continue;
-    }
-    // A paragraph: lines until a blank line or another block.
-    const para: string[] = [];
-    while (i < lines.length && lines[i].trim() !== "" && !/^\s*(```|[-*]\s|\d+\.\s|#{1,4}\s|>)/.test(lines[i]) && !isTableRow(lines[i])) para.push(lines[i++]);
-    blocks.push(
-      <p key={key} className="md-p">
-        {para.map((p, j) => (
-          <Fragment key={j}>
-            {inline(p, `${key}p${j}`)}
-            {j < para.length - 1 && <br />}
-          </Fragment>
-        ))}
-      </p>,
+    case "para":
+      return (
+        <p key={key} className="md-p">
+          {b.lines.map((p, j) => (
+            <Fragment key={j}>
+              {inline(p, `${key}p${j}`)}
+              {j < b.lines.length - 1 && <br />}
+            </Fragment>
+          ))}
+        </p>
+      );
+  }
+}
+
+function heading(h: { level: number; text: string }, key: string): ReactNode {
+  return (
+    <div key={key} className={`md-h md-h${h.level}`}>
+      {inline(h.text, key)}
+    </div>
+  );
+}
+
+export default function Markdown({ text, fold, open = false }: { text: string; fold?: boolean; open?: boolean }) {
+  const blocks = parse(text);
+  if (!fold) return <div className="md">{blocks.map((b, i) => block(b, `b${i}`))}</div>;
+  // A document's title (its only top heading) stays as it is; what is under it folds.
+  const top = sections(blocks);
+  if (top.lead.length === 0 && top.parts.length === 1) {
+    return (
+      <DocRefsOff>
+        <div className="md">
+          {heading(top.parts[0].heading, "title")}
+          <Folded blocks={top.parts[0].body} open={open} prefix="t" />
+        </div>
+      </DocRefsOff>
     );
   }
-  return <div className="md">{blocks}</div>;
+  return (
+    <DocRefsOff>
+      <div className="md">
+        <Folded blocks={blocks} open={open} prefix="d" />
+      </div>
+    </DocRefsOff>
+  );
+}
+
+/** What comes before the first heading as it is, then each section folded. */
+function Folded({ blocks, open, prefix }: { blocks: MdBlock[]; open: boolean; prefix: string }) {
+  const { lead, parts } = sections(blocks);
+  return (
+    <>
+      {lead.map((b, i) => block(b, `${prefix}l${i}`))}
+      {parts.map((p, i) => (
+        <Section key={`${prefix}s${i}`} part={p} open={open} prefix={`${prefix}s${i}`} />
+      ))}
+    </>
+  );
+}
+
+/** A section as its heading and one line ("…" when there is more); opened, all of it, its own sections folded the same way. */
+function Section({ part, open: initial, prefix }: { part: MdSection; open: boolean; prefix: string }) {
+  const [open, setOpen] = useState(initial);
+  const { line, more } = sectionLine(part.body);
+  if (!part.body.length) return <>{heading(part.heading, `${prefix}h`)}</>;
+  if (!open) {
+    return (
+      <div
+        className="md-fold"
+        role="button"
+        tabIndex={0}
+        title="點一下展開這一段"
+        onClick={() => setOpen(true)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+      >
+        <div className="md-fold-head">
+          <IconChevron size={12} />
+          {heading(part.heading, `${prefix}h`)}
+        </div>
+        {line && (
+          <div className="md-fold-line">
+            {line}
+            {more ? "…" : ""}
+          </div>
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className="md-fold open">
+      <div className="md-fold-head">
+        <Shut onClick={() => setOpen(false)} title="收起這一段" />
+        {heading(part.heading, `${prefix}h`)}
+      </div>
+      <div className="md-fold-body">
+        <Folded blocks={part.body} open={initial} prefix={prefix} />
+      </div>
+    </div>
+  );
 }

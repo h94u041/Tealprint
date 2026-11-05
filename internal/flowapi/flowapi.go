@@ -13,10 +13,13 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/h94u041/tig"
 	"tealprint/internal/api"
 	"tealprint/internal/build"
 	"tealprint/internal/engine"
@@ -27,6 +30,9 @@ import (
 	"tealprint/internal/memory"
 	"tealprint/internal/plan"
 	"tealprint/internal/policy"
+	"tealprint/internal/projection"
+	"tealprint/internal/search"
+	"tealprint/internal/verify"
 )
 
 // Deps are what the routes need from the core.
@@ -35,36 +41,73 @@ type Deps struct {
 	// Files lists the project's source files for the planner.
 	Files   func(ctx context.Context, projectID string) ([]string, error)
 	Planner plan.Completer
-	Runner  *build.Runner
-	Safety  policy.SafetyNet
+	// Talk puts a project's model calls on its conversations (one per block
+	// and one for the project, kept by services like Claude Code); nil: the
+	// planner is called directly.
+	Talk   func(p build.Project) plan.Completer
+	Runner *build.Runner
+	Safety policy.SafetyNet
 	// Background outlives requests; planning and construction run in it.
 	Background context.Context
 	// RequireProjectDoc: construction waits until the project has its working
 	// document (spec 7: clarify, write it down, then work).
 	RequireProjectDoc bool
+	// Search is the retrieval; nil: planning and conversations carry no
+	// retrieved context and the search route is not there.
+	Search *search.Pool
+	// Verify runs verifications (spec 28); nil: a manager of its own.
+	Verify *verify.Manager
 }
 
 // Mount registers the routes.
 func Mount(s *api.Server, d Deps) {
-	h := handlers{d}
+	if d.Verify == nil {
+		d.Verify = verify.NewManager()
+	}
+	h := handlers{d: d, sent: newSent()}
+	s.SetPicture(
+		func(r *http.Request, sk projection.Skeleton) projection.Skeleton {
+			p, err := d.Project(r.Context(), r.PathValue("pid"))
+			if err != nil {
+				return sk
+			}
+			return build.SkeletonOf(r.Context(), p, sk)
+		},
+		func(r *http.Request, id string) (projection.NodeDetail, bool) {
+			p, err := d.Project(r.Context(), r.PathValue("pid"))
+			if err != nil {
+				return projection.NodeDetail{}, false
+			}
+			return build.NodeOf(r.Context(), p, id)
+		},
+	)
+	h.mountFiles(s)
+	h.mountVerify(s)
 	h.mountDocs(s)
+	h.mountRemove(s)
 	h.mountPolicy(s)
 	h.mountChat(s)
-	s.Handle("GET /v1/projects/{pid}/batches", api.ProjectScoped, h.batches)
+	h.mountGlossary(s)
+	h.mountReminders(s)
+	h.mountTig(s)
+	h.mountHistory(s)
+	h.mountRequests(s)
+	h.mountLive(s)
 	s.Handle("GET /v1/projects/{pid}/blocks/{id}/rollback", api.ProjectScoped, h.rollbackPlan)
 	s.Handle("POST /v1/projects/{pid}/blocks/{id}/rollback", api.ProjectUserOnly, h.rollback)
-	s.Handle("PUT /v1/projects/{pid}/blocks/{id}/conformance", api.ProjectUserOnly, h.conformance)
 	s.Handle("POST /v1/projects/{pid}/requests", api.ProjectUserOnly, h.newRequest)
 	s.Handle("GET /v1/projects/{pid}/flow", api.ProjectScoped, h.flow)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/approve", api.ProjectUserOnly, h.approve)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/reject", api.ProjectUserOnly, h.decideAndLearn(build.Reject, "changeset", false))
-	s.Handle("POST /v1/projects/{pid}/changesets/{id}/confirm", api.ProjectUserOnly, h.decideAndLearn(build.Confirm, "result", true))
+	s.Handle("POST /v1/projects/{pid}/changesets/{id}/confirm", api.ProjectUserOnly, h.confirmResult)
+	s.Handle("POST /v1/projects/{pid}/changesets/{id}/commit", api.ProjectUserOnly, h.commit)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/undo", api.ProjectUserOnly, h.undo)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/stop", api.ProjectUserOnly, h.stop)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/messages", api.ProjectUserOnly, h.say)
 	s.Handle("PUT /v1/projects/{pid}/changesets/{id}/session", api.ProjectUserOnly, h.tune)
 	s.Handle("GET /v1/projects/{pid}/changesets/{id}/usage", api.ProjectScoped, h.usage)
 	s.Handle("GET /v1/projects/{pid}/usage", api.ProjectScoped, h.usage)
+	s.Handle("GET /v1/projects/{pid}/decisions", api.ProjectScoped, h.decisions)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/replan", api.ProjectUserOnly, h.replan)
 	s.Handle("POST /v1/projects/{pid}/questions/{id}/answer", api.ProjectUserOnly, h.answer)
 	s.Handle("GET /v1/projects/{pid}/memory", api.ProjectScoped, h.memory)
@@ -72,24 +115,25 @@ func Mount(s *api.Server, d Deps) {
 	s.Handle("POST /v1/projects/{pid}/memory/{id}/object", api.ProjectUserOnly, h.object)
 	s.Handle("GET /v1/projects/{pid}/policy", api.ProjectScoped, h.policy)
 	s.Handle("GET /v1/projects/{pid}/actions", api.ProjectScoped, h.actions)
-	s.Handle("POST /v1/projects/{pid}/drift/adopt", api.ProjectUserOnly, h.adopt)
-	s.Handle("POST /v1/projects/{pid}/blocks/{id}/resolve", api.ProjectUserOnly, h.resolve)
+	if d.Search != nil {
+		s.Handle("GET /v1/projects/{pid}/search", api.ProjectScoped, h.search)
+	}
 	s.Handle("GET /v1/projects/{pid}/blocks/{id}/marks", api.ProjectScoped, h.marks)
-	s.Handle("GET /v1/projects/{pid}/blocks/{id}/history", api.ProjectScoped, h.history)
 	s.Handle("GET /v1/projects/{pid}/blocks/{id}/parameters", api.ProjectScoped, h.parameters)
 	s.Handle("POST /v1/projects/{pid}/blocks/{id}/parameters", api.ProjectUserOnly, h.addParameter)
 	s.Handle("PUT /v1/projects/{pid}/parameters/{id}", api.ProjectUserOnly, h.setParameter)
 	s.Handle("DELETE /v1/projects/{pid}/parameters/{id}", api.ProjectUserOnly, h.removeParameter)
-	s.Handle("POST /v1/projects/{pid}/marks/{seq}/blocks", api.ProjectUserOnly, h.markAgain)
 	s.Handle("POST /v1/projects/{pid}/marks/{seq}/label", api.ProjectUserOnly, h.label)
 	s.Handle("GET /v1/projects/{pid}/marks/{seq}/revert", api.ProjectScoped, h.revertCheck)
 	s.Handle("POST /v1/projects/{pid}/marks/{seq}/revert", api.ProjectUserOnly, h.revert)
-	s.Handle("GET /v1/projects/{pid}/blocks/{id}/removal", api.ProjectScoped, h.removal)
-	s.Handle("POST /v1/projects/{pid}/blocks/{id}/remove", api.ProjectUserOnly, h.remove)
 	s.Handle("GET /v1/projects/{pid}/objects/{hash}", api.ProjectUserOnly, h.storedObject)
 }
 
-type handlers struct{ d Deps }
+type handlers struct {
+	d Deps
+	// sent: the requests just made, to tell a repeated click from a new one.
+	sent *sent
+}
 
 func (h handlers) project(w http.ResponseWriter, r *http.Request) (build.Project, bool) {
 	p, err := h.d.Project(r.Context(), r.PathValue("pid"))
@@ -126,6 +170,15 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 		// Build is "施工" on a block: the click is the approval, so a clean
 		// proposal starts at once (spec 13.1). It needs a scope.
 		Build bool `json:"build"`
+		// Queue is 「加入佇列」: the proposal always waits for your approval,
+		// whatever the asking level.
+		Queue bool `json:"queue"`
+		// Anchor is a function or block you marked in the code: where the
+		// request starts, not its limit (spec 28).
+		Anchor *anchor `json:"anchor"`
+		// Seeds are sentences, hashids and files you pointed at in the document
+		// viewer: they start the set (spec 32).
+		Seeds tig.SetInput `json:"seeds"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.Text == "" {
 		api.WriteError(w, http.StatusBadRequest, errors.New("text is required"))
@@ -136,7 +189,7 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, b := range req.Scope {
-		if d, ok := p.Engine.Projection().Detail(b); !ok || d.Node.Type != "Block" {
+		if !build.HasBlock(r.Context(), p, b) {
 			api.WriteError(w, http.StatusBadRequest, errors.New("scope must name blocks"))
 			return
 		}
@@ -146,11 +199,37 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusBadRequest, err)
 		return
 	}
-	if req.Build && len(req.Scope) == 0 {
-		api.WriteError(w, http.StatusBadRequest, errors.New("施工 needs the block it is for (scope)"))
+	if req.Build && len(req.Scope)+len(req.Seeds.Sentences)+len(req.Seeds.Commits)+len(req.Seeds.Files) == 0 {
+		api.WriteError(w, http.StatusBadRequest, errors.New("施工 needs what it is for (a block, sentences or files)"))
 		return
 	}
-	id, err := h.requestFull(r.Context(), r.PathValue("pid"), p, req.Text, req.Scope, images, req.Build)
+	if req.Build && req.Queue {
+		api.WriteError(w, http.StatusBadRequest, errors.New("build and queue are two different choices"))
+		return
+	}
+	var start *requestStart
+	if req.Anchor != nil {
+		if start, err = codeStart(p, *req.Anchor); err != nil {
+			api.WriteError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	// A second click on the same request is not a second request.
+	key := requestKey(r.PathValue("pid"), req.Text, slices.Concat(req.Scope, req.Seeds.Sentences, req.Seeds.Commits, req.Seeds.Files), req.Build, req.Queue)
+	if req.Anchor == nil && len(images) == 0 {
+		if same, wait := h.sent.claim(key, time.Now(), func(id string) bool { return going(p, id) }); same != "" || wait {
+			if same == "" {
+				api.WriteError(w, http.StatusConflict, errors.New("同樣的需求正在送出"))
+				return
+			}
+			api.WriteJSON(w, http.StatusOK, map[string]any{"request": same, "duplicate": true})
+			return
+		}
+	}
+	id, err := h.requestSeeded(r.Context(), r.PathValue("pid"), p, req.Text, req.Scope, req.Seeds, images, req.Build, req.Queue, start)
+	if req.Anchor == nil && len(images) == 0 {
+		h.sent.made(key, id, time.Now())
+	}
 	if err != nil {
 		api.WriteError(w, status(err), err)
 		return
@@ -158,64 +237,88 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 	api.WriteJSON(w, http.StatusOK, map[string]string{"request": id})
 }
 
-// plan runs the planner in the background and records how it ended on the Request.
+// plan runs the planner in the background and records how it ended on the
+// Request. It can be canceled, and stops after planLimit.
 func (h handlers) plan(pid string, in plan.Input) {
+	bg := h.d.Background
+	ctx, cancel := context.WithTimeout(bg, planLimit)
+	run := &planRun{cancel: cancel}
+	planning.Store(in.RequestID, run)
 	go func() {
-		ctx := h.d.Background
-		p, err := h.d.Project(ctx, pid)
+		defer func() {
+			planning.CompareAndDelete(in.RequestID, run)
+			cancel()
+		}()
+		p, err := h.d.Project(bg, pid)
 		if err != nil {
 			log.Printf("plan: %v", err)
 			return
 		}
+		ctx := withTail(ctx, p, in.RequestID, stagePlan)
 		if h.d.Files != nil {
 			in.Files, _ = h.d.Files(ctx, pid)
 		}
-		cs, err := plan.Propose(ctx, h.d.Planner, p.Engine, p.Objects, in)
-		attrs := map[string]any{"status": "planned", "changeSet": cs, "error": nil}
+		// The design goes in as sentences with what tig binds them to; what the
+		// request came from starts the set (spec 32).
+		in.Relations = build.Relations(ctx, p)
+		in.Seeds = build.SeedsOf(ctx, p, in.Scope, in.Seeds)
+		in.Related = h.related(ctx, p, in.Text, search.KindCode, search.KindDoc, search.KindMark)
+		cs, err := plan.Propose(ctx, h.model(p), p.Engine, p.Objects, in)
+		attrs := map[string]any{"status": "planned", "changeSet": cs, "error": nil, "errorCode": nil}
 		if err != nil {
-			attrs = map[string]any{"status": "failed", "error": err.Error(), "errorCode": llm.Code(err)}
+			code := llm.Code(err)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				code, err = codeTimeout, fmt.Errorf("規劃超過 %d 分鐘沒有結果，已停止", int(planLimit.Minutes()))
+			}
+			attrs = map[string]any{"status": "failed", "error": err.Error(), "errorCode": code}
 		}
 		d, ok := p.Engine.Projection().Detail(in.RequestID)
-		if ok {
-			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, d.Node.Revision, map[string]any{"id": in.RequestID, "attrs": attrs})})
+		if ok && d.Node.Attrs["status"] == policy.StatusPlanning {
+			_, werr := p.Engine.Execute(bg, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, d.Node.Revision, map[string]any{"id": in.RequestID, "attrs": attrs})})
+			ok = werr == nil
+		} else {
+			ok = false
 		}
-		if err == nil && ok && d.Node.Attrs["build"] == true {
-			h.buildNow(ctx, pid, p, cs)
-		} else if err == nil && ok {
-			h.autoApprove(ctx, pid, p, cs)
+		if !ok {
+			// Canceled while planning: what came back is not used.
+			if err == nil && cs != "" {
+				build.Reject(bg, p.Engine, cs)
+			}
+			return
+		}
+		// Something added while planning (spec 25): planned again with it.
+		if err == nil {
+			if req, found := p.Engine.Projection().Detail(in.RequestID); found && len(supplementsOf(req.Node)) > supplementsIn(in) {
+				if rerr := h.replanWith(bg, pid, p, cs, nil); rerr != nil {
+					log.Printf("plan again with the supplement: %v", rerr)
+				}
+				return
+			}
+		}
+		switch {
+		case err != nil:
+		case d.Node.Attrs["queue"] != true && h.smooth(bg, pid, p, cs):
+			// 暢通: the AI answered or decided.
+		case d.Node.Attrs["build"] == true:
+			h.buildNow(bg, pid, p, cs)
+		case d.Node.Attrs["queue"] == true:
+			// 「加入佇列」: it waits for your approval.
+		default:
+			h.autoApprove(bg, pid, p, cs)
 		}
 	}()
 }
 
 // buildNow handles the proposal of a "施工" request (spec 13.1): the click
 // was the approval. Questions are answered first (the re-plan comes back
-// here). Beyond the block (D9):
-//   - major or high risk: plan again for this block alone; what goes beyond
-//     becomes dashed blocks, and after building TealPrint asks whether to keep
-//     them as this request's scope;
-//   - reaching other features: a question (go on / this block only / cancel).
-//
-// TealPrint learns per situation (LearnFrom) and stops asking once learned,
-// leaving a notice instead.
+// here). Major or high risk waits for your approval. What the construction
+// changes beyond its set is recorded on the result, not asked about (spec 32).
 func (h handlers) buildNow(ctx context.Context, pid string, p build.Project, csID string) {
 	d, ok := p.Engine.Projection().Detail(csID)
 	if !ok || d.Node.Attrs["status"] != policy.StatusProposed {
 		return
 	}
 	attrs := d.Node.Attrs
-	reqID, _ := attrs["request"].(string)
-	req, _ := p.Engine.Projection().Detail(reqID)
-	narrowed := req.Node.Attrs["narrowed"] == true
-	var learnedOutside, learnedMajor bool
-	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		learnedOutside = build.Learned(g, build.SituationBuildOutside)
-		learnedMajor = build.Learned(g, build.SituationBuildMajor)
-	})
-	note := func(text string) {
-		if cur, ok := p.Engine.Projection().Detail(csID); ok {
-			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": nil, "notice": text}})})
-		}
-	}
 	hold := func(text string) {
 		if cur, ok := p.Engine.Projection().Detail(csID); ok {
 			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": text}})})
@@ -223,64 +326,17 @@ func (h handlers) buildNow(ctx context.Context, pid string, p build.Project, csI
 	}
 
 	if attrs["major"] == true || attrs["risk"] == "high" {
-		if narrowed {
-			hold("從積木按了「施工」，但縮小到這個積木後，仍然是大幅修改或風險高，需要你批准。")
-			return
-		}
-		// Build the block alone first; what goes beyond becomes dashed blocks.
-		if err := h.replanWith(ctx, pid, p, csID, []plan.Answer{{Question: "這次施工的範圍", Answer: narrowAnswer}}, true); err != nil {
-			log.Printf("施工 %s: %v", csID, err)
-		}
+		hold("從積木按了「施工」，但這次是大幅修改或風險高，需要你批准。")
 		return
 	}
-	if outside := outsideNames(attrs); len(outside) > 0 {
-		reasons := minorReasons(attrs)
-		switch {
-		case learnedOutside:
-			note("依照你過去的選擇，牽涉其他功能（" + strings.Join(outside, "、") + "）也照樣施工，這次沒有問你。可以撤回這次施工；在工程記憶把這條標成不對，就會恢復詢問。")
-		case len(reasons) > 0:
-			// The planner judged every change outside the block small: it tells instead of asking.
-			note("AI 判斷牽涉其他功能（" + strings.Join(outside, "、") + "）的部分很小，沒有問你：" + strings.Join(reasons, "；") + "。可以撤回這次施工。")
-		default:
-			h.ask(ctx, p, csID, kindBuildOutside,
-				"這次施工會動到鎖定範圍以外的功能："+strings.Join(outside, "、")+"。要怎麼做？",
-				[]string{answerGoOn, answerThisOnly, answerCancel}, nil)
-			return
-		}
-	}
-	if !h.approveAndBuild(ctx, pid, p, csID) || !narrowed {
-		return
-	}
-	// The dashed blocks this narrowed request proposed: this request's scope.
-	created := createdDashed(p, csID)
-	if len(created) == 0 {
-		return
-	}
-	names := blockNames(p, created)
-	if learnedMajor {
-		note("AI 另外提出了 " + strings.Join(names, "、") + "（虛線積木），這是這次需求的施工範圍。依照你過去的選擇保留了，這次沒有問你。")
-		return
-	}
-	h.ask(ctx, p, csID, kindBuildScope,
-		"這次的修改原本是大幅修改或高風險，所以先只完成了這個積木。AI 另外提出的 "+strings.Join(names, "、")+" 是這次需求的施工範圍（虛線，還沒施工）。要保留嗎？",
-		[]string{answerKeep, answerRemove}, created)
+	h.approveAndBuild(ctx, pid, p, csID)
 }
-
-// What a narrowed re-plan is told.
-const narrowAnswer = "只完成鎖定的積木本身，範圍盡量小；超出這個積木、或屬於大幅修改的部分不要施工，改列成新的功能積木（newBlocks，status 用 planned），讓使用者確認。"
 
 // Questions about 施工 beyond the block and about external changes, and their options.
 const (
-	kindExternal     = "external"
-	answerRecord     = "記下來（是這個積木的改動）"
-	answerRollback   = "改錯了，回滾成 TealPrint 上次留下的樣子"
-	kindBuildOutside = "build_outside"
-	kindBuildScope   = "build_scope"
-	answerGoOn       = "照樣施工（包含這些功能）"
-	answerThisOnly   = "只做這個積木（其他的改成虛線積木）"
-	answerCancel     = "取消"
-	answerKeep       = "保留，之後再施工"
-	answerRemove     = "不要，移除這些虛線積木"
+	kindExternal   = "external"
+	answerRecord   = "記下來（是這個積木的改動）"
+	answerRollback = "改錯了，回滾成 TealPrint 上次留下的樣子"
 )
 
 // ask puts a question on a ChangeSet (optionally about blocks).
@@ -306,7 +362,7 @@ func (h handlers) approveAndBuild(ctx context.Context, pid string, p build.Proje
 		}
 		return false
 	}
-	needsBuild, err := build.Approve(ctx, p.Engine, csID)
+	needsBuild, err := build.Approve(ctx, p, csID)
 	if err != nil {
 		log.Printf("施工 %s: %v", csID, err)
 		return false
@@ -325,7 +381,6 @@ func (h handlers) approveAndBuild(ctx context.Context, pid string, p build.Proje
 func (h handlers) startBuild(ctx context.Context, pid string, p build.Project, csID string) {
 	h.confirmProvisional(ctx, p, csID) // construction goes on on top of them
 	h.syncDocs(ctx, p)                 // document edits are the documents' versions, not external code changes
-	build.Adopt(ctx, p)                // new files get a block before they are attributed
 	hash, changes, err := build.ExternalChanges(ctx, p)
 	if err != nil {
 		log.Printf("external changes before %s: %v", csID, err)
@@ -363,10 +418,8 @@ func (h handlers) startBuild(ctx context.Context, pid string, p build.Project, c
 	}
 	for _, b := range order {
 		name := "沒有歸屬的檔案"
-		if d, ok := p.Engine.Projection().Detail(b); ok {
-			if n, _ := d.Node.Attrs["name"].(string); n != "" {
-				name = "「" + n + "」"
-			}
+		if n := build.BlockName(ctx, p, b); n != "" {
+			name = "「" + n + "」"
 		}
 		var lines []string
 		for _, c := range byBlock[b] {
@@ -389,6 +442,7 @@ func (h handlers) startBuild(ctx context.Context, pid string, p build.Project, c
 			"waitingExternal": true, "held": "施工前要先確認在 TealPrint 以外的修改（每個積木一題），回答完就開始施工。",
 		}})})
 	}
+	h.smoothAsk(ctx, pid, p, csID)
 }
 
 func externalLine(c build.ExternalChange) string {
@@ -402,9 +456,8 @@ func externalLine(c build.ExternalChange) string {
 }
 
 // replanWith replaces a proposal with a new plan of the same request, with
-// the answers given so far and more. narrow marks a request planned for the
-// block alone (it is not narrowed twice).
-func (h handlers) replanWith(ctx context.Context, pid string, p build.Project, csID string, more []plan.Answer, narrow bool) error {
+// the answers given so far and more.
+func (h handlers) replanWith(ctx context.Context, pid string, p build.Project, csID string, more []plan.Answer) error {
 	d, ok := p.Engine.Projection().Detail(csID)
 	if !ok || d.Node.Type != "ChangeSet" {
 		return errors.New("unknown ChangeSet")
@@ -418,42 +471,17 @@ func (h handlers) replanWith(ctx context.Context, pid string, p build.Project, c
 	if err := build.Supersede(ctx, p.Engine, csID); err != nil {
 		return err
 	}
-	in := plan.Input{RequestID: reqID, Text: req.Node.Attrs["text"].(string), Images: loadImages(ctx, p, req.Node.Attrs["images"])}
-	if scope, ok := req.Node.Attrs["scope"].([]any); ok {
-		for _, s := range scope {
-			if id, ok := s.(string); ok {
-				in.Scope = append(in.Scope, id)
-			}
-		}
-	}
+	in := requestInput(ctx, p, req.Node)
 	for _, a := range answers {
 		in.Answers = append(in.Answers, plan.Answer{Question: a["question"], Answer: a["answer"]})
 	}
 	in.Answers = append(in.Answers, more...)
-	reqAttrs := map[string]any{"status": "planning"}
-	if narrow {
-		reqAttrs["narrowed"] = true
-	}
+	reqAttrs := map[string]any{"status": "planning", "planningSince": now()}
 	if _, err := p.Engine.Execute(ctx, events.ActorUser, []engine.Command{command(engine.UpdateNode, req.Node.Revision, map[string]any{"id": reqID, "attrs": reqAttrs})}); err != nil {
 		return err
 	}
 	h.plan(pid, in)
 	return nil
-}
-
-func outsideNames(attrs map[string]any) []string {
-	var out []string
-	items, _ := attrs["items"].([]any)
-	for _, it := range items {
-		if m, ok := it.(map[string]any); ok && m["outside"] == true {
-			name, _ := m["name"].(string)
-			if name == "" {
-				name, _ = m["block"].(string)
-			}
-			out = append(out, name)
-		}
-	}
-	return out
 }
 
 // rollbackPlan says what rolling a block back involves (spec 8).
@@ -497,7 +525,7 @@ func (h handlers) rollback(w http.ResponseWriter, r *http.Request) {
 			api.WriteError(w, status(err), err)
 			return
 		}
-		reqID, err := h.requestFull(r.Context(), r.PathValue("pid"), p, build.RollbackRequest(plan, req.RollbackChoice), []string{id}, nil, true)
+		reqID, err := h.requestFull(r.Context(), r.PathValue("pid"), p, build.RollbackRequest(plan, req.RollbackChoice), []string{id}, nil, true, false, nil)
 		if err != nil {
 			api.WriteError(w, status(err), err)
 			return
@@ -513,55 +541,13 @@ func (h handlers) rollback(w http.ResponseWriter, r *http.Request) {
 	api.WriteJSON(w, http.StatusOK, res)
 }
 
-// batches are the blocks built from the same words (spec 13.1, 同批次線).
-func (h handlers) batches(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	unit := r.URL.Query().Get("unit")
-	if unit != build.UnitMessage {
-		unit = build.UnitRequest
-	}
-	out, err := build.Batches(r.Context(), p.Engine, unit)
-	if err != nil {
-		api.WriteError(w, status(err), err)
-		return
-	}
-	if out == nil {
-		out = []build.Batch{}
-	}
-	api.WriteJSON(w, http.StatusOK, out)
-}
-
-// conformance is the user marking a feature as not (or again) conforming to the working document.
-func (h handlers) conformance(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Reason string `json:"reason"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		api.WriteError(w, http.StatusBadRequest, errors.New("reason is required (empty: conforms)"))
-		return
-	}
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	if err := build.MarkConformance(r.Context(), p.Engine, events.ActorUser, r.PathValue("id"), req.Reason); err != nil {
-		api.WriteError(w, status(err), err)
-		return
-	}
-	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
 // needsBuild reports whether approving a ChangeSet starts a construction (it changes blocks).
 func (h handlers) needsBuild(p build.Project, csID string) bool {
 	d, ok := p.Engine.Projection().Detail(csID)
 	if !ok {
 		return false
 	}
-	items, _ := d.Node.Attrs["items"].([]any)
-	return len(items) > 0
+	return build.NeedsBuild(&d.Node)
 }
 
 // openOfKind counts a ChangeSet's open questions of one kind.
@@ -583,56 +569,6 @@ func openOfKind(p build.Project, csID, kind string) (int, int) {
 	return total, open
 }
 
-// minorReasons are the planner's reasons for not asking about the changes
-// outside the block; nil unless every such change has one.
-func minorReasons(attrs map[string]any) []string {
-	var out []string
-	items, _ := attrs["items"].([]any)
-	for _, it := range items {
-		m, ok := it.(map[string]any)
-		if !ok || m["outside"] != true {
-			continue
-		}
-		reason, _ := m["minor"].(string)
-		if reason == "" {
-			return nil
-		}
-		out = append(out, reason)
-	}
-	return out
-}
-
-// createdDashed are the blocks an approved ChangeSet created that do not exist yet.
-func createdDashed(p build.Project, csID string) []string {
-	d, ok := p.Engine.Projection().Detail(csID)
-	if !ok {
-		return nil
-	}
-	var out []string
-	created, _ := d.Node.Attrs["createdBlocks"].([]any)
-	for _, c := range created {
-		id, _ := c.(string)
-		if b, ok := p.Engine.Projection().Detail(id); ok && b.Node.Attrs["status"] == graph.StatusPlanned {
-			out = append(out, id)
-		}
-	}
-	return out
-}
-
-func blockNames(p build.Project, blocks []string) []string {
-	out := make([]string, 0, len(blocks))
-	for _, id := range blocks {
-		name := id
-		if b, ok := p.Engine.Projection().Detail(id); ok {
-			if n, _ := b.Node.Attrs["name"].(string); n != "" {
-				name = "「" + n + "」"
-			}
-		}
-		out = append(out, name)
-	}
-	return out
-}
-
 func (h handlers) build(pid, csID string) {
 	go func() {
 		p, err := h.d.Project(h.d.Background, pid)
@@ -640,7 +576,7 @@ func (h handlers) build(pid, csID string) {
 			log.Printf("build: %v", err)
 			return
 		}
-		if err := h.d.Runner.Build(h.d.Background, p, csID); err != nil {
+		if err := h.d.Runner.Build(withTail(h.d.Background, p, csID, stageBuild), p, csID); err != nil {
 			log.Printf("build %s: %v", csID, err)
 		}
 		h.afterBuild(h.d.Background, p, csID)
@@ -656,7 +592,7 @@ func (h handlers) approve(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusConflict, errors.New(errNoProjectDoc))
 		return
 	}
-	needsBuild, err := build.Approve(r.Context(), p.Engine, r.PathValue("id"))
+	needsBuild, err := build.Approve(r.Context(), p, r.PathValue("id"))
 	if err != nil {
 		api.WriteError(w, status(err), err)
 		return
@@ -734,11 +670,15 @@ func (h handlers) replan(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusNotFound, errors.New("unknown ChangeSet"))
 		return
 	}
+	if d.Node.Attrs["status"] != policy.StatusWaiting {
+		api.WriteError(w, http.StatusConflict, errors.New("這個提案不在等你回答（可能已經依回答重新規劃了）"))
+		return
+	}
 	if _, open := build.Answers(p.Engine, csID); open > 0 {
 		api.WriteError(w, http.StatusConflict, errors.New("還有問題沒有回答"))
 		return
 	}
-	if err := h.replanWith(r.Context(), r.PathValue("pid"), p, csID, nil, false); err != nil {
+	if err := h.replanWith(r.Context(), r.PathValue("pid"), p, csID, nil); err != nil {
 		api.WriteError(w, status(err), err)
 		return
 	}
@@ -757,36 +697,13 @@ func (h handlers) answer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// A removal question acts on the answer: keep, move the shared parts, or ask the AI.
-	if d, found := p.Engine.Projection().Detail(r.PathValue("id")); found && d.Node.Attrs["kind"] == "removal" {
-		text, err := build.AnswerRemoval(r.Context(), p, r.PathValue("id"), req.Answer)
-		if err != nil {
-			api.WriteError(w, status(err), err)
-			return
-		}
-		out := map[string]any{"ok": true}
-		if text != "" {
-			id, err := h.request(r.Context(), r.PathValue("pid"), p, text)
-			if err != nil {
-				api.WriteError(w, status(err), err)
-				return
-			}
-			out["request"] = id
-		}
-		api.WriteJSON(w, http.StatusOK, out)
-		return
-	}
 	q, found := p.Engine.Projection().Detail(r.PathValue("id"))
 	if err := build.Answer(r.Context(), p.Engine, r.PathValue("id"), req.Answer); err != nil {
 		api.WriteError(w, status(err), err)
 		return
 	}
 	if found && q.Node.Attrs["status"] == "open" {
-		if err := h.buildAnswer(r.Context(), r.PathValue("pid"), p, q.Node.Attrs, req.Answer); err != nil {
-			api.WriteError(w, status(err), err)
-			return
-		}
-		if err := h.docAnswer(r.Context(), r.PathValue("pid"), p, q.Node.Attrs, req.Answer); err != nil {
+		if err := h.afterAnswer(r.Context(), r.PathValue("pid"), p, q.Node.Attrs, req.Answer); err != nil {
 			api.WriteError(w, status(err), err)
 			return
 		}
@@ -794,26 +711,29 @@ func (h handlers) answer(w http.ResponseWriter, r *http.Request) {
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// afterAnswer acts on an answer, the user's or the AI's in 暢通 mode.
+func (h handlers) afterAnswer(ctx context.Context, pid string, p build.Project, q map[string]any, answer string) error {
+	if err := h.buildAnswer(ctx, pid, p, q, answer); err != nil {
+		return err
+	}
+	if err := h.docAnswer(ctx, pid, p, q, answer); err != nil {
+		return err
+	}
+	return h.answeredAll(ctx, pid, p, q)
+}
+
 // buildAnswer acts on the answer to a question about 施工 beyond the block,
 // and learns from it (D9).
 func (h handlers) buildAnswer(ctx context.Context, pid string, p build.Project, q map[string]any, answer string) error {
 	csID, _ := q["changeSet"].(string)
 	switch q["kind"] {
-	case kindBuildOutside:
-		wentOn := answer == answerGoOn
-		if err := build.LearnFrom(ctx, p.Engine, build.SituationBuildOutside, wentOn); err != nil {
+	case kindAnalyze:
+		go1 := answer == answerAnalyze
+		if err := build.LearnFrom(ctx, p.Engine, build.SituationAnalyze, go1); err != nil {
 			return err
 		}
-		switch answer {
-		case answerGoOn:
-			h.approveAndBuild(ctx, pid, p, csID)
-		case answerThisOnly:
-			return h.replanWith(ctx, pid, p, csID, []plan.Answer{{Question: "這次施工的範圍", Answer: narrowAnswer}}, true)
-		case answerCancel:
-			return build.Reject(ctx, p.Engine, csID)
-		default:
-			// Your own words: plan again with them.
-			return h.replanWith(ctx, pid, p, csID, nil, false)
+		if go1 {
+			h.analyze(p)
 		}
 	case kindExternal:
 		var changes []build.ExternalChange
@@ -848,21 +768,6 @@ func (h handlers) buildAnswer(ctx context.Context, pid string, p build.Project, 
 				h.build(pid, csID)
 			}
 		}
-	case kindBuildScope:
-		keep := answer != answerRemove
-		if err := build.LearnFrom(ctx, p.Engine, build.SituationBuildMajor, keep && answer == answerKeep); err != nil {
-			return err
-		}
-		if !keep {
-			blocks, _ := q["blocks"].([]any)
-			var ids []string
-			for _, b := range blocks {
-				if id, ok := b.(string); ok {
-					ids = append(ids, id)
-				}
-			}
-			return build.RemoveDashed(ctx, p.Engine, ids)
-		}
 	}
 	return nil
 }
@@ -879,15 +784,33 @@ func (h handlers) requestIn(ctx context.Context, pid string, p build.Project, te
 
 // requestWith is a request with pictures; they are kept as objects.
 func (h handlers) requestWith(ctx context.Context, pid string, p build.Project, text string, scope []string, images []llm.Image) (string, error) {
-	return h.requestFull(ctx, pid, p, text, scope, images, false)
+	return h.requestFull(ctx, pid, p, text, scope, images, false, false, nil)
 }
 
-// requestFull also marks a "施工" request (buildNow approves its clean proposal).
-func (h handlers) requestFull(ctx context.Context, pid string, p build.Project, text string, scope []string, images []llm.Image, buildIt bool) (string, error) {
+// requestFull also marks a "施工" request (buildNow approves its clean
+// proposal) or a queued one (it waits for approval), and where it starts
+// (spec 28: code you marked, or a verification that did not pass).
+func (h handlers) requestFull(ctx context.Context, pid string, p build.Project, text string, scope []string, images []llm.Image, buildIt, queue bool, start *requestStart) (string, error) {
+	return h.requestSeeded(ctx, pid, p, text, scope, tig.SetInput{}, images, buildIt, queue, start)
+}
+
+// requestSeeded is a request starting from what you pointed at.
+func (h handlers) requestSeeded(ctx context.Context, pid string, p build.Project, text string, scope []string, seeds tig.SetInput, images []llm.Image, buildIt, queue bool, start *requestStart) (string, error) {
 	id := ids.New()
-	attrs := map[string]any{"name": text, "text": text, "status": "planning"}
+	attrs := map[string]any{"name": text, "text": text, "status": "planning", "planningSince": now()}
+	in := plan.Input{RequestID: id, Text: text, Scope: scope, Seeds: seeds}
+	if len(seeds.Sentences)+len(seeds.Commits)+len(seeds.Files) > 0 {
+		attrs["seeds"] = seeds
+	}
+	if start != nil {
+		attrs["anchor"], attrs["start"] = start.Anchor, start.Text
+		in.Start = start.Text
+	}
 	if buildIt {
 		attrs["build"] = true
+	}
+	if queue {
+		attrs["queue"] = true
 	}
 	if len(scope) > 0 {
 		attrs["scope"] = scope
@@ -909,7 +832,8 @@ func (h handlers) requestFull(ctx context.Context, pid string, p build.Project, 
 	}); err != nil {
 		return "", err
 	}
-	h.plan(pid, plan.Input{RequestID: id, Text: text, Scope: scope, Images: images})
+	in.Images = images
+	h.plan(pid, in)
 	return id, nil
 }
 
@@ -932,7 +856,7 @@ func (h handlers) flow(w http.ResponseWriter, r *http.Request) {
 	key := map[string]string{"Request": "requests", "ChangeSet": "changeSets", "Question": "questions"}
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
 		for _, n := range g.Nodes() {
-			if k, ok := key[n.Type]; ok {
+			if k, ok := key[n.Type]; ok && n.Attrs["removed"] != true {
 				// A copy: the projection updates attrs in place after the lock is released.
 				out[k] = append(out[k], flowNode{ID: n.ID, Type: n.Type, Attrs: maps.Clone(n.Attrs), Revision: n.Revision, Actor: n.Actor, Provisional: n.Provisional})
 			}
@@ -944,7 +868,65 @@ func (h handlers) flow(w http.ResponseWriter, r *http.Request) {
 			out[k] = out[k][:100]
 		}
 	}
-	api.WriteJSON(w, http.StatusOK, out)
+	// Git is only where a confirmed construction can be exported to.
+	// tails: the items listed with an interaction with the AI to read (spec 23).
+	listed := map[string]bool{}
+	for _, k := range []string{"requests", "changeSets"} {
+		for _, n := range out[k] {
+			listed[n.ID] = true
+		}
+	}
+	withAI := []string{}
+	for _, s := range tailed(r.Context(), p) {
+		if listed[s] {
+			withAI = append(withAI, s)
+		}
+	}
+	api.WriteJSON(w, http.StatusOK, map[string]any{"requests": out["requests"], "changeSets": out["changeSets"], "questions": out["questions"], "git": build.IsGitRepo(r.Context(), p.Root),
+		"tails": withAI})
+}
+
+// commit exports a confirmed construction to Git as one commit: only the
+// files it changed, with its goal as the message.
+func (h handlers) commit(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	d, found := p.Engine.Projection().Detail(r.PathValue("id"))
+	if !found || d.Node.Type != "ChangeSet" {
+		api.WriteError(w, http.StatusNotFound, errors.New("unknown ChangeSet"))
+		return
+	}
+	a := d.Node.Attrs
+	if a["status"] != policy.StatusConfirmed {
+		api.WriteError(w, http.StatusConflict, errors.New("只有確認過的施工可以輸出成 commit"))
+		return
+	}
+	if c, _ := a["commit"].(string); c != "" {
+		api.WriteError(w, http.StatusConflict, fmt.Errorf("已經輸出過（%s）", c[:min(7, len(c))]))
+		return
+	}
+	result, _ := a["result"].(map[string]any)
+	var files []string
+	if list, ok := result["changedFiles"].([]any); ok {
+		for _, f := range list {
+			if s, ok := f.(string); ok {
+				files = append(files, s)
+			}
+		}
+	}
+	goal, _ := a["goal"].(string)
+	hash, err := build.Commit(r.Context(), p.Root, files, goal)
+	if err != nil {
+		api.WriteError(w, http.StatusConflict, err)
+		return
+	}
+	if _, err := p.Engine.Execute(r.Context(), events.ActorUser, []engine.Command{command(engine.UpdateNode, d.Node.Revision, map[string]any{"id": d.Node.ID, "attrs": map[string]any{"commit": hash}})}); err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, map[string]string{"commit": hash})
 }
 
 func (h handlers) memory(w http.ResponseWriter, r *http.Request) {
@@ -965,16 +947,14 @@ var memoryLinks = map[string]string{"Note": "about", "Decision": "", "Constraint
 // addMemory records a memory the user states: it is long-term right away.
 func (h handlers) addMemory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Type   string   `json:"type"`
-		Text   string   `json:"text"`
-		Blocks []string `json:"blocks"`
+		Type string `json:"type"`
+		Text string `json:"text"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Text == "" {
 		api.WriteError(w, http.StatusBadRequest, errors.New("type and text are required"))
 		return
 	}
-	link, known := memoryLinks[req.Type]
-	if !known {
+	if _, known := memoryLinks[req.Type]; !known {
 		api.WriteError(w, http.StatusBadRequest, errors.New("type must be Note, Decision, Constraint or FutureDirection"))
 		return
 	}
@@ -984,13 +964,6 @@ func (h handlers) addMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	id := ids.New()
 	cmds := []engine.Command{command(engine.CreateNode, 0, map[string]any{"id": id, "type": req.Type, "attrs": map[string]any{"text": req.Text, "name": req.Text}})}
-	for _, b := range req.Blocks {
-		if link == "" { // decided_by points from the block to the decision
-			cmds = append(cmds, command(engine.CreateEdge, 0, map[string]any{"type": "decided_by", "from": b, "to": id}))
-		} else {
-			cmds = append(cmds, command(engine.CreateEdge, 0, map[string]any{"type": link, "from": id, "to": b}))
-		}
-	}
 	if _, err := p.Engine.Execute(r.Context(), events.ActorUser, cmds); err != nil {
 		api.WriteError(w, status(err), err)
 		return
@@ -1052,42 +1025,6 @@ func (h handlers) actions(w http.ResponseWriter, r *http.Request) {
 	api.WriteJSON(w, http.StatusOK, out)
 }
 
-// adopt gives code that no block owns provisional blocks (spec 9).
-func (h handlers) adopt(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	n, err := build.Adopt(r.Context(), p)
-	if err != nil {
-		api.WriteError(w, status(err), err)
-		return
-	}
-	api.WriteJSON(w, http.StatusOK, map[string]int{"adopted": n})
-}
-
-// resolve applies the user's choice for a drift finding on a block.
-func (h handlers) resolve(w http.ResponseWriter, r *http.Request) {
-	var res build.Resolution
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&res); err != nil {
-		api.WriteError(w, http.StatusBadRequest, err)
-		return
-	}
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	if err := build.Resolve(r.Context(), p, r.PathValue("id"), res); err != nil {
-		code := status(err)
-		if errors.Is(err, build.ErrResolution) {
-			code = http.StatusBadRequest
-		}
-		api.WriteError(w, code, err)
-		return
-	}
-	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
 // markView is one construction mark as a block shows it.
 type markView struct {
 	build.MarkRecord
@@ -1103,21 +1040,18 @@ func (h handlers) marks(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	root := r.PathValue("id")
-	within := map[string]bool{root: true}
+	within := map[string]bool{}
+	pic, _ := build.PictureOf(r.Context(), p)
+	if b, ok := pic.Block(r.PathValue("id")); ok {
+		for _, f := range b.Files {
+			within[f] = true
+		}
+	}
 	goals := map[string]string{}
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		parents := g.Parents()
 		for _, n := range g.Nodes() {
 			if n.Type == "ChangeSet" {
 				goals[n.ID], _ = n.Attrs["goal"].(string)
-			}
-			for cur, i := n.ID, 0; cur != "" && i < 64; i++ {
-				if cur == root {
-					within[n.ID] = true
-					break
-				}
-				cur = parents[cur]
 			}
 		}
 	})
@@ -1129,76 +1063,11 @@ func (h handlers) marks(w http.ResponseWriter, r *http.Request) {
 	out := []markView{}
 	for i := len(all) - 1; i >= 0 && len(out) < 500; i-- { // newest first
 		m := all[i]
-		for _, b := range m.Blocks {
-			if within[b] {
-				out = append(out, markView{MarkRecord: m, At: m.At.Local().Format("2006-01-02 15:04"), Goal: goals[m.ChangeSet]})
-				break
-			}
+		if within[m.Path()] {
+			out = append(out, markView{MarkRecord: m, At: m.At.Local().Format("2006-01-02 15:04"), Goal: goals[m.ChangeSet]})
 		}
 	}
 	api.WriteJSON(w, http.StatusOK, out)
-}
-
-// markAgain is the user marking an existing change with more blocks.
-func (h handlers) markAgain(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Blocks []string `json:"blocks"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Blocks) == 0 {
-		api.WriteError(w, http.StatusBadRequest, errors.New("blocks is required"))
-		return
-	}
-	seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
-	if err != nil {
-		api.WriteError(w, http.StatusBadRequest, err)
-		return
-	}
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	if err := build.AddMarkBlocks(r.Context(), p, seq, req.Blocks); err != nil {
-		api.WriteError(w, http.StatusBadRequest, err)
-		return
-	}
-	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// removal previews what removing a block would take from other features.
-func (h handlers) removal(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	shared, err := build.RemovalCheck(r.Context(), p, r.PathValue("id"))
-	if err != nil {
-		api.WriteError(w, http.StatusBadRequest, err)
-		return
-	}
-	api.WriteJSON(w, http.StatusOK, map[string]any{"shared": shared})
-}
-
-// remove removes a block, or asks first (a removal question) when changes in
-// it are contained by other features.
-func (h handlers) remove(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	if _, busy := h.d.Runner.Active(r.PathValue("pid")); busy {
-		api.WriteError(w, http.StatusConflict, errors.New("施工進行中，結束後再移除積木"))
-		return
-	}
-	q, shared, err := build.RequestRemoval(r.Context(), p, r.PathValue("id"))
-	if err != nil {
-		code := status(err)
-		if errors.Is(err, build.ErrResolution) {
-			code = http.StatusBadRequest
-		}
-		api.WriteError(w, code, err)
-		return
-	}
-	api.WriteJSON(w, http.StatusOK, map[string]any{"removed": q == "", "question": q, "shared": shared})
 }
 
 // storedObject returns a stored object as text (a mark's diff or output).
@@ -1224,11 +1093,22 @@ func (h handlers) storedObject(w http.ResponseWriter, r *http.Request) {
 // stop is the user stopping the builder mid-construction (the agent's hands
 // are the user's to stop at any time).
 func (h handlers) stop(w http.ResponseWriter, r *http.Request) {
-	if cs, busy := h.d.Runner.Active(r.PathValue("pid")); !busy || cs != r.PathValue("id") {
-		api.WriteError(w, http.StatusConflict, errors.New("這個提案沒有在施工"))
+	if !h.d.Runner.Building(r.PathValue("pid"), r.PathValue("id")) {
+		// Waiting its turn behind another: taken back at once (item 9).
+		if p, ok := h.project(w, r); ok {
+			if d, found := p.Engine.Projection().Detail(r.PathValue("id")); found && d.Node.Attrs["status"] == policy.StatusApproved {
+				if err := build.Withdraw(r.Context(), p.Engine, r.PathValue("id")); err != nil {
+					api.WriteError(w, status(err), err)
+					return
+				}
+				api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true, "withdrawn": true})
+				return
+			}
+			api.WriteError(w, http.StatusConflict, errors.New("這個提案沒有在施工"))
+		}
 		return
 	}
-	h.d.Runner.Stop(r.PathValue("pid"))
+	h.d.Runner.Stop(r.PathValue("pid"), r.PathValue("id"))
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1259,6 +1139,7 @@ func (h handlers) label(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	h.touchSetting(r.Context(), p, markBlocks(r.Context(), p, seq)...)
 	if err := build.LabelMark(r.Context(), p, seq, req.Label, req.Note); err != nil {
 		api.WriteError(w, http.StatusBadRequest, err)
 		return
@@ -1322,7 +1203,7 @@ func (h handlers) parameters(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	api.WriteJSON(w, http.StatusOK, build.Parameters(p, r.PathValue("id")))
+	api.WriteJSON(w, http.StatusOK, build.Parameters(r.Context(), p, r.PathValue("id")))
 }
 
 // addParameter is the user declaring a setting by pointing at its line.
@@ -1336,7 +1217,10 @@ func (h handlers) addParameter(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id, err := build.DeclareParameter(r.Context(), p, events.ActorUser, r.PathValue("id"), d)
+	id, err := build.DeclareParameter(r.Context(), p, events.ActorUser, d)
+	if err == nil {
+		h.touchSetting(r.Context(), p, r.PathValue("id"))
+	}
 	if err != nil {
 		api.WriteError(w, http.StatusBadRequest, err)
 		return
@@ -1362,6 +1246,9 @@ func (h handlers) setParameter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := build.SetParameter(r.Context(), p, r.PathValue("id"), req.Value)
+	if err == nil {
+		h.touchSetting(r.Context(), p, paramBlocks(r.Context(), p, r.PathValue("id"))...)
+	}
 	if err != nil {
 		code := status(err)
 		if errors.Is(err, build.ErrResolution) {
@@ -1384,20 +1271,6 @@ func (h handlers) removeParameter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// history is a block's change history as a graph: lanes and entries.
-func (h handlers) history(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	hist, err := build.BlockHistory(r.Context(), p, r.PathValue("id"))
-	if err != nil {
-		api.WriteError(w, http.StatusBadRequest, err)
-		return
-	}
-	api.WriteJSON(w, http.StatusOK, hist)
 }
 
 // imageIn is a picture sent by the user (base64).
@@ -1513,4 +1386,19 @@ func (h handlers) usage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	api.WriteJSON(w, http.StatusOK, u)
+}
+
+// confirmResult is the user confirming what a construction left.
+func (h handlers) confirmResult(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if err := build.Confirm(r.Context(), p.Engine, id); err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	h.learnPolicy(r.Context(), p, id, "result", true)
+	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

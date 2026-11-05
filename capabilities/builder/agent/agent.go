@@ -18,6 +18,7 @@ import (
 	"tealprint/internal/events"
 	"tealprint/internal/hands"
 	"tealprint/internal/llm"
+	"tealprint/internal/mcpsrc"
 )
 
 // Completer is the LLM Gateway.
@@ -48,20 +49,21 @@ func system() string {
 		shell = "Windows cmd.exe"
 	}
 	return `你是 TealPrint 的施工者：在使用者批准的範圍內修改專案的程式碼。
-TealPrint 是 AI 工程 harness：積木圖記錄每個功能與它對應的程式碼，你的每個動作都會被記錄，結果由使用者確認。
+TealPrint 是 AI 工程 harness：tig 把文檔的文句和程式碼綁在一起，你的每個動作都會被記錄，結果由使用者確認。
 
 工作方式：
-- 先了解再動手：用 get_task_context、list_files、read_file、search 看清楚相關程式碼與慣例。
+- 先讀任務裡「這次施工的集合」列的檔案，了解相關程式碼與慣例；不用通讀專案。集合不夠時再用 relation_set、search、list_files 往外找。
 - 只做任務要求的事；修改要符合周圍程式碼的寫法與命名。
 - 修改既有檔案用 edit_file（先 read_file 確認原文）；新檔案用 write_file。
-- 鐵則：每個實際改動（新增、修改、刪除檔案，安裝或卸載套件，產生程式碼等）都要用 blocks 標記屬於哪些積木，積木才看得到實際做了什麼。同一個改動被幾個功能包含（例如共用的設定、共用的套件），就把那些積木都標上：之後移除其中一個積木時，TealPrint 會知道這部分仍被其他功能使用。不確定屬於哪個積木時，用最接近的積木並在 finish 說明，或用 raise_blueprint_gap 提出。
 - 你的每個指令都要先經過 TealPrint 的允許：會改 Git 歷史、碰專案以外或 TealPrint 自己的資料、讀密鑰的指令一律不允許；安裝套件、連網路、不認得的指令要使用者同意（會等使用者回答）。被拒絕時換別的做法，做不到就用 raise_decision_required 說明。
-- 發現顏色、物理屬性、數值、開關等使用者會想調整的設定時，用 declare_parameter 宣告，使用者就能在積木的參數頁直接改。
+- 發現顏色、物理屬性、數值、開關等使用者會想調整的設定時，用 declare_parameter 宣告，使用者就能直接改。
 - 用 run_command 建置與執行測試，確認改動能用（指令在 ` + shell + ` 執行，工作目錄是專案根目錄）。
-- 需求有歧義、有好幾種合理做法時，不要自己猜：用 ask_user 以選項問使用者並等回答；需要積木圖上沒有的東西時用 raise_blueprint_gap 提出。
+- 需求有歧義、有好幾種合理做法時，不要自己猜：用 ask_user 以選項問使用者並等回答；需要文檔沒寫到的東西時用 raise_blueprint_gap 提出。
+- 不熟的套件、API 或錯誤訊息，用 web_search 找、web_fetch 讀文件（會連網路，使用者可能要先同意）。要讀很多檔案才能回答的問題，用 task 派子代理去查，只拿回結論，保持你的上下文精簡。
 - 使用者可能在你施工時插話（訊息開頭是【使用者在施工中說】），以使用者說的為準。
 - 不要為了讓測試通過而刪改測試，除非測試本身和這次的完成條件矛盾（這時要提出 decision）。
-- 完成時呼叫 finish，用繁體中文說明做了什麼、怎麼驗證的、還有什麼沒做。`
+- 完成時呼叫 finish，用繁體中文說明做了什麼、怎麼驗證的、還有什麼沒做。
+- 說明或提問時提到工作文檔裡的內容，用「」照原文引用那幾個字或那一節的標題，使用者可以點過去看文檔那裡。`
 }
 
 // Build implements build.Builder.
@@ -80,13 +82,13 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 	if shell == nil {
 		shell = defaultShell
 	}
-	ws := &workspace{root: job.Root, shell: shell, blocks: job.Blocks, on: on, unmarked: map[string]string{}, marked: map[string]string{},
-		permit: job.Permit, env: job.Env, declare: job.Declare, conform: job.Conform}
+	ws := &workspace{root: job.Root, shell: shell, on: on, marked: map[string]string{},
+		permit: job.Permit, writes: job.Writes, env: job.Env, declare: job.Declare, bind: job.Bind}
 	if ws.env == nil {
 		ws.env = hands.Env()
 	}
 
-	tools := append([]llm.Tool(nil), localTools...)
+	tools := append(append([]llm.Tool(nil), localTools...), webTools...)
 	harness := map[string]bool{}
 	if job.MCPURL != "" {
 		session, err := connect(ctx, job)
@@ -110,8 +112,15 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 		}
 		ws.harness = session
 	}
+	// The project's MCP sources (U8): their tools, for reference.
+	sources := mcpsrc.Connect(ctx, job.Root, job.Sources, false)
+	defer sources.Close()
+	tools = append(tools, sources.Tools()...)
+	for _, f := range sources.Failed {
+		on(build.Action{Kind: "error", Tool: "mcp", Summary: "MCP 來源連不上：" + f, Detail: f})
+	}
 
-	msgs := []llm.Message{{Role: "user", Text: job.Prompt + blockList(job.Blocks)}}
+	msgs := []llm.Message{{Role: "user", Text: job.Prompt}}
 	// absorb puts what the user said during the work into the user turn about
 	// to be sent (never into one already sent: history stays as it was).
 	absorb := func() bool {
@@ -137,6 +146,10 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 		}
 		return true
 	}
+	var talk llm.Completer = b.LLM
+	if job.Converse != nil {
+		talk = job.Converse(b.LLM) // on the conversation of what is being built
+	}
 	for turn := 0; turn < maxTurns; turn++ {
 		absorb()
 		effort, model := "high", "" // coding is intelligence-sensitive
@@ -148,7 +161,7 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 				model = m
 			}
 		}
-		resp, err := b.LLM.Complete(ctx, llm.Request{
+		resp, err := talk.Complete(ctx, llm.Request{
 			Task: llm.TaskBuild, System: system(), Messages: msgs, Tools: tools,
 			MaxTokens: maxTokens, Effort: effort, Model: model,
 		})
@@ -156,7 +169,7 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 			return build.Outcome{}, err
 		}
 		u := resp.Usage
-		on(build.Action{Kind: "usage", Usage: &u, Model: resp.Model})
+		on(build.Action{Kind: "usage", Usage: &u, Model: resp.Model, Billing: resp.Billing})
 		if t := strings.TrimSpace(resp.Text); t != "" {
 			on(build.Action{Kind: "text", Summary: t, Detail: t})
 		}
@@ -183,9 +196,6 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 				err    error
 			)
 			switch {
-			case call.Name == "finish" && len(ws.unmarked) > 0:
-				// The iron rule: nothing is left unmarked.
-				err = fmt.Errorf("還有沒標記積木的變更：%s；請用 mark 標記後再結束", strings.Join(sortedKeys(ws.unmarked), "、"))
 			case call.Name == "finish":
 				var in struct {
 					Summary string `json:"summary"`
@@ -194,10 +204,24 @@ func (b *Builder) Build(ctx context.Context, job build.Job, on func(build.Action
 				summary, finished, out = in.Summary, true, "已結束"
 			case call.Name == "ask_user":
 				out, err = askUser(ctx, job, call.Input)
+			case call.Name == "web_fetch":
+				out, err = ws.webFetch(ctx, call.Input)
+			case call.Name == "web_search":
+				out, err = ws.webSearch(ctx, call.Input)
+			case call.Name == "task":
+				out, err = b.task(ctx, ws, call.Input, on)
 			case call.Name == "read_file" && ws.isImage(call.Input):
 				out, images, err = ws.readImage(call.Input)
 			case harness[call.Name]:
 				out, err = ws.callHarness(ctx, call)
+			case sources.Has(call.Name):
+				// Another server's tool: the hands rules decide, as they do for Claude Code's.
+				if p := ws.allow(ctx, call.Name+" "+describe(call)); !p.OK {
+					err = fmt.Errorf("TealPrint 不允許：%s", p.Reason)
+					break
+				}
+				out, err = sources.Call(ctx, call)
+				out = clip(out)
 			default:
 				out, err = ws.run(ctx, call.Name, call.Input)
 			}
@@ -265,31 +289,6 @@ func (w *workspace) callHarness(ctx context.Context, call llm.ToolCall) (string,
 		return "", fmt.Errorf("%s", text)
 	}
 	return text, nil
-}
-
-// blockList tells the agent which blocks it can mark changes with.
-func blockList(blocks []build.BlockRef) string {
-	if len(blocks) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("\n\n## 可以標記的積木（blocks 填 id）\n")
-	for _, r := range blocks {
-		scope := ""
-		if r.InScope {
-			scope = "【這次的範圍】"
-		}
-		name := r.Name
-		if r.Area != "" {
-			name = r.Area + " › " + r.Name
-		}
-		fmt.Fprintf(&b, "- %s %s%s", r.ID, scope, name)
-		if len(r.Paths) > 0 {
-			fmt.Fprintf(&b, "（%s）", strings.Join(r.Paths, "、"))
-		}
-		b.WriteString("\n")
-	}
-	return b.String()
 }
 
 // askUser is the ask_user tool: a question with options; it waits for the answer.

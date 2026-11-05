@@ -9,23 +9,118 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/h94u041/tig"
 	"tealprint/internal/store"
 )
 
-// Snapshot is the working tree before a construction: HEAD plus the content of
-// every file that already differed from HEAD (spec 7, v1 construction). Files
-// clean at snapshot time can be restored from HEAD.
+// Snapshots (spec 7, 8; R8) are tig's (internal/tig): content-addressed
+// objects, one tree object per folder, a chain of snapshot records taken at
+// key moments. Git is not needed; a Git project can export a confirmed
+// construction as a commit.
+//
+// Snapshots from before (Head, Saved, Sizes: HEAD plus the files that already
+// differed from it) still load, and are compared and restored through Git.
+
 type Snapshot struct {
-	Head  string            `json:"head"`
-	Saved map[string]string `json:"saved"` // path -> object hash; "" means the file did not exist
-	// Sizes of tracked files that were clean, so a restore can pick the exact
-	// bytes when Git converts line endings on checkout (core.autocrlf).
-	Sizes map[string]int64 `json:"sizes"`
+	// Tree is the root tree object; ID the tig snapshot record, when there is one.
+	Tree string `json:"tree,omitempty"`
+	ID   string `json:"id,omitempty"`
+
+	// The earlier Git-based snapshot.
+	Head  string            `json:"head,omitempty"`
+	Saved map[string]string `json:"saved,omitempty"` // path -> object hash; "" means the file did not exist
+	Sizes map[string]int64  `json:"sizes,omitempty"`
 }
+
+// ProjectFiles lists the project's files (tig.Files).
+func ProjectFiles(ctx context.Context, root string, skip []string) ([]string, error) {
+	return tig.Files(ctx, root, skip)
+}
+
+func isGitRepo(ctx context.Context, root string) bool {
+	out, err := git(ctx, root, "rev-parse", "--is-inside-work-tree")
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// IsGitRepo reports whether the project folder is in a Git repository.
+func IsGitRepo(ctx context.Context, root string) bool { return isGitRepo(ctx, root) }
+
+// TakeSnapshot records the project's files as they are now (a manual scan).
+func TakeSnapshot(ctx context.Context, p Project) (Snapshot, error) {
+	return Snap(ctx, p, tig.ReasonScan, "")
+}
+
+// Snap records the project as it is now in tig, for a reason (a key moment).
+func Snap(ctx context.Context, p Project, reason, actor string) (Snapshot, error) {
+	s, _, err := p.Tig().Take(ctx, reason, actor)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Tree: s.Tree, ID: s.ID}, nil
+}
+
+// Changed lists the files that differ from the snapshot.
+func Changed(ctx context.Context, p Project, snap Snapshot) ([]string, error) {
+	if snap.Tree == "" {
+		return gitChanged(ctx, p.Root, snap)
+	}
+	cs, err := p.Tig().Changed(ctx, snap.Tree)
+	return tig.Paths(cs), err
+}
+
+// Restore puts the given files back to how they were at the snapshot.
+func Restore(ctx context.Context, p Project, snap Snapshot, paths []string) error {
+	if snap.Tree == "" {
+		return gitRestore(ctx, p.Root, snap, p.Objects, paths)
+	}
+	return p.Tig().Restore(ctx, snap.Tree, paths)
+}
+
+// snapshotContent is a file's content at the snapshot, and whether it existed.
+func snapshotContent(ctx context.Context, p Project, snap Snapshot, rel string) ([]byte, bool) {
+	if snap.Tree == "" {
+		return gitContent(ctx, p.Root, snap, p.Objects, rel)
+	}
+	return p.Tig().Content(ctx, snap.Tree, rel)
+}
+
+// withFiles is the snapshot with the given files as they are now (gone ones
+// removed); every other file keeps its snapshot content.
+func withFiles(ctx context.Context, p Project, snap Snapshot, paths []string) (Snapshot, error) {
+	tree, err := p.Tig().With(ctx, snap.Tree, paths)
+	if err != nil {
+		return snap, err
+	}
+	return Snapshot{Tree: tree}, nil
+}
+
+// Commit exports files of a construction to Git as one commit: only those
+// files, whatever else is staged.
+func Commit(ctx context.Context, root string, paths []string, message string) (string, error) {
+	if !isGitRepo(ctx, root) {
+		return "", errors.New("這個專案資料夾不是 Git repo")
+	}
+	if len(paths) == 0 {
+		return "", errors.New("這次施工沒有改到檔案")
+	}
+	args := append([]string{"add", "-A", "--"}, paths...)
+	if _, err := git(ctx, root, args...); err != nil {
+		return "", err
+	}
+	args = append([]string{"commit", "-m", message, "--"}, paths...)
+	if _, err := git(ctx, root, args...); err != nil {
+		return "", err
+	}
+	out, err := git(ctx, root, "rev-parse", "HEAD")
+	return strings.TrimSpace(string(out)), err
+}
+
+// ---- The earlier Git-based snapshot (still loaded, never taken) ----
 
 func git(ctx context.Context, root string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
@@ -63,48 +158,6 @@ func dirtyPaths(ctx context.Context, root string) ([]string, error) {
 	return paths, nil
 }
 
-// TakeSnapshot records the working tree. The project must be a Git repo.
-func TakeSnapshot(ctx context.Context, root string, objects store.Objects) (Snapshot, error) {
-	if out, err := git(ctx, root, "rev-parse", "--is-inside-work-tree"); err != nil || strings.TrimSpace(string(out)) != "true" {
-		return Snapshot{}, errors.New("施工需要 Git：這個專案資料夾不是 Git repo（請先執行 git init）")
-	}
-	snap := Snapshot{Saved: map[string]string{}, Sizes: map[string]int64{}}
-	if out, err := git(ctx, root, "rev-parse", "HEAD"); err == nil {
-		snap.Head = strings.TrimSpace(string(out))
-	}
-	paths, err := dirtyPaths(ctx, root)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if out, err := git(ctx, root, "ls-files", "-z"); err == nil {
-		for _, p := range bytes.Split(out, []byte{0}) {
-			if len(p) == 0 {
-				continue
-			}
-			if st, err := os.Stat(filepath.Join(root, filepath.FromSlash(string(p)))); err == nil {
-				snap.Sizes[string(p)] = st.Size()
-			}
-		}
-	}
-	for _, p := range paths {
-		delete(snap.Sizes, p)
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(p)))
-		if errors.Is(err, os.ErrNotExist) {
-			snap.Saved[p] = ""
-			continue
-		}
-		if err != nil {
-			return Snapshot{}, err
-		}
-		h, err := objects.PutObject(ctx, data)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		snap.Saved[p] = h
-	}
-	return snap, nil
-}
-
 func contentHash(root, p string) (string, bool) {
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(p)))
 	if err != nil {
@@ -114,8 +167,9 @@ func contentHash(root, p string) (string, bool) {
 	return hex.EncodeToString(sum[:]), true
 }
 
-// Changed lists the files that differ from the snapshot.
-func Changed(ctx context.Context, root string, snap Snapshot) ([]string, error) {
+// gitChanged lists the files that differ from a Git-based snapshot, also
+// when HEAD moved since (the user committed in between).
+func gitChanged(ctx context.Context, root string, snap Snapshot) ([]string, error) {
 	now, err := dirtyPaths(ctx, root)
 	if err != nil {
 		return nil, err
@@ -128,6 +182,7 @@ func Changed(ctx context.Context, root string, snap Snapshot) ([]string, error) 
 		candidates[p] = true
 	}
 	var changed []string
+	seen := map[string]bool{}
 	for p := range candidates {
 		saved, wasDirty := snap.Saved[p]
 		current, exists := contentHash(root, p)
@@ -136,14 +191,39 @@ func Changed(ctx context.Context, root string, snap Snapshot) ([]string, error) 
 			changed = append(changed, p) // clean before, dirty now
 		case saved == "" && exists, saved != "" && current != saved:
 			changed = append(changed, p)
+		default:
+			continue
+		}
+		seen[p] = true
+	}
+	head := ""
+	if out, err := git(ctx, root, "rev-parse", "HEAD"); err == nil {
+		head = strings.TrimSpace(string(out))
+	}
+	if snap.Head != "" && head != "" && head != snap.Head {
+		if out, err := git(ctx, root, "diff", "--name-only", "-z", snap.Head, head); err == nil {
+			for _, p := range bytes.Split(out, []byte{0}) {
+				rel := string(p)
+				if rel == "" || seen[rel] {
+					continue
+				}
+				if _, wasDirty := snap.Saved[rel]; wasDirty {
+					continue // compared with its saved content already
+				}
+				before, existed := gitContent(ctx, root, snap, nil, rel)
+				after, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+				if existed != (err == nil) || (existed && normalize(before) != normalize(after)) {
+					changed = append(changed, rel)
+					seen[rel] = true
+				}
+			}
 		}
 	}
 	sort.Strings(changed)
 	return changed, nil
 }
 
-// Restore puts the given files back to how they were at the snapshot.
-func Restore(ctx context.Context, root string, snap Snapshot, objects store.Objects, paths []string) error {
+func gitRestore(ctx context.Context, root string, snap Snapshot, objects store.Objects, paths []string) error {
 	for _, p := range paths {
 		full := filepath.Join(root, filepath.FromSlash(p))
 		if saved, wasDirty := snap.Saved[p]; wasDirty {
@@ -200,4 +280,22 @@ func restoreFromHead(ctx context.Context, root string, snap Snapshot, p, full st
 	}
 	_, err := git(ctx, root, "checkout", snap.Head, "--", p)
 	return err
+}
+
+func gitContent(ctx context.Context, root string, snap Snapshot, objects store.Objects, rel string) ([]byte, bool) {
+	if saved, wasDirty := snap.Saved[rel]; wasDirty {
+		if saved == "" || objects == nil {
+			return nil, saved != ""
+		}
+		data, err := objects.GetObject(ctx, saved)
+		return data, err == nil
+	}
+	if snap.Head == "" {
+		return nil, false
+	}
+	blob, err := git(ctx, root, "cat-file", "blob", snap.Head+":"+path.Clean(rel))
+	if err != nil {
+		return nil, false
+	}
+	return blob, true
 }

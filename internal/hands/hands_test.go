@@ -56,6 +56,8 @@ func TestDecide(t *testing.T) {
 		{`type ~\.ssh\id_rsa`, "", hands.Deny, hands.ClassOutside},
 		{"schtasks /create /tn x /tr y", "", hands.Deny, hands.ClassSystem},
 		{"rmdir /s /q .git", "", hands.Deny, hands.ClassGitWrite},
+		{"rmdir /s /q .tig", "", hands.Deny, hands.ClassGitWrite},
+		{"del .tig/WORKS", "", hands.Deny, hands.ClassGitWrite},
 		{`mklink /J door C:\elsewhere`, "", hands.Deny, hands.ClassSystem},
 		{"mklink /J door src", "", hands.Deny, hands.ClassSystem},
 		{"New-Item -ItemType Junction -Path door -Target src", "", hands.Deny, hands.ClassSystem},
@@ -104,6 +106,36 @@ func TestEnvHasNoSecrets(t *testing.T) {
 		}
 		if !found {
 			t.Error("PATH was removed")
+		}
+	}
+}
+
+func TestModes(t *testing.T) {
+	base := hands.Settings{Level: hands.Standard, Root: `C:\work\game`, Allowed: []string{"npm install left-pad"}}
+	with := func(mode string) hands.Settings { s := base; s.Mode = mode; return s }
+	cases := []struct {
+		mode, cmd, decision string
+	}{
+		// Read only: reading goes, anything that changes or builds does not, not even what was allowed before.
+		{hands.ModePlan, "git status", hands.Allow},
+		{hands.ModePlan, "go test ./...", hands.Deny},
+		{hands.ModePlan, "npm install left-pad", hands.Deny},
+		{hands.ModePlan, "curl https://example.com", hands.Deny},
+		// Accept edits: making, moving and copying files is not asked; the rest as by default.
+		{hands.ModeAcceptEdits, `mkdir src\ui`, hands.Allow},
+		{hands.ModeAcceptEdits, "copy a.txt b.txt", hands.Allow},
+		{hands.ModeDefault, `mkdir src\ui`, hands.Ask},
+		{hands.ModeAcceptEdits, "npm install react", hands.Ask},
+		// Bypass: nothing is asked, but the rules that are never relaxed hold.
+		{hands.ModeBypass, "npm install react", hands.Allow},
+		{hands.ModeBypass, "curl https://example.com", hands.Allow},
+		{hands.ModeBypass, "git push", hands.Deny},
+		{hands.ModeBypass, `type C:\Windows\system.ini`, hands.Deny},
+		{hands.ModeBypass, "echo %API_KEY%", hands.Deny},
+	}
+	for _, c := range cases {
+		if v := hands.Decide(c.cmd, with(c.mode)); v.Decision != c.decision {
+			t.Errorf("mode %q: %q = %+v, want %s", c.mode, c.cmd, v, c.decision)
 		}
 	}
 }

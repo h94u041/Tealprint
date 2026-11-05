@@ -56,7 +56,7 @@ func TestBuilderToolsAreProvisionalAndScoped(t *testing.T) {
 		Project: func(context.Context, string) (build.Project, error) {
 			return build.Project{ID: "p", Engine: en, Objects: st}, nil
 		},
-		Active: func(string) (string, bool) { return "cs", true },
+		Active: func(string, string) (string, bool) { return "cs", true },
 	})
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
@@ -76,8 +76,8 @@ func TestBuilderToolsAreProvisionalAndScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 8 {
-		t.Fatalf("tools = %d, want 8", len(tools.Tools))
+	if len(tools.Tools) != 9 {
+		t.Fatalf("tools = %d, want 9", len(tools.Tools))
 	}
 
 	call := func(name string, args map[string]any) string {
@@ -114,6 +114,38 @@ func TestBuilderToolsAreProvisionalAndScoped(t *testing.T) {
 	}
 	if note == nil || !note.Provisional {
 		t.Fatalf("note = %+v", note)
+	}
+
+	// A verification belongs to the construction going on; one the hands
+	// rules would never run is refused with the reason.
+	call("add_verification", map[string]any{"title": "打開遊戲", "kind": "service", "command": "npx vite --port 5173",
+		"open": "http://localhost:5173", "where": "瀏覽器裡的遊戲畫面",
+		"requires": []map[string]any{{"what": "專案的套件", "check": "npm ls vite", "install": "npm install"}}})
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "add_verification", Arguments: map[string]any{
+		"title": "推上去", "kind": "command", "command": "git push", "where": "x"}})
+	if err != nil || !res.IsError || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, "拒絕") {
+		t.Fatalf("a refused command: %+v %v", res, err)
+	}
+	var v *graph.Node
+	var verifies int
+	en.Projection().Read(func(g *graph.Graph, _ int64) {
+		for _, n := range g.Nodes() {
+			if n.Type == "Verification" {
+				n := *n
+				v = &n
+			}
+		}
+		for _, e := range g.Edges() {
+			if e.Type == "verifies" && e.To == "cs" {
+				verifies++
+			}
+		}
+	})
+	if v == nil || v.Attrs["changeSet"] != "cs" || v.Attrs["kind"] != "service" || v.Attrs["open"] != "http://localhost:5173" || verifies != 1 {
+		t.Fatalf("verification = %+v, verifies %d", v, verifies)
+	}
+	if req, _ := v.Attrs["requires"].([]any); len(req) != 1 || req[0].(map[string]any)["install"] != "npm install" {
+		t.Fatalf("requires = %v", v.Attrs["requires"])
 	}
 
 	// A token for another project cannot reach this endpoint.

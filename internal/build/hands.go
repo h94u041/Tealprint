@@ -35,35 +35,45 @@ const (
 // ErrStopped is a construction the user stopped.
 var ErrStopped = errors.New("使用者停止了施工")
 
-// Stop ends the construction running in a project. The builder's model calls
-// and commands are cancelled; the result can then be undone as usual.
-func (r *Runner) Stop(projectID string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cancel, ok := r.cancels[projectID]
-	if ok {
-		cancel(ErrStopped)
-	}
-	return ok
+// running is how to stop a construction that is running.
+type running struct {
+	project string
+	cancel  context.CancelCauseFunc
 }
 
-func (r *Runner) setCancel(projectID string, cancel context.CancelCauseFunc) {
+// Stop ends a construction running in a project (csID "": every one of the
+// project's). The builder's model calls and commands are cancelled; the
+// result can then be undone as usual.
+func (r *Runner) Stop(projectID, csID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stopped := false
+	for id, c := range r.cancels {
+		if c.project == projectID && (csID == "" || id == csID) {
+			c.cancel(ErrStopped)
+			stopped = true
+		}
+	}
+	return stopped
+}
+
+func (r *Runner) setCancel(projectID, csID string, cancel context.CancelCauseFunc) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cancels == nil {
-		r.cancels = map[string]context.CancelCauseFunc{}
+		r.cancels = map[string]running{}
 	}
 	if cancel == nil {
-		delete(r.cancels, projectID)
+		delete(r.cancels, csID)
 		return
 	}
-	r.cancels[projectID] = cancel
+	r.cancels[csID] = running{project: projectID, cancel: cancel}
 }
 
 // permit decides whether the builder may run a command, asking the user when
 // the project's rules say so. Every decision is recorded.
 func (r *Runner) permit(ctx context.Context, p Project, csID, line string) Permission {
-	v := hands.Decide(line, p.Hands)
+	v := hands.Decide(line, handsNow(p))
 	gate := func(decision, by, answer string) {
 		raw, _ := json.Marshal(map[string]any{"changeSet": csID, "command": line, "decision": decision, "class": v.Class, "reason": v.Reason, "by": by, "answer": answer})
 		p.Engine.Record(ctx, []events.Draft{{ID: ids.New(), Type: "HandGate", Stream: events.StreamAction, Actor: events.ActorTealPrint, Payload: raw}})
@@ -89,9 +99,14 @@ func (r *Runner) permit(ctx context.Context, p Project, csID, line string) Permi
 	}); err != nil {
 		return Permission{Class: v.Class, Reason: "無法詢問使用者：" + err.Error()}
 	}
-	r.progress(ctx, p, csID, "ask", 0.5, "等你決定要不要讓施工者執行：「"+line+"」")
+	by := "user"
+	if _, ok := DecideQuestion(ctx, p, PointCommand, qid); ok {
+		by = "ai" // 暢通: the AI decided in the user's place
+	} else {
+		r.progress(ctx, p, csID, "ask", 0.5, "等你決定要不要讓施工者執行：「"+line+"」")
+	}
 	answer := waitAnswer(ctx, p.Engine, qid)
-	gate(hands.Ask, "user", answer)
+	gate(hands.Ask, by, answer)
 	switch answer {
 	case CommandAllowOnce:
 		return Permission{OK: true, Class: v.Class, Reason: "你允許了這一次"}
@@ -101,7 +116,7 @@ func (r *Runner) permit(ctx context.Context, p Project, csID, line string) Permi
 		}
 		return Permission{OK: true, Class: v.Class, Reason: "你允許了，之後不再問"}
 	case CommandStop:
-		r.Stop(p.ID)
+		r.Stop(p.ID, csID)
 		return Permission{Class: v.Class, Reason: ErrStopped.Error()}
 	case "":
 		return Permission{Class: v.Class, Reason: "施工已停止，沒有得到回答"}
@@ -109,6 +124,24 @@ func (r *Runner) permit(ctx context.Context, p Project, csID, line string) Permi
 		return Permission{Class: v.Class, Reason: "使用者不允許這個指令，請換別的做法；做不到就用 raise_decision_required 說明"}
 	}
 	return Permission{Class: v.Class, Reason: "使用者不允許這個指令，並說：" + answer}
+}
+
+// handsNow are the project's rules with the permission mode as it is now:
+// the user can change it while the builder works (item 2).
+func handsNow(p Project) hands.Settings {
+	s := p.Hands
+	if p.Mode != nil {
+		s.Mode = p.Mode()
+	}
+	return s
+}
+
+// ReadOnly is why the builder may not change files now ("" it may).
+func ReadOnly(p Project) string {
+	if handsNow(p).Mode == hands.ModePlan {
+		return "唯讀規劃模式：現在只能讀，不能改檔案；請先說明打算怎麼改，等使用者換模式"
+	}
+	return ""
 }
 
 // waitAnswer waits until the user answers a question or ctx ends ("").

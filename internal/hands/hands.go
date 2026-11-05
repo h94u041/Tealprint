@@ -29,6 +29,20 @@ const (
 // Levels lists the levels for settings screens.
 var Levels = []string{Strict, Standard, Trusted}
 
+// Modes are how the user lets the agent work right now (item 2), as Claude
+// Code has them; they sit over the level and can change during construction.
+// The rules that are never relaxed (secrets, Git, the system, outside the
+// project) hold in every mode.
+const (
+	ModeDefault     = ""            // the level decides; what it does not allow is asked
+	ModeAcceptEdits = "acceptEdits" // editing files and making folders is not asked
+	ModePlan        = "plan"        // read only: no writing, no commands that change anything
+	ModeBypass      = "bypass"      // nothing is asked
+)
+
+// Modes lists the modes for settings screens.
+var Modes = []string{ModeDefault, ModeAcceptEdits, ModePlan, ModeBypass}
+
 // Classes of commands.
 const (
 	ClassRead      = "read"      // looks, changes nothing
@@ -52,6 +66,8 @@ type Verdict struct {
 // Settings are one project's rules.
 type Settings struct {
 	Level string
+	// Mode is the permission mode (Modes).
+	Mode string
 	// Allowed are commands the user said to stop asking about (exact text).
 	Allowed []string
 	// Root is the project folder; Home is TealPrint's data folder.
@@ -75,6 +91,7 @@ var (
 	nested     = re(`(\bpowershell(\.exe)?\b|\bpwsh\b|\bcmd(\.exe)?\s+/[ck]\b|\bbash\s+-c\b|\bsh\s+-c\b|\bwsl\b)`)
 	secretsRef = re(`(%[a-z_]*(token|key|secret|password)[a-z_]*%|\$env:[a-z_]*(token|key|secret|password)|\$\{?[a-z_]*(token|key|secret|password)|(^|[\s&|;])(env|printenv|set)\s*($|[&|;])|get-childitem\s+env:|\bgci\s+env:)`)
 	absPath    = re(`(^|[\s"'=(])([a-z]:[\\/][^\s"'|&;<>]*|\\\\[^\s"'|&;<>]+|~[\\/][^\s"'|&;<>]*|%[a-z]+%[^\s"'|&;<>]*|\$env:[a-z]+[^\s"'|&;<>]*|/(etc|usr|var|home|root|tmp)\b[^\s"'|&;<>]*)`)
+	fileCmd    = re(`^(mkdir|md|touch|mv|move|cp|copy|ren|rename|new-item|ni)\b`)
 	upPath     = regexp.MustCompile(`(^|[\s"'=(\\/])\.\.([\\/]|$|\s)`)
 )
 
@@ -92,7 +109,7 @@ func Decide(command string, s Settings) Verdict {
 		return v
 	}
 	for _, a := range s.Allowed {
-		if a == command {
+		if a == command && s.Mode != ModePlan {
 			return Verdict{Allow, ClassBuild, "你允許過這個指令"}
 		}
 	}
@@ -108,6 +125,12 @@ func Decide(command string, s Settings) Verdict {
 		if rank[v.Decision] > rank[worst.Decision] || (rank[v.Decision] == rank[worst.Decision] && worst.Class == ClassRead && v.Class != ClassRead) {
 			worst = v
 		}
+	}
+	switch {
+	case s.Mode == ModePlan && (worst.Decision != Allow || worst.Class != ClassRead):
+		return Verdict{Deny, worst.Class, "唯讀規劃模式：只能讀，不能執行會改變東西的指令（" + worst.Reason + "）"}
+	case s.Mode == ModeBypass && worst.Decision == Ask:
+		return Verdict{Allow, worst.Class, "全部允許模式：" + worst.Reason}
 	}
 	return worst
 }
@@ -134,6 +157,9 @@ func forbidden(command string, s Settings) (Verdict, bool) {
 	}
 	if strings.Contains(lower, ".git/") || strings.HasSuffix(lower, ".git") || strings.Contains(lower, " .git ") {
 		return Verdict{Deny, ClassGitWrite, "直接碰 .git 資料夾"}, true
+	}
+	if strings.Contains(lower, ".tig/") || strings.Contains(lower, ".tig\\") || strings.HasSuffix(lower, " .tig") || strings.Contains(lower, " .tig ") {
+		return Verdict{Deny, ClassGitWrite, "直接碰 .tig 資料夾；commit 由 TealPrint 寫"}, true
 	}
 	if outside(command, s.Root) {
 		return Verdict{Deny, ClassOutside, "指向專案資料夾以外的路徑"}, true
@@ -176,6 +202,8 @@ func decidePart(part string, s Settings) Verdict {
 			return Verdict{Allow, ClassPackage, "安裝或移除套件（信任等級允許）"}
 		}
 		return Verdict{Ask, ClassPackage, "安裝或移除套件"}
+	case s.Mode == ModeAcceptEdits && fileCmd.MatchString(part):
+		return Verdict{Allow, ClassBuild, "接受編輯模式：建立、搬移、複製檔案不問"}
 	case readCmd.MatchString(part) && !writes:
 		return Verdict{Allow, ClassRead, "只是讀取"}
 	case buildCmd.MatchString(part) || readCmd.MatchString(part):

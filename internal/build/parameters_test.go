@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"tealprint/internal/blocks"
 	"tealprint/internal/build"
 	"tealprint/internal/events"
 )
@@ -18,8 +19,8 @@ func TestParametersChangeTheCode(t *testing.T) {
 	p, en := setup(t, dir)
 	max := 5.0
 
-	// The AI declares a parameter: provisional, tied to the block.
-	id, err := build.DeclareParameter(ctx, p, events.ActorAgent, "combat", build.ParameterDecl{
+	// The AI declares a parameter: provisional, shown on the block with its file.
+	id, err := build.DeclareParameter(ctx, p, events.ActorAgent, build.ParameterDecl{
 		Name: "crit", Label: "暴擊倍率", Kind: "number", Path: "src/combat/damage.ts",
 		Line: "export const crit = 1;", Value: "1", Group: "數值", Max: &max,
 	})
@@ -27,19 +28,19 @@ func TestParametersChangeTheCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A line that is not in the code is refused.
-	if _, err := build.DeclareParameter(ctx, p, events.ActorUser, "combat", build.ParameterDecl{
+	if _, err := build.DeclareParameter(ctx, p, events.ActorUser, build.ParameterDecl{
 		Label: "速度", Kind: "number", Path: "src/combat/damage.ts", Line: "export const speed = 3;", Value: "3",
 	}); !errors.Is(err, build.ErrResolution) {
 		t.Errorf("a line that is not in the code = %v", err)
 	}
-	color, err := build.DeclareParameter(ctx, p, events.ActorUser, "combat", build.ParameterDecl{
+	color, err := build.DeclareParameter(ctx, p, events.ActorUser, build.ParameterDecl{
 		Label: "暴擊顏色", Kind: "color", Path: "src/combat/damage.ts", Line: "export const critColor = \"#ff5c7a\";", Value: "#ff5c7a", Group: "色系",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	list := build.Parameters(p, "combat")
+	list := build.Parameters(ctx, p, blocks.RestID)
 	if len(list) != 2 || list[0].Current != "1" || !list[0].Provisional || list[1].Current != "#ff5c7a" || list[1].Provisional {
 		t.Fatalf("parameters = %+v", list)
 	}
@@ -56,8 +57,8 @@ func TestParametersChangeTheCode(t *testing.T) {
 	}
 	marks, _ := build.ReadMarks(ctx, en.Log())
 	m := marks[len(marks)-1]
-	if m.Label() != "「暴擊倍率」從 1 改成 2.5" || m.Actor != events.ActorUser || strings.Join(m.Blocks, ",") != "combat" {
-		t.Errorf("mark = %q by %s for %v", m.Label(), m.Actor, m.Blocks)
+	if m.Label() != "「暴擊倍率」從 1 改成 2.5" || m.Actor != events.ActorUser {
+		t.Errorf("mark = %q by %s", m.Label(), m.Actor)
 	}
 
 	// Taking it back sets the old value.
@@ -80,7 +81,7 @@ func TestParametersChangeTheCode(t *testing.T) {
 	if err := build.RemoveParameter(ctx, p, color); err != nil {
 		t.Fatal(err)
 	}
-	if got := read(t, dir, "src/combat/damage.ts"); !strings.Contains(got, "#0000ff") || len(build.Parameters(p, "combat")) != 1 {
+	if got := read(t, dir, "src/combat/damage.ts"); !strings.Contains(got, "#0000ff") || len(build.Parameters(ctx, p, blocks.RestID)) != 1 {
 		t.Errorf("after removing: %q", got)
 	}
 }

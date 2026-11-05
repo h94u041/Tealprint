@@ -121,7 +121,9 @@ func (*Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request) 
 	// non-streaming request risks HTTP timeouts.
 	stream := client.Beta.Messages.NewStreaming(ctx, params)
 	msg := sdk.BetaMessage{}
+	tap := llm.TapOf(ctx)
 	for stream.Next() {
+		tap.Piece(piece(stream.Current()))
 		if err := msg.Accumulate(stream.Current()); err != nil {
 			stream.Close()
 			return llm.Response{RawRequest: rawReq}, fmt.Errorf("anthropic: %w", err)
@@ -169,6 +171,33 @@ func (*Provider) Complete(ctx context.Context, cfg llm.Config, req llm.Request) 
 		return resp, errors.New("anthropic: output was cut off at max_tokens; the JSON is incomplete")
 	}
 	return resp, nil
+}
+
+// piece is a stream event for the tail (spec 23): the event as it came, and
+// the thinking, reply and tool input token by token.
+func piece(ev sdk.BetaRawMessageStreamEventUnion) llm.Piece {
+	p := llm.Piece{Raw: ev.RawJSON()}
+	switch ev.Type {
+	case "content_block_start":
+		switch ev.ContentBlock.Type {
+		case "thinking", "redacted_thinking":
+			p.Kind = llm.PieceThinking
+		case "text":
+			p.Kind = llm.PieceText
+		case "tool_use", "server_tool_use", "mcp_tool_use":
+			p.Kind, p.Text = llm.PieceTool, ev.ContentBlock.Name+" "
+		}
+	case "content_block_delta":
+		switch ev.Delta.Type {
+		case "text_delta":
+			p.Kind, p.Text, p.Delta = llm.PieceText, ev.Delta.Text, true
+		case "thinking_delta":
+			p.Kind, p.Text, p.Delta = llm.PieceThinking, ev.Delta.Thinking, true
+		case "input_json_delta":
+			p.Kind, p.Text, p.Delta = llm.PieceTool, ev.Delta.PartialJSON, true
+		}
+	}
+	return p
 }
 
 // hasFallback reports whether the model accepts fallbacks: "default".

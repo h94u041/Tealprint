@@ -13,70 +13,11 @@ import (
 	"tealprint/internal/build"
 )
 
-// Every change the agent makes is marked with the block it belongs to (the
-// iron rule): file tools refuse to run without a block, changes a command
-// makes are found by comparing the folder before and after, and the agent
-// cannot finish while a change is unmarked.
+// Every change the agent makes goes on record: what file tools did, and what
+// files a command changed (found by comparing the folder before and after).
 
-// resolveBlock accepts a block id or its exact name.
-func (w *workspace) resolveBlock(v string) (build.BlockRef, error) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return build.BlockRef{}, fmt.Errorf("必須用 block 標記這個改動屬於哪個積木（填積木 id，清單在任務說明的「可以標記的積木」）")
-	}
-	for _, b := range w.blocks {
-		if b.ID == v {
-			return b, nil
-		}
-	}
-	var found []build.BlockRef
-	for _, b := range w.blocks {
-		if b.Name == v {
-			found = append(found, b)
-		}
-	}
-	if len(found) == 1 {
-		return found[0], nil
-	}
-	return build.BlockRef{}, fmt.Errorf("沒有 id 或名稱是「%s」的積木；請用任務說明裡的積木 id。若需要的積木不存在，用 raise_blueprint_gap 提出", v)
-}
-
-// resolveBlocks reads the blocks of a change: the "blocks" list, plus a
-// single "block" for models that send one. At least one is required.
-func (w *workspace) resolveBlocks(list []string, single string) ([]build.BlockRef, error) {
-	if strings.TrimSpace(single) != "" {
-		list = append(list, single)
-	}
-	if len(list) == 0 {
-		_, err := w.resolveBlock("")
-		return nil, err
-	}
-	var out []build.BlockRef
-	seen := map[string]bool{}
-	for _, v := range list {
-		b, err := w.resolveBlock(v)
-		if err != nil {
-			return nil, err
-		}
-		if !seen[b.ID] {
-			seen[b.ID] = true
-			out = append(out, b)
-		}
-	}
-	return out, nil
-}
-
-func names(blocks []build.BlockRef) string {
-	var out []string
-	for _, b := range blocks {
-		out = append(out, b.Name)
-	}
-	return strings.Join(out, "」「")
-}
-
-// mark reports one actual change and the blocks that contain it. It returns
-// a short note when the change reaches a feature outside this construction's scope.
-func (w *workspace) mark(tool string, blocks []build.BlockRef, m build.Mark) string {
+// mark reports one actual change.
+func (w *workspace) mark(tool string, m build.Mark) {
 	if m.Label == "" {
 		m.Label = w.label
 	}
@@ -84,35 +25,10 @@ func (w *workspace) mark(tool string, blocks []build.BlockRef, m build.Mark) str
 	if summary == "" {
 		summary = m.Command
 	}
-	ids := make([]string, len(blocks))
-	for i, b := range blocks {
-		ids[i] = b.ID
-	}
-	w.on(build.Action{Kind: "mark", Tool: tool, Summary: summary, Blocks: ids, Mark: &m})
+	w.on(build.Action{Kind: "mark", Tool: tool, Summary: summary, Mark: &m})
 	if m.Path != "" {
-		delete(w.unmarked, m.Path)
 		w.marked[m.Path] = m.Op
 	}
-	var outside []string
-	for _, b := range blocks {
-		if !b.InScope && w.scoped() {
-			outside = append(outside, b.Name)
-		}
-	}
-	if len(outside) == 0 {
-		return ""
-	}
-	return fmt.Sprintf("（提示：這個改動牽涉到這次範圍外的「%s」，會提示使用者）", strings.Join(outside, "」「"))
-}
-
-// scoped reports whether this construction has a scope (some blocks are in it).
-func (w *workspace) scoped() bool {
-	for _, b := range w.blocks {
-		if b.InScope {
-			return true
-		}
-	}
-	return false
 }
 
 // fileState is what a command could change about a file.

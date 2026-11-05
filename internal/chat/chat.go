@@ -16,18 +16,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"tealprint/internal/build"
-	"tealprint/internal/docs"
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/graph"
 	"tealprint/internal/ids"
 	"tealprint/internal/llm"
+	"tealprint/internal/mcpsrc"
 	"tealprint/internal/plan"
 	"tealprint/internal/store"
 )
@@ -70,6 +68,15 @@ type Env struct {
 	Objects store.Objects
 	Root    string
 	LLM     plan.Completer
+	// About is what a block is: its sentences, commits and files (spec 32).
+	About func(ctx context.Context, block string) string
+	// Related finds what in the project is related to a message (retrieval);
+	// nil: nothing is added.
+	Related func(ctx context.Context, text string) string
+	// Extra is what the caller adds to the context (a verification's last run).
+	Extra string
+	// Sources are the project's MCP servers plugged in as reference (U8).
+	Sources []mcpsrc.Source
 }
 
 // History is a block's conversation, oldest first; sent proposals carry their request.
@@ -138,9 +145,13 @@ func Proposal(ctx context.Context, log events.Log, block string, seq int64) (Mes
 
 // Say is one turn: your message, then the model (reading the project as it
 // needs) until it answers. It returns when the answer is on the record.
+//
+// The object is a block, or a verification (驗證對話, spec 28): what it
+// checks, its construction and the blocks it covers go with every turn.
 func Say(ctx context.Context, env Env, block, text string) error {
 	d, ok := env.Engine.Projection().Detail(block)
-	if !ok || d.Node.Type != "Block" {
+	verification := ok && d.Node.Type == "Verification"
+	if !verification && (env.About == nil || env.About(ctx, block) == "") {
 		return errors.New("找不到這個積木")
 	}
 	hist, err := History(ctx, env.Engine.Log(), block)
@@ -151,8 +162,28 @@ func Say(ctx context.Context, env Env, block, text string) error {
 		return err
 	}
 	system, err := context0(ctx, env, block)
+	tools := blockTools
+	if verification {
+		system, err = verificationContext(ctx, env, d.Node)
+		tools = verificationTools
+	}
 	if err != nil {
 		return err
+	}
+	// The project's MCP sources: more to read before answering (U8).
+	sources := mcpsrc.Connect(ctx, env.Root, env.Sources, true) // planning only looks
+	defer sources.Close()
+	if more := sources.Tools(); len(more) > 0 {
+		tools = append(append([]llm.Tool{}, tools...), more...)
+		system += "\n## MCP 來源\n專案接了外部的 MCP 來源（工具名稱以 mcp__ 開頭），需要時可以查它們作為參照。\n"
+	}
+	if env.Extra != "" {
+		system += "\n" + env.Extra + "\n"
+	}
+	if env.Related != nil {
+		if rel := env.Related(ctx, text); rel != "" {
+			system += "\n## 和這段話相關的內容（全文檢索找到的，供參考）\n" + rel
+		}
 	}
 	var msgs []llm.Message
 	if len(hist) > maxHistory {
@@ -171,7 +202,8 @@ func Say(ctx context.Context, env Env, block, text string) error {
 	msgs = appendTurn(msgs, "user", text)
 	w := workspace{root: env.Root}
 	for round := 0; ; round++ {
-		req := llm.Request{Task: llm.TaskPlan, System: system, Messages: msgs, MaxTokens: 8000, Effort: "medium", Tools: tools}
+		req := llm.Request{Task: llm.TaskChat, System: system, Messages: msgs, MaxTokens: 8000, Effort: "medium", Tools: tools,
+			Conversation: &llm.Conversation{Object: block}}
 		if round >= MaxRounds {
 			req.Tools = nil // answer with what was read
 		}
@@ -190,6 +222,15 @@ func Say(ctx context.Context, env Env, block, text string) error {
 		}
 		var results []llm.ToolResult
 		for _, c := range resp.ToolCalls {
+			if sources.Has(c.Name) {
+				out, err := sources.Call(ctx, c)
+				if err != nil {
+					results = append(results, llm.ToolResult{CallID: c.ID, Content: err.Error(), IsError: true})
+				} else {
+					results = append(results, llm.ToolResult{CallID: c.ID, Content: clipSource(out)})
+				}
+				continue
+			}
 			out, err := w.run(c, func(text string, buildIt bool) error {
 				_, err := Record(ctx, env.Engine, block, Message{Role: RoleProposal, Text: text, Build: buildIt})
 				return err
@@ -219,98 +260,8 @@ func str(v any) string { s, _ := v.(string); return s }
 func context0(ctx context.Context, env Env, block string) (string, error) {
 	var b strings.Builder
 	b.WriteString(system)
-	var name, parentName string
-	var children, code, deps []string
-	var attrs map[string]any
-	var status string
-	env.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		n, _ := g.Node(block)
-		attrs = n.Attrs
-		name = str(n.Attrs["name"])
-		status = g.Statuses()[block]
-		parents := g.Parents()
-		if p, ok := g.Node(parents[block]); ok {
-			parentName = str(p.Attrs["name"])
-		}
-		for _, e := range g.Edges() {
-			switch {
-			case e.Type == "contains" && e.From == block:
-				if c, ok := g.Node(e.To); ok {
-					children = append(children, str(c.Attrs["name"]))
-				}
-			case (e.Type == "binds" || e.Type == "shares") && e.From == block:
-				if a, ok := g.Node(e.To); ok {
-					p := str(a.Attrs["path"])
-					if e.Type == "shares" {
-						p += "（共用）"
-					}
-					code = append(code, p)
-				}
-			case e.Type == "depends_on" && e.From == block:
-				if c, ok := g.Node(e.To); ok {
-					deps = append(deps, str(c.Attrs["name"]))
-				}
-			}
-		}
-	})
-	sort.Strings(children)
-	sort.Strings(code)
-	sort.Strings(deps)
-	fmt.Fprintf(&b, "\n\n## 這個對話的對象：積木「%s」\n", name)
-	fmt.Fprintf(&b, "- 說明：%s\n- 狀態：%s\n", orDash(str(attrs["description"])), orDash(statusText(status)))
-	if parentName != "" {
-		fmt.Fprintf(&b, "- 屬於：%s\n", parentName)
-	}
-	if len(children) > 0 {
-		fmt.Fprintf(&b, "- 內部功能：%s\n", strings.Join(children, "、"))
-	}
-	fmt.Fprintf(&b, "- 程式碼：%s\n", orDash(strings.Join(code, "、")))
-	if len(deps) > 0 {
-		fmt.Fprintf(&b, "- 建立在：%s\n", strings.Join(deps, "、"))
-	}
-	if m := str(attrs["docMismatch"]); m != "" {
-		fmt.Fprintf(&b, "- 不符文檔：%s\n", m)
-	}
-
-	// The marks: what was actually done to it (newest first).
-	marks, err := build.ReadMarks(ctx, env.Engine.Log())
-	if err != nil {
-		return "", err
-	}
-	b.WriteString("\n## 這個積木的施工標記（實際做過的改動，新的在前）\n")
-	n := 0
-	for i := len(marks) - 1; i >= 0 && n < maxMarks; i-- {
-		m := marks[i]
-		for _, id := range m.Blocks {
-			if id == block {
-				state := ""
-				if m.Reverted() {
-					state = "（已撤回）"
-				}
-				fmt.Fprintf(&b, "- %s %s%s\n", m.At.Local().Format("2006-01-02 15:04"), m.Label(), state)
-				n++
-				break
-			}
-		}
-	}
-	if n == 0 {
-		b.WriteString("（沒有）\n")
-	}
-
-	var own string
-	env.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		if dn := docs.BlockDoc(g, block); dn != nil {
-			c := *dn
-			own = docs.Content(ctx, env.Objects, &c)
-		}
-	})
-	if own != "" {
-		fmt.Fprintf(&b, "\n## 積木文檔\n%s\n", clip(own, 12<<10))
-	}
-	for _, s := range docs.Sources(ctx, docs.Env{Engine: env.Engine, Objects: env.Objects, Root: env.Root}, block) {
-		if s.Kind != docs.KindBlock {
-			fmt.Fprintf(&b, "\n## 文檔裡關於它的部分：%s（%s）\n%s\n", s.Name, s.Path, s.Excerpt)
-		}
+	if env.About != nil {
+		b.WriteString(env.About(ctx, block))
 	}
 	return b.String(), nil
 }
@@ -318,18 +269,6 @@ func context0(ctx context.Context, env Env, block string) (string, error) {
 func orDash(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return "—"
-	}
-	return s
-}
-
-func statusText(s string) string {
-	switch s {
-	case graph.StatusConstructed:
-		return "已施工"
-	case "partial":
-		return "部分施工"
-	case graph.StatusPlanned:
-		return "還不存在（虛線）"
 	}
 	return s
 }
@@ -351,9 +290,10 @@ const system = `你是 TealPrint 的工程師，正在和使用者進行「積�
 - 需要看程式碼時用 read_file、list_files、search（只能讀，只能在專案資料夾裡，不能碰 .git）。先看再說，不要臆測。
 - 你不能直接改檔或執行指令。要改動時用 propose：寫出一個清楚的需求（要做什麼、為什麼、怎樣算完成），鎖定在這個積木；它會留在對話裡等使用者按「送出」，之後照一般流程規劃、確認、施工。使用者明確要你直接施工時 build 設為 true（按了就是批准）。
 - 牽涉其他積木時要說出來。
+- 提到文檔（工作文檔、積木文檔）裡的內容時，用「」照原文引用那幾個字或那一節的標題，使用者可以點過去看文檔那裡。
 - 回答簡潔，用繁體中文。`
 
-var tools = []llm.Tool{
+var blockTools = []llm.Tool{
 	{Name: "read_file", Description: "讀專案裡的一個檔案（行號開頭）。", Schema: map[string]any{
 		"type": "object", "additionalProperties": false, "required": []string{"path"},
 		"properties": map[string]any{
@@ -380,6 +320,106 @@ var tools = []llm.Tool{
 			"build":   map[string]any{"type": "boolean", "description": "使用者明確要直接施工時為 true"},
 		},
 	}},
+}
+
+// verificationTools are the same, but a proposal starts from the
+// verification instead of being locked to a block.
+var verificationTools = func() []llm.Tool {
+	out := append([]llm.Tool{}, blockTools[:len(blockTools)-1]...)
+	p := blockTools[len(blockTools)-1]
+	p.Description = "提出一個以這個驗證為起點的需求（例如修正驗證發現的問題）。它留在對話裡，使用者按「送出」才會規劃與施工。"
+	return append(out, p)
+}()
+
+const verificationSystem = `你是 TealPrint 的工程師，正在和使用者進行「驗證對話」：這個對話的對象是下面這個驗證——施工完成後，使用者親自檢查成果的方式。幫使用者看懂它：怎麼執行、去哪裡看、看到什麼才算對、背後是怎麼做到的（實現原理），以及沒有通過時可能是哪裡出問題。
+
+規則：
+- 需要看程式碼時用 read_file、list_files、search（只能讀，只能在專案資料夾裡，不能碰 .git）。說明實現原理時，先讀相關的程式碼再說，指出檔案與函式。
+- 你不能直接改檔或執行指令。要修正或改動時用 propose：寫出一個清楚的需求，它會留在對話裡等使用者按「送出」，之後照一般流程規劃、確認、施工。
+- 提到文檔（工作文檔、積木文檔）裡的內容時，用「」照原文引用那幾個字或那一節的標題，使用者可以點過去看文檔那裡。
+- 回答簡潔，用繁體中文。`
+
+// verificationContext is a verification conversation's system prompt: the
+// verification, its construction, and the blocks it checks with their marks.
+func verificationContext(ctx context.Context, env Env, v graph.Node) (string, error) {
+	var b strings.Builder
+	b.WriteString(verificationSystem)
+	a := v.Attrs
+	fmt.Fprintf(&b, "\n\n## 這個對話的對象：驗證「%s」\n", str(a["title"]))
+	kinds := map[string]string{"command": "指令（跑完看成功或失敗）", "service": "服務（啟動後持續執行）", "steps": "照著操作的步驟"}
+	fmt.Fprintf(&b, "- 種類：%s\n- 去哪裡看：%s\n", orDash(kinds[str(a["kind"])]), orDash(str(a["where"])))
+	if c := str(a["command"]); c != "" {
+		fmt.Fprintf(&b, "- 指令：%s\n", c)
+	}
+	if o := str(a["open"]); o != "" {
+		fmt.Fprintf(&b, "- 打開：%s\n", o)
+	}
+	if p := str(a["principle"]); p != "" {
+		fmt.Fprintf(&b, "- 施工者寫的實現原理：%s\n", p)
+	}
+	if steps, _ := a["steps"].([]any); len(steps) > 0 {
+		b.WriteString("- 步驟：\n")
+		for i, s := range steps {
+			m, _ := s.(map[string]any)
+			fmt.Fprintf(&b, "  %d. %s → 應該看到：%s\n", i+1, str(m["do"]), orDash(str(m["expect"])))
+		}
+	}
+	blocks := anyStrs(a["blocks"])
+	env.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
+		cs, ok := g.Node(str(a["changeSet"]))
+		if !ok {
+			return
+		}
+		ca := cs.Attrs
+		fmt.Fprintf(&b, "\n## 它屬於的施工：%s\n", str(ca["goal"]))
+		for _, d := range anyStrs(ca["doneWhen"]) {
+			fmt.Fprintf(&b, "- 完成條件：%s\n", d)
+		}
+		for _, d := range anyStrs(ca["verifyHow"]) {
+			fmt.Fprintf(&b, "- 提案寫的驗證方式：%s\n", d)
+		}
+		if res, _ := ca["result"].(map[string]any); res != nil && str(res["summary"]) != "" {
+			fmt.Fprintf(&b, "- 施工者的說明：%s\n", clip(str(res["summary"]), 4<<10))
+		}
+		if len(blocks) == 0 { // no blocks named: the ones the construction changed
+			items, _ := ca["items"].([]any)
+			for _, it := range items {
+				if m, _ := it.(map[string]any); m != nil && str(m["block"]) != "" {
+					blocks = append(blocks, str(m["block"]))
+				}
+			}
+		}
+	})
+	for i, id := range blocks {
+		if i == 3 {
+			fmt.Fprintf(&b, "\n（另外還有 %d 個積木，需要時用 list_files、search 看）\n", len(blocks)-i)
+			break
+		}
+		part, err := context0(ctx, Env{Engine: env.Engine, Objects: env.Objects, Root: env.Root, About: env.About}, id)
+		if err != nil {
+			return "", err
+		}
+		// Only the block's part, without the block conversation's rules.
+		if _, after, ok := strings.Cut(part, "\n\n## 這個對話的對象："); ok {
+			fmt.Fprintf(&b, "\n## 它檢查的積木：%s", after)
+		}
+	}
+	return b.String(), nil
+}
+
+func anyStrs(v any) []string {
+	var out []string
+	switch xs := v.(type) {
+	case []string:
+		out = append(out, xs...)
+	case []any:
+		for _, x := range xs {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 // workspace is the model's read-only view of the project.
@@ -432,6 +472,9 @@ func (w workspace) resolve(p string) (string, error) {
 	}
 	if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
 		return "", errors.New("不能碰 .git")
+	}
+	if rel == ".tig" || strings.HasPrefix(rel, ".tig"+string(filepath.Separator)) {
+		return "", errors.New("不能碰 .tig")
 	}
 	cur := w.root
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
@@ -499,7 +542,7 @@ func (w workspace) list(path string) (string, error) {
 	}
 	var b strings.Builder
 	for _, e := range entries {
-		if e.Name() == ".git" {
+		if e.Name() == ".git" || e.Name() == ".tig" {
 			continue
 		}
 		if e.IsDir() {
@@ -528,7 +571,7 @@ func (w workspace) search(text, path string) (string, error) {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "node_modules", "dist", "bin":
+			case ".git", ".tig", "node_modules", "dist", "bin":
 				return filepath.SkipDir
 			}
 			return nil
@@ -562,4 +605,13 @@ func (w workspace) search(text, path string) (string, error) {
 		return "沒有找到。", nil
 	}
 	return b.String(), nil
+}
+
+// clipSource keeps what an MCP source returned within what a turn can hold.
+func clipSource(s string) string {
+	const max = 30000
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "\n…（後面省略）"
 }

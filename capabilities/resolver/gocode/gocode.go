@@ -1,5 +1,5 @@
 // Package gocode is the Go Resolver capability: it scans a project and extracts
-// the code facts the drift check needs. It parses import declarations only, so
+// the code facts TealPrint needs. It parses import declarations only, so
 // it needs no Go toolchain and never runs project code.
 package gocode
 
@@ -16,8 +16,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"tealprint/internal/drift"
 )
 
 // TextRoot adds non-Go source files under Dir (repo-relative; empty means the
@@ -41,7 +39,7 @@ type Options struct {
 }
 
 // DefaultSkipDirs are generated or vendored directories, never source.
-var DefaultSkipDirs = []string{".git", "node_modules", "dist", "bin", "bindings", ".task", "testdata", "vendor"}
+var DefaultSkipDirs = []string{".git", ".tig", "node_modules", "dist", "bin", "bindings", ".task", "testdata", "vendor"}
 
 // outputDirs are common build-output folder names. Only generic scans skip
 // them: in a Go project a folder named "build" can be a real package.
@@ -55,19 +53,19 @@ func GenericOptions() Options {
 
 // Scan reads the project at root. A project without go.mod is scanned for
 // files only.
-func Scan(root string, opt Options) (drift.Code, error) {
+func Scan(root string, opt Options) (Code, error) {
 	module, err := modulePath(filepath.Join(root, "go.mod"))
 	if errors.Is(err, os.ErrNotExist) {
 		module, err = "", nil
 	}
 	if err != nil {
-		return drift.Code{}, err
+		return Code{}, err
 	}
 	skip := map[string]bool{}
 	for _, d := range append(append([]string{}, DefaultSkipDirs...), opt.SkipDirs...) {
 		skip[d] = true
 	}
-	code := drift.Code{PackageOf: map[string]string{}, Imports: map[string][]string{}}
+	code := Code{PackageOf: map[string]string{}, Imports: map[string][]string{}, Shapes: map[string]map[string]string{}, Unparsed: map[string]bool{}}
 	fset := token.NewFileSet()
 
 	add := func(rel string) error {
@@ -81,9 +79,16 @@ func Scan(root string, opt Options) (drift.Code, error) {
 			if strings.HasSuffix(rel, "_test.go") {
 				return nil
 			}
-			f, err := parser.ParseFile(fset, filepath.Join(root, filepath.FromSlash(rel)), nil, parser.ImportsOnly)
-			if err != nil {
-				return fmt.Errorf("gocode: %s: %w", rel, err)
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			f, err := parser.ParseFile(fset, full, nil, parser.SkipObjectResolution)
+			if err == nil {
+				shapeOf(fset, f, code.Shapes, dir)
+			} else {
+				// Half-written code: the imports still count, the shape is unknown.
+				code.Unparsed[dir] = true
+				if f, err = parser.ParseFile(fset, full, nil, parser.ImportsOnly); err != nil {
+					return fmt.Errorf("gocode: %s: %w", rel, err)
+				}
 			}
 			for _, imp := range f.Imports {
 				ip, _ := strconv.Unquote(imp.Path.Value)
@@ -165,7 +170,8 @@ func gitFiles(root string) ([]string, error) {
 	var files []string
 	seen := map[string]bool{}
 	for _, rel := range strings.Split(string(out), "\x00") {
-		if rel == "" || seen[rel] {
+		// .tig goes into Git with the project, but it is not the project's code.
+		if rel == "" || seen[rel] || strings.HasPrefix(rel, ".tig/") {
 			continue
 		}
 		seen[rel] = true
@@ -190,4 +196,20 @@ func modulePath(goMod string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("gocode: no module line in %s", goMod)
+}
+
+// Code holds the facts a Resolver extracted from the project.
+type Code struct {
+	// Files are all source files, repo-relative with forward slashes.
+	Files []string `json:"files"`
+	// PackageOf maps each Go file to its package directory.
+	PackageOf map[string]string `json:"packageOf"`
+	// Imports maps each non-test Go file to the project packages it imports.
+	Imports map[string][]string `json:"imports"`
+	// Shapes are each Go package's public interface: exported name (a method
+	// as Type.Method) → its signature (spec 9, Contract).
+	Shapes map[string]map[string]string `json:"shapes,omitempty"`
+	// Unparsed are packages whose shape could not be read (syntax errors):
+	// their Contracts are not compared.
+	Unparsed map[string]bool `json:"unparsed,omitempty"`
 }

@@ -3,6 +3,8 @@
 package sqlite
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -212,7 +214,9 @@ func (s *Store) Head(ctx context.Context) (int64, string, error) {
 	return seq, hash, err
 }
 
-// PutObject implements store.Objects. Objects live at objects/ab/<hash>.
+// PutObject implements store.Objects. Objects live at objects/ab/<hash>, or
+// compressed at objects/ab/<hash>.z when that saves space (like Git, the hash
+// is of the content itself).
 func (s *Store) PutObject(_ context.Context, data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	h := hex.EncodeToString(sum[:])
@@ -220,8 +224,19 @@ func (s *Store) PutObject(_ context.Context, data []byte) (string, error) {
 	if _, err := os.Stat(path); err == nil {
 		return h, nil
 	}
+	if _, err := os.Stat(path + ".z"); err == nil {
+		return h, nil
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
+	}
+	if len(data) >= minCompress {
+		var z bytes.Buffer
+		w := zlib.NewWriter(&z)
+		w.Write(data)
+		if w.Close() == nil && z.Len() < len(data)-len(data)/10 {
+			data, path = z.Bytes(), path+".z"
+		}
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
@@ -238,8 +253,17 @@ func (s *Store) GetObject(_ context.Context, hash string) ([]byte, error) {
 	if len(hash) != 64 {
 		return nil, fmt.Errorf("sqlite: invalid object hash %q", hash)
 	}
-	data, err := os.ReadFile(s.objectPath(hash))
-	if err != nil {
+	data, err := os.ReadFile(s.objectPath(hash) + ".z")
+	if err == nil {
+		r, zerr := zlib.NewReader(bytes.NewReader(data))
+		if zerr != nil {
+			return nil, fmt.Errorf("sqlite: object %s is corrupted: %w", hash, zerr)
+		}
+		data, zerr = io.ReadAll(r)
+		if zerr != nil {
+			return nil, fmt.Errorf("sqlite: object %s is corrupted: %w", hash, zerr)
+		}
+	} else if data, err = os.ReadFile(s.objectPath(hash)); err != nil {
 		return nil, err
 	}
 	sum := sha256.Sum256(data)
@@ -248,6 +272,9 @@ func (s *Store) GetObject(_ context.Context, hash string) ([]byte, error) {
 	}
 	return data, nil
 }
+
+// minCompress: smaller objects are kept as they are.
+const minCompress = 512
 
 func (s *Store) objectPath(hash string) string {
 	return filepath.Join(s.dir, "objects", hash[:2], hash)

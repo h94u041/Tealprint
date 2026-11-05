@@ -56,14 +56,14 @@ export default function RollbackBlock(props: { client: CoreClient; blockId: stri
         {plan.marks.map((m) => (
           <li key={m.seq} className={m.shared && !shared ? "kept" : ""}>
             <span className={`op ${m.op}`}>{OP[m.op] ?? m.op}</span> {m.label}
-            {m.shared && <span className="chip warn">也被其他功能包含</span>}
+            {m.shared && <span className="chip warn">也被其他積木包含</span>}
             {!m.automatic && <span className="chip muted">要交給 AI</span>}
           </li>
         ))}
       </ul>
       {plan.marks.some((m) => m.shared) && (
         <label className="check">
-          <input type="checkbox" checked={shared} onChange={(e) => setShared(e.target.checked)} /> 也撤回被其他功能包含的改動
+          <input type="checkbox" checked={shared} onChange={(e) => setShared(e.target.checked)} /> 也撤回被其他積木包含的改動
         </label>
       )}
       {plan.batchMarks.length > 0 && (

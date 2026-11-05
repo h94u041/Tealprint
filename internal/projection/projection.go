@@ -22,6 +22,7 @@ const (
 	NodeRemoved        = "NodeRemoved"
 	EdgeCreated        = "EdgeCreated"
 	EdgeRemoved        = "EdgeRemoved"
+	EdgeConfirmed      = "EdgeConfirmed"
 	CapabilitySwitched = "CapabilitySwitched"
 )
 
@@ -149,6 +150,20 @@ func (p *Projection) applyDomain(e events.Event) error {
 			return fmt.Errorf("unknown node %s", pl.ID)
 		}
 		n.Provisional = false
+		// Confirming a node confirms its relations to nodes already confirmed;
+		// a line between two definite nodes stays provisional only when added later.
+		for _, ed := range p.g.Edges() {
+			if !ed.Provisional || (ed.From != n.ID && ed.To != n.ID) {
+				continue
+			}
+			other := ed.To
+			if other == n.ID {
+				other = ed.From
+			}
+			if o, ok := p.g.Node(other); ok && !o.Provisional {
+				ed.Provisional = false
+			}
+		}
 	case NodeRemoved:
 		var pl NodeRefPayload
 		if err := json.Unmarshal(e.Payload, &pl); err != nil {
@@ -160,13 +175,21 @@ func (p *Projection) applyDomain(e events.Event) error {
 		if err := json.Unmarshal(e.Payload, &pl); err != nil {
 			return err
 		}
-		return p.g.PutEdge(&graph.Edge{ID: pl.ID, Type: pl.Type, From: pl.From, To: pl.To, Attrs: cloneAttrs(pl.Attrs)})
+		return p.g.PutEdge(&graph.Edge{ID: pl.ID, Type: pl.Type, From: pl.From, To: pl.To, Attrs: cloneAttrs(pl.Attrs), Actor: e.Actor, Provisional: isProvisional(e.Actor)})
 	case EdgeRemoved:
 		var pl EdgeRefPayload
 		if err := json.Unmarshal(e.Payload, &pl); err != nil {
 			return err
 		}
 		p.g.RemoveEdge(pl.ID)
+	case EdgeConfirmed:
+		var pl EdgeRefPayload
+		if err := json.Unmarshal(e.Payload, &pl); err != nil {
+			return err
+		}
+		if ed, ok := p.g.Edge(pl.ID); ok {
+			ed.Provisional = false
+		}
 	case CapabilitySwitched:
 		var pl CapabilitySwitchedPayload
 		if err := json.Unmarshal(e.Payload, &pl); err != nil {
@@ -221,6 +244,10 @@ type SkeletonNode struct {
 	Position []float64 `json:"position,omitempty"`
 	// Origin marks blocks TealPrint made for code that is not on the blueprint.
 	Origin string `json:"origin,omitempty"`
+	// Minimal: 檢視 found it cannot be unfolded further (spec 30).
+	Minimal bool `json:"minimal,omitempty"`
+	// Unfolded: 檢視 has unfolded it (spec 30).
+	Unfolded bool `json:"unfolded,omitempty"`
 }
 
 // SkeletonEdge is an edge in the skeleton.
@@ -229,6 +256,8 @@ type SkeletonEdge struct {
 	Type string `json:"type"`
 	From string `json:"from"`
 	To   string `json:"to"`
+	// Provisional: made by the AI or TealPrint and not calibrated yet.
+	Provisional bool `json:"provisional,omitempty"`
 }
 
 // Skeleton is a versioned snapshot of the graph structure.
@@ -256,10 +285,11 @@ func (p *Projection) Skeleton() Skeleton {
 			Status: statuses[n.ID], Missing: strings(n.Attrs["missing"]), Parent: parents[n.ID],
 			DocMismatch: text(n.Attrs["docMismatch"]),
 			Position:    position(n.Attrs["position"]), Origin: origin,
+			Minimal: n.Attrs["granularity"] == "minimal", Unfolded: n.Attrs["unfold"] != nil,
 		})
 	}
 	for _, e := range p.g.Edges() {
-		s.Edges = append(s.Edges, SkeletonEdge{ID: e.ID, Type: e.Type, From: e.From, To: e.To})
+		s.Edges = append(s.Edges, SkeletonEdge{ID: e.ID, Type: e.Type, From: e.From, To: e.To, Provisional: e.Provisional})
 	}
 	return s
 }
@@ -336,3 +366,17 @@ func cloneAttrs(a map[string]any) map[string]any {
 
 // text reads a string stored in attrs.
 func text(v any) string { s, _ := v.(string); return s }
+
+// firstLine is the first line of s, at most max characters.
+func firstLine(s string, max int) string {
+	for i, r := range s {
+		if r == '\n' {
+			s = s[:i]
+			break
+		}
+	}
+	if rs := []rune(s); len(rs) > max {
+		return string(rs[:max-1]) + "…"
+	}
+	return s
+}

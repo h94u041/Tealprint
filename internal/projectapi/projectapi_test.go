@@ -57,7 +57,8 @@ func TestSetupRenameGitAndRemove(t *testing.T) {
 	}
 
 	code, v := call("GET", "/setup", "user", nil)
-	if code != 200 || v.Readiness.Ready || len(v.Tests) != 3 || v.Readiness.Languages[0] != "Go" {
+	// Ready without Git: TealPrint keeps its own snapshots.
+	if code != 200 || !v.Readiness.Ready || v.Readiness.GitRepo || len(v.Tests) != 3 || v.Readiness.Languages[0] != "Go" {
 		t.Fatalf("setup: %d %+v", code, v)
 	}
 	if code, _ := call("POST", "/git", s.IssueToken(events.ActorClaudeCode, p.ID), nil); code != http.StatusForbidden {

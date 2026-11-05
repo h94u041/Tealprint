@@ -5,6 +5,7 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
@@ -33,6 +34,9 @@ func main() {
 	}
 
 	core, err := StartCore()
+	if errors.Is(err, ErrOpenedByCore) {
+		return
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -58,6 +62,8 @@ func main() {
 		Height:           800,
 		BackgroundColour: application.NewRGB(6, 9, 15),
 		URL:              "/",
+		// F9 records what you say only while it is held (U2); nothing else is allowed.
+		Permissions: map[application.PermissionType]application.Permission{application.PermissionMicrophone: application.PermissionAllow},
 	})
 
 	if err := app.Run(); err != nil {

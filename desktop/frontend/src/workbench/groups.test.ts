@@ -24,6 +24,37 @@ t("reopening an open tab shows it where it is", () => {
   assert.equal(l.focus, 1);
 });
 
+t("the steps before construction open on the main screen, beside the graph", () => {
+  let l = G.single([{ kind: "graph" }]);
+  l = G.open(l, { kind: "block", id: "a" });
+  l = G.open(l, { kind: "start" });
+  assert.deepEqual(keys(l), ["graph,start[start]", "block:a[block:a]"]);
+  assert.equal(l.focus, 0);
+});
+
+t("a proposal's questions open on the main screen, a conversation beside it", () => {
+  let l = G.single([{ kind: "graph" }]);
+  l = G.open(l, { kind: "answer", id: "cs1" });
+  assert.deepEqual(keys(l), ["graph,answer:cs1[answer:cs1]"]);
+  assert.equal(l.focus, 0);
+  l = G.open(l, { kind: "session", id: "cs1" });
+  assert.deepEqual(keys(l), ["graph,answer:cs1[answer:cs1]", "session:cs1[session:cs1]"]);
+  // The questions of no proposal have their own page.
+  l = G.open(l, { kind: "answer", id: "" });
+  assert.deepEqual(keys(l)[0], "graph,answer:cs1,answer:[answer:]");
+});
+
+t("related blocks, files and verifications open on the main screen; a verification's conversation beside it", () => {
+  let l = G.single([{ kind: "graph" }]);
+  l = G.open(l, { kind: "block", id: "a" });
+  l = G.open(l, { kind: "related", id: "cs1" });
+  l = G.open(l, { kind: "file", id: "src/main.go" });
+  l = G.open(l, { kind: "verify" });
+  assert.deepEqual(keys(l)[0], "graph,related:cs1,file:src/main.go,verify[verify]");
+  l = G.open(l, { kind: "vchat", id: "v1" });
+  assert.deepEqual(keys(l)[1], "block:a,vchat:v1[vchat:v1]");
+});
+
 t("without the graph, tabs open in the single group", () => {
   let l = G.single([{ kind: "welcome" }]);
   l = G.open(l, { kind: "settings" });

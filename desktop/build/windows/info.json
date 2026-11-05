@@ -5,11 +5,11 @@
 	"info": {
 		"0000": {
 			"ProductVersion": "0.1.0",
-			"CompanyName": "My Company",
-			"FileDescription": "A wtest application",
-			"LegalCopyright": "© 2026, My Company",
-			"ProductName": "My Product",
-			"Comments": "This is a comment"
+			"CompanyName": "TealPrint",
+			"FileDescription": "TealPrint",
+			"LegalCopyright": "© 2026 TealPrint",
+			"ProductName": "TealPrint",
+			"Comments": "AI 工程 harness：積木圖與受管的施工者"
 		}
 	}
 }

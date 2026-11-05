@@ -53,7 +53,7 @@ func TestAWorkingSession(t *testing.T) {
 	dir := gitRepo(t)
 	p, en := setup(t, dir)
 	ctx := context.Background()
-	if _, err := build.Approve(ctx, en, "cs"); err != nil {
+	if _, err := build.Approve(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
 	}
 	b := &sessionBuilder{}

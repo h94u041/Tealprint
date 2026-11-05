@@ -28,6 +28,8 @@ type Item struct {
 	Objected bool     `json:"objected,omitempty"`
 	Blocks   []string `json:"blocks"` // blocks it is attached to
 	Global   bool     `json:"global,omitempty"`
+	// Notice says it became long-term memory by itself (事後提示).
+	Notice string `json:"notice,omitempty"`
 }
 
 // memoryEdges link memory nodes to what they are about (memory -> target or target -> memory).
@@ -45,6 +47,7 @@ func Text(n *graph.Node) string {
 
 func item(n *graph.Node, blocks []string) Item {
 	it := Item{ID: n.ID, Type: n.Type, Text: Text(n), Tier: LongTerm, Feedback: policy.Feedback(n), Objected: policy.Objected(n), Blocks: blocks}
+	it.Notice, _ = n.Attrs["promotionNotice"].(string)
 	if n.Provisional {
 		it.Tier = Pending
 	}
@@ -94,7 +97,9 @@ func All(g *graph.Graph) []Item {
 // Relevant returns the memories that matter for a change to scope: memories
 // attached to those blocks or the areas containing them, plus project-wide
 // ones (not attached to any block). Future directions are always included:
-// forgetting them is the failure this exists to prevent (spec 4.20).
+// forgetting them is the failure this exists to prevent (spec 4.20). No scope
+// means every memory: blocks are worked out from tig now and memory is the
+// project's, whatever it was attached to before (spec 32).
 func Relevant(g *graph.Graph, scope []string) []Item {
 	parents := g.Parents()
 	in := map[string]bool{}
@@ -111,7 +116,7 @@ func Relevant(g *graph.Graph, scope []string) []Item {
 			continue
 		}
 		blocks := att[n.ID]
-		relevant := len(blocks) == 0 || n.Type == "FutureDirection"
+		relevant := scope == nil || len(blocks) == 0 || n.Type == "FutureDirection"
 		for _, b := range blocks {
 			if in[b] {
 				relevant = true
@@ -132,12 +137,24 @@ func Relevant(g *graph.Graph, scope []string) []Item {
 	return out
 }
 
+// Levels are the confirmation levels of promoting memory (spec 5.2): AI
+// notes and engineering facts.
+type Levels struct {
+	Note policy.Level
+	Fact policy.Level
+}
+
+// DefaultLevels are the points' defaults: notes become long-term by
+// themselves, facts touching many blocks are asked about.
+var DefaultLevels = Levels{Note: policy.Never, Fact: policy.IfMajor}
+
 // Feedback returns the commands that record one round of positive feedback
 // for the memories used by a confirmed change, and promote those that reached
-// the threshold. Promoting an engineering fact attached to many blocks is
-// major, so it becomes a question for the user instead (spec 6). Run the
-// commands as the TealPrint actor.
-func Feedback(g *graph.Graph, used []string) []engine.Command {
+// the threshold — or ask, as the level of the point says: 不過問 promotes,
+// 事後提示 promotes and leaves a notice, 重大才問 asks when it is attached to
+// many blocks (major, spec 6), 每次問 always asks. Run the commands as the
+// TealPrint actor.
+func Feedback(g *graph.Graph, used []string, levels Levels) []engine.Command {
 	att := attachments(g)
 	var cmds []engine.Command
 	for _, id := range used {
@@ -146,11 +163,25 @@ func Feedback(g *graph.Graph, used []string) []engine.Command {
 			continue
 		}
 		count := policy.Feedback(n) + 1
-		cmds = append(cmds, command(engine.UpdateNode, n.Revision, map[string]any{"id": n.ID, "attrs": map[string]any{"feedback": count}}))
-		if !n.Provisional || count < policy.FeedbackThreshold {
+		attrs := map[string]any{"feedback": count}
+		level := levels.Fact
+		if n.Type == "Note" {
+			level = levels.Note
+		}
+		major := len(att[n.ID]) >= policy.MajorBlockCount
+		ask := level == policy.Always || level == policy.AlwaysLocked || (level == policy.IfMajor && major)
+		ready := n.Provisional && count >= policy.FeedbackThreshold
+		if ready && !ask && level == policy.Notify {
+			attrs["promotionNotice"] = "被沿用 " + itoa(count) + " 次、沒有異議，依提問程度「事後提示」自己成為長期記憶；不對的話可以提出異議"
+		}
+		cmds = append(cmds, command(engine.UpdateNode, n.Revision, map[string]any{"id": n.ID, "attrs": attrs}))
+		if !ready {
 			continue
 		}
-		if n.Type != "Note" && len(att[n.ID]) >= policy.MajorBlockCount {
+		if ask {
+			if asking(g, n.ID) {
+				continue // the question is already out
+			}
 			qid := ids.New()
 			cmds = append(cmds,
 				command(engine.CreateNode, 0, map[string]any{"id": qid, "type": "Question", "attrs": map[string]any{
@@ -172,6 +203,19 @@ func Feedback(g *graph.Graph, used []string) []engine.Command {
 // feedback resets and it stops being used (spec 9.6).
 func Object(n *graph.Node) engine.Command {
 	return command(engine.UpdateNode, n.Revision, map[string]any{"id": n.ID, "attrs": map[string]any{"objected": true, "feedback": 0}})
+}
+
+// asking reports whether a promotion question about a memory is still open.
+func asking(g *graph.Graph, id string) bool {
+	for _, e := range g.Edges() {
+		if e.Type != "asks_about" || e.To != id {
+			continue
+		}
+		if q, ok := g.Node(e.From); ok && q.Attrs["kind"] == "promote" && q.Attrs["status"] == "open" {
+			return true
+		}
+	}
+	return false
 }
 
 func command(typ string, rev int, payload any) engine.Command {

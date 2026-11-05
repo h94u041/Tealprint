@@ -18,19 +18,7 @@ import (
 // asking, showing a notice instead (the work can still be undone). Marking the
 // note as wrong in the memory brings the question back.
 
-// Situations TealPrint learns about.
-const (
-	// SituationBuildOutside: 施工 on a block reaches features outside it.
-	SituationBuildOutside = "build_outside"
-	// SituationBuildMajor: 施工 on a block was major or high risk, so the block
-	// was built alone and the rest became dashed blocks for the user to keep.
-	SituationBuildMajor = "build_major"
-)
-
-var situationText = map[string]string{
-	SituationBuildOutside: "從積木按「施工」、提案牽涉這個積木以外的功能時，你選擇照樣施工",
-	SituationBuildMajor:   "從積木按「施工」、提案是大幅修改或高風險時，你保留 AI 另外提出的虛線積木",
-}
+var situationText = map[string]string{}
 
 func situationNote(g *graph.Graph, situation string) *graph.Node {
 	for _, n := range g.Nodes() {
@@ -76,41 +64,11 @@ func LearnFrom(ctx context.Context, en *engine.Engine, situation string, wentOn 
 		return nil
 	}
 	var fb []engine.Command
-	en.Projection().Read(func(g *graph.Graph, _ int64) { fb = memory.Feedback(g, []string{id}) })
+	levels := PromotionLevels(ctx, en)
+	en.Projection().Read(func(g *graph.Graph, _ int64) { fb = memory.Feedback(g, []string{id}, levels) })
 	if len(fb) == 0 {
 		return nil
 	}
 	_, err := en.Execute(ctx, events.ActorTealPrint, fb)
-	return err
-}
-
-// RemoveDashed removes blocks that do not exist yet (dashed, no code), for the
-// user who did not want them. Anything with code is left alone.
-func RemoveDashed(ctx context.Context, en *engine.Engine, blocks []string) error {
-	var cmds []engine.Command
-	en.Projection().Read(func(g *graph.Graph, _ int64) {
-		withCode := map[string]bool{}
-		for _, e := range g.Edges() {
-			if e.Type == "binds" || e.Type == "shares" {
-				withCode[e.From] = true
-			}
-		}
-		for _, id := range blocks {
-			n, ok := g.Node(id)
-			if !ok || n.Type != "Block" || n.Attrs["status"] != graph.StatusPlanned || withCode[id] {
-				continue
-			}
-			// The guard lets a block go only after the removal check (policy.Guard);
-			// a dashed block has no changes for other features to contain.
-			cmds = append(cmds,
-				command(engine.UpdateNode, n.Revision, map[string]any{"id": n.ID, "attrs": map[string]any{"removal": "checked"}}),
-				command(engine.RemoveNode, n.Revision+1, map[string]any{"id": n.ID}),
-			)
-		}
-	})
-	if len(cmds) == 0 {
-		return nil
-	}
-	_, err := en.Execute(ctx, events.ActorUser, cmds)
 	return err
 }

@@ -144,7 +144,7 @@ export default function ParametersPanel(props: {
             )
           }
         >
-          請 AI 找出這個功能的參數
+          請 AI 找出這塊積木的參數
         </button>
         <button className="link" onClick={() => setAdding((v) => !v)}>
           {adding ? "收起" : "自己指定"}

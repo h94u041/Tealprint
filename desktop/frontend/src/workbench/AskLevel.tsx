@@ -9,7 +9,7 @@ import type { CoreClient, PolicyState } from "../api/client";
 export const LEVELS: { key: string; name: string; text: string }[] = [
   { key: "never", name: "不過問", text: "不問也不提示（只有你能設定）" },
   { key: "notify", name: "事後提示", text: "自己開始施工，事後告訴你；可以停止或撤回" },
-  { key: "if_major", name: "重大才問", text: "重大、高風險或牽涉 Focus 的提案才問你" },
+  { key: "if_major", name: "重大才問", text: "重大或高風險的提案才問你" },
   { key: "always", name: "每次問", text: "每個提案都先等你批准" },
 ];
 
@@ -76,7 +76,7 @@ export default function AskLevel(props: { client: CoreClient; version: unknown; 
               {LEVELS.find((l) => l.key === learned.level)?.name ?? learned.level}（{learned.reason}）
             </div>
           )}
-          <div className="hint">你連續 {state?.relaxAfter ?? 3} 次直接同意會放寬一級（最多到事後提示），拒絕或撤回會收緊一級。碰到 Focus 的提案一定會問。</div>
+          <div className="hint">你連續 {state?.relaxAfter ?? 3} 次直接同意會放寬一級（最多到事後提示），拒絕或撤回會收緊一級。碰到 Focus 的提案提高一級。</div>
           {err && <div className="error-text">{err}</div>}
           <button
             className="ask-more"

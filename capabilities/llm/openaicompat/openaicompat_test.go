@@ -3,6 +3,7 @@ package openaicompat_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -41,6 +42,64 @@ func TestChatCompletions(t *testing.T) {
 	}
 	if rf, _ := seen["response_format"].(map[string]any); rf["type"] != "json_schema" {
 		t.Fatalf("response_format = %v", seen["response_format"])
+	}
+}
+
+// recorder is a tap that keeps the pieces it gets.
+type recorder struct{ got []llm.Piece }
+
+func (r *recorder) Begin(llm.Call)          {}
+func (r *recorder) Piece(p llm.Piece)       { r.got = append(r.got, p) }
+func (r *recorder) End(llm.Response, error) {}
+
+// Streamed (spec 23): the reasoning, the reply and the tool calls go to the
+// tail token by token; the answer is the same as a whole one.
+func TestStreamingGoesToTheTail(t *testing.T) {
+	var seen map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&seen)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, c := range []string{
+			`{"model":"m","choices":[{"delta":{"reasoning":"想一"}}]}`,
+			`{"model":"m","choices":[{"delta":{"reasoning":"下"}}]}`,
+			`{"model":"m","choices":[{"delta":{"content":"hel"}}]}`,
+			`{"model":"m","choices":[{"delta":{"content":"lo"}}]}`,
+			`{"model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":""}}]}}]}`,
+			`{"model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}`,
+			`{"model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`{"model":"m","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}`,
+			`[DONE]`,
+		} {
+			fmt.Fprintf(w, "data: %s\n\n", c)
+		}
+	}))
+	defer srv.Close()
+	tap := &recorder{}
+	resp, err := openaicompat.New().Complete(llm.WithTap(context.Background(), tap), llm.Config{BaseURL: srv.URL, Model: "m", APIKey: "k"},
+		llm.Request{Messages: []llm.Message{{Role: "user", Text: "hi"}}, MaxTokens: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen["stream"] != true {
+		t.Errorf("not asked to stream: %v", seen)
+	}
+	if resp.Text != "hello" || resp.StopReason != "tool_calls" || resp.Usage.InputTokens != 9 || resp.Usage.OutputTokens != 4 || len(resp.ToolCalls) != 1 ||
+		resp.ToolCalls[0].ID != "c1" || string(resp.ToolCalls[0].Input) != `{"path":"a.go"}` {
+		t.Fatalf("resp = %+v", resp)
+	}
+	joined := map[string]string{}
+	starts := 0
+	for _, p := range tap.got {
+		joined[p.Kind] += p.Text
+		if p.Kind != "" && !p.Delta {
+			starts++
+		}
+	}
+	if joined[llm.PieceThinking] != "想一下" || joined[llm.PieceText] != "hello" || joined[llm.PieceTool] != `read_file {"path":"a.go"}` || starts != 3 {
+		t.Fatalf("tail = %v (%d starts)", joined, starts)
+	}
+	if len(tap.got) != 9 { // one per chunk
+		t.Errorf("%d pieces", len(tap.got))
 	}
 }
 

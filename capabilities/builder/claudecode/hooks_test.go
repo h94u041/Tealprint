@@ -14,18 +14,16 @@ import (
 )
 
 // Claude Code is held to TealPrint's rules (spec 5.6, 7): every tool call is
-// judged through the hook, files stay in the project, changes are marked
-// before it may finish, and what the user says reaches it.
+// judged through the hook, files stay in the project, changes go on record by
+// themselves, and what the user says reaches it.
 func TestClaudeCodeIsHeldToTheRules(t *testing.T) {
 	root := t.TempDir()
 	os.WriteFile(filepath.Join(root, "damage.go"), []byte("package x\n\nconst crit = 2\n"), 0o644)
 	var permitted []string
 	var actions []build.Action
-	unmarked := []string{"damage.go"}
 	inbox := []llm.Message{{Role: "user", Text: "倍率改成 3"}}
 	job := build.Job{
-		Root:   root,
-		Blocks: []build.BlockRef{{ID: "combat", Name: "戰鬥", InScope: true}},
+		Root: root,
 		Permit: func(_ context.Context, command string) build.Permission {
 			permitted = append(permitted, command)
 			if strings.HasPrefix(command, "git push") {
@@ -39,7 +37,6 @@ func TestClaudeCodeIsHeldToTheRules(t *testing.T) {
 			}
 			return nil, false
 		},
-		Unmarked: func(context.Context) []string { return unmarked },
 		Inbox: func() []llm.Message {
 			in := inbox
 			inbox = nil
@@ -113,30 +110,16 @@ func TestClaudeCodeIsHeldToTheRules(t *testing.T) {
 	write, _ := json.Marshal(map[string]any{"file_path": "damage.go"})
 	_, post := call(HookInput{Event: "PostToolUse", Tool: "Edit", Input: write}, h.secret)
 	ctxText, _ := post["hookSpecificOutput"].(map[string]any)["additionalContext"].(string)
-	if !strings.Contains(ctxText, "倍率改成 3") || !strings.Contains(ctxText, "mark") {
+	if !strings.Contains(ctxText, "倍率改成 3") {
 		t.Errorf("after the edit: %q", ctxText)
 	}
-
-	// Unmarked changes: it may not finish.
-	_, stop := call(HookInput{Event: "Stop"}, h.secret)
-	if stop["decision"] != "block" || !strings.Contains(stop["reason"].(string), "damage.go") {
-		t.Fatalf("stop with unmarked changes = %v", stop)
-	}
-	// It marks the change: the diff since the construction began, on the block.
-	if _, err := h.mark(markInput{Paths: []string{"damage.go"}, Blocks: []string{"nope"}}); err == nil {
-		t.Error("an unknown block was accepted")
-	}
-	msg, err := h.mark(markInput{Paths: []string{"damage.go"}, Blocks: []string{"combat"}, Label: "暴擊倍率改成 2"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The change went on record: the diff since the construction began.
 	last := actions[len(actions)-1]
-	if last.Kind != "mark" || last.Mark.Op != build.OpModify || !strings.Contains(last.Mark.Detail, "+const crit = 2") || !strings.Contains(msg, "damage.go") {
+	if last.Kind != "mark" || last.Mark.Op != build.OpModify || !strings.Contains(last.Mark.Detail, "+const crit = 2") {
 		t.Fatalf("mark = %+v", last)
 	}
-	unmarked = nil
 	if _, stop := call(HookInput{Event: "Stop"}, h.secret); stop["decision"] != nil {
-		t.Fatalf("everything marked, it may finish: %v", stop)
+		t.Fatalf("nothing left to say, it may finish: %v", stop)
 	}
 }
 

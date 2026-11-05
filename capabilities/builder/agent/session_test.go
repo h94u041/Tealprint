@@ -31,7 +31,7 @@ func TestSessionControls(t *testing.T) {
 	}
 	var asked []build.Ask
 	job := build.Job{
-		Root: root, Prompt: "做 logo", Blocks: blocks,
+		Root: root, Prompt: "做 logo",
 		Inbox: func() []llm.Message {
 			k := len(m.seen)
 			said := inbox[k]

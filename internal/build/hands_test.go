@@ -69,7 +69,7 @@ func TestTheUserControlsCommands(t *testing.T) {
 	var remembered []string
 	p.Hands = hands.Settings{Level: hands.Standard, Root: dir}
 	p.Remember = func(c string) error { remembered = append(remembered, c); return nil }
-	if _, err := build.Approve(ctx, en, "cs"); err != nil {
+	if _, err := build.Approve(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
 	}
 	b := &askingBuilder{commands: []string{"go test ./...", "git push", "npm install left-pad", "mytool --fix", "curl http://x"}}
@@ -119,7 +119,7 @@ func TestTheUserCanStopTheBuilder(t *testing.T) {
 	dir := gitRepo(t)
 	p, en := setup(t, dir)
 	ctx := context.Background()
-	if _, err := build.Approve(ctx, en, "cs"); err != nil {
+	if _, err := build.Approve(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
 	}
 	b := &askingBuilder{started: make(chan struct{})}
@@ -127,7 +127,7 @@ func TestTheUserCanStopTheBuilder(t *testing.T) {
 	done := make(chan error)
 	go func() { done <- r.Build(ctx, p, "cs") }()
 	<-b.started
-	if !r.Stop("p") {
+	if !r.Stop("p", "") {
 		t.Fatal("nothing to stop")
 	}
 	if err := <-done; err != nil && !errors.Is(err, build.ErrStopped) {
@@ -138,7 +138,7 @@ func TestTheUserCanStopTheBuilder(t *testing.T) {
 	if d.Node.Attrs["status"] != policy.StatusFailed || !strings.Contains(res["error"].(string), "使用者停止") {
 		t.Fatalf("after stop: %v %v", d.Node.Attrs["status"], res["error"])
 	}
-	if r.Stop("p") {
+	if r.Stop("p", "") {
 		t.Error("a finished construction can still be stopped")
 	}
 }

@@ -1,13 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ActionEvent, CoreClient, CoreSession, Flow, FlowNode, ImageIn, UsageSum } from "./api/client";
-import Markdown from "./Markdown";
 import { QuestionBox } from "./FlowPanel";
+import Clamp from "./workbench/Clamp";
+import { DocText } from "./workbench/DocRefs";
+import { useAgent, useSlashMenu } from "./workbench/AgentCommands";
+import { Expand, Shut } from "./workbench/Shut";
+import { composing } from "./workbench/ime";
+import { IconClose, IconFile, IconHand } from "./workbench/Icons";
 
 // The conversation of one construction, like a Claude Code session: what you
 // asked (pictures included), what the builder says and does, its questions,
 // the changes it marked, and what TealPrint allowed or refused. While it works
 // you can talk to it, change its effort or model, and stop it; "/" opens the
-// command menu. Everything shown comes from the record.
+// command menu. Everything shown comes from the record. A long message shows
+// its first line and "…" until clicked (spec 27).
 
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const EFFORT_TEXT: Record<string, string> = { low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
@@ -16,7 +22,7 @@ const COMMANDS: { name: string; args?: string; text: string }[] = [
   { name: "/stop", text: "停止施工" },
   { name: "/effort", args: "low|medium|high|xhigh|max", text: "調整思考強度（下一回合起生效）" },
   { name: "/model", args: "模型", text: "切換模型（下一回合起生效）" },
-  { name: "/usage", text: "顯示這次施工的用量與估計花費" },
+  { name: "/usage", text: "顯示這次施工用了多少 token" },
   { name: "/help", text: "列出指令" },
 ];
 
@@ -32,6 +38,8 @@ export default function SessionView(props: {
   version: number;
   onClose: () => void;
   onOpenBlock: (id: string) => void;
+  /** 相關積木 (spec 28): this construction's blocks on the main screen. */
+  onOpenRelated: () => void;
   onHighlight: (blocks: string[]) => void;
   onChanged: () => Promise<void>;
 }) {
@@ -49,6 +57,12 @@ export default function SessionView(props: {
   const [showHelp, setShowHelp] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const agent = useAgent();
+  const slash = useSlashMenu(
+    text,
+    setText,
+    COMMANDS.map((c) => ({ name: c.name.slice(1), args: c.args, description: c.text, source: "local" })),
+  );
 
   useEffect(() => {
     client.actions(cs.id).then(setEvents).catch(() => {});
@@ -125,10 +139,13 @@ export default function SessionView(props: {
       case "/help":
         return setShowHelp((v) => !v);
     }
+    // The agent's own commands run on the project's conversation (R3).
+    if (agent.commandOf(line)) return agent.run(line.trim());
     setNote(`不認得的指令 ${name}，輸入 /help 看指令`);
   };
 
   const send = () => {
+    if (busy) return; // the box stays open for typing; sending waits
     const t = text.trim();
     if (t.startsWith("/")) {
       command(t);
@@ -157,7 +174,6 @@ export default function SessionView(props: {
     }
   };
 
-  const menu = text.startsWith("/") && !text.includes(" ") ? COMMANDS.filter((c) => c.name.startsWith(text.trim())) : [];
 
   return (
     <div className="session">
@@ -189,17 +205,20 @@ export default function SessionView(props: {
             </select>
           </label>
           {usage && (
-            <button className="usage-chip" onClick={() => setShowUsage((v) => !v)} title="用量與估計花費">
-              {tokens(usage.tokens.inputTokens + (usage.tokens.cacheRead ?? 0) + (usage.tokens.cacheWrite ?? 0))} in · {tokens(usage.tokens.outputTokens)} out · 約 US${usage.cost.toFixed(2)}
+            <button className="usage-chip" onClick={() => setShowUsage((v) => !v)} title="這次施工用了多少 token（含規劃）">
+              {tokens(usage.total)} tokens
             </button>
           )}
+          <button onClick={props.onOpenRelated} title="在主畫面只看這次施工的積木，和跟它們相連的積木">
+            相關積木
+          </button>
           {building && (
             <button className="danger" disabled={busy} onClick={() => run(() => client.stop(cs.id), "已停止施工")}>
               停止
             </button>
           )}
           <button className="close" onClick={props.onClose} title="關閉對話">
-            ✕
+            <IconClose size={14} />
           </button>
         </div>
         {showUsage && usage && <UsageDetail usage={usage} />}
@@ -210,14 +229,14 @@ export default function SessionView(props: {
           <div className="msg user">
             <div className="who">你</div>
             <div className="bubble">
-              {request.attrs.text}
+              <Clamp text={String(request.attrs.text ?? "")} />
               <Pictures client={client} list={request.attrs.images} />
             </div>
           </div>
         )}
         {a.notice && <div className="msg system notice">{a.notice}</div>}
         <div className="msg system">
-          提案：{a.goal}（{(a.items ?? []).length} 個積木要改{(a.newBlocks ?? []).length ? `、${a.newBlocks.length} 個新功能` : ""}）
+          提案：{a.goal}（{(a.items ?? []).length} 個積木要改{(a.newSentences ?? []).length ? `、${a.newBlocks.length} 個新功能` : ""}）
           {(a.scope ?? []).length > 0 && `，鎖定在「${a.scope.map((id: string) => props.names.get(id) ?? id).join("」「")}」`}
         </div>
 
@@ -226,21 +245,28 @@ export default function SessionView(props: {
         ))}
 
         {questions.filter((q) => q.attrs.status === "answered").length > 0 && (
-          <details className="msg system">
-            <summary>已回答的問題（{questions.filter((q) => q.attrs.status === "answered").length}）</summary>
-            {questions
-              .filter((q) => q.attrs.status === "answered")
-              .map((q) => (
-                <div key={q.id} className="answered-q">
-                  {q.attrs.text} → <b>{q.attrs.answer}</b>
-                </div>
-              ))}
-          </details>
+          <div className="msg system">
+            <Expand summary={`已回答的問題（${questions.filter((q) => q.attrs.status === "answered").length}）`}>
+              {questions
+                .filter((q) => q.attrs.status === "answered")
+                .map((q) => (
+                  <div key={q.id} className="answered-q">
+                    <DocText text={String(q.attrs.text ?? "")} /> → <b>{q.attrs.answer}</b>
+                  </div>
+                ))}
+            </Expand>
+          </div>
         )}
         {(a.status === "built" || a.status === "failed" || a.status === "confirmed") && (
           <div className={`msg system result ${a.status}`}>
             {statusText(a.status)}
-            {a.result?.summary ? `：${a.result.summary}` : ""}
+            {a.result?.summary ? (
+              <>
+                ：<DocText text={a.result.summary} />
+              </>
+            ) : (
+              ""
+            )}
           </div>
         )}
         <div ref={bottom} />
@@ -269,23 +295,12 @@ export default function SessionView(props: {
             ))}
           </ul>
         )}
-        {menu.length > 0 && (
-          <ul className="command-menu">
-            {menu.map((c) => (
-              <li key={c.name}>
-                <button onClick={() => setText(c.name + (c.args ? " " : ""))}>
-                  <code>{c.name}</code> {c.text}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
         {images.length > 0 && (
           <div className="thumbs">
             {images.map((img, i) => (
               <span key={i} className="thumb">
                 <img src={`data:${img.mediaType};base64,${img.data}`} alt="" />
-                <button onClick={() => setImages((list) => list.filter((_, j) => j !== i))}>✕</button>
+                <button onClick={() => setImages((list) => list.filter((_, j) => j !== i))}><IconClose size={12} /></button>
               </span>
             ))}
           </div>
@@ -294,7 +309,6 @@ export default function SessionView(props: {
           <textarea
             rows={2}
             value={text}
-            disabled={busy}
             placeholder={building ? "跟施工者說話（可以貼上圖片），/ 開指令選單" : "施工已結束：在這裡寫的會成為新的需求（同樣的功能範圍）"}
             onChange={(e) => setText(e.target.value)}
             onPaste={(e) => {
@@ -308,15 +322,17 @@ export default function SessionView(props: {
               }
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (!composing(e) && slash.onKey(e)) return;
+              if (e.key === "Enter" && !e.shiftKey && !composing(e)) {
                 e.preventDefault();
                 send();
               }
             }}
           />
+          {slash.menu}
           <div className="col">
             <button onClick={() => fileInput.current?.click()} title="附上圖片">
-              🖼
+              <IconFile size={14} />
             </button>
             <button className="primary" disabled={busy || (!text.trim() && images.length === 0)} onClick={send}>
               送出
@@ -358,13 +374,10 @@ function UsageDetail({ usage }: { usage: UsageSum }) {
       <div>
         模型呼叫 {usage.calls} 次：輸入 {tokens(t.inputTokens)}、輸出 {tokens(t.outputTokens)}、快取讀取 {tokens(t.cacheRead ?? 0)}、快取寫入 {tokens(t.cacheWrite ?? 0)}
       </div>
-      <div>
-        估計花費 US${usage.cost.toFixed(3)}
-        {usage.unknown > 0 && `（${usage.unknown} 次呼叫的模型沒有價格資料，沒算進去）`}
-      </div>
-      {Object.entries(usage.byModel).map(([m, c]) => (
+      <div>共 {tokens(usage.total)} tokens</div>
+      {Object.entries(usage.byModelTokens).map(([m, n]) => (
         <div key={m} className="hint">
-          {m}：US${c.toFixed(3)}
+          {m || "（未知模型）"}：{tokens(n)} tokens
         </div>
       ))}
     </div>
@@ -388,7 +401,7 @@ function Row(props: {
         <div className="msg user">
           <div className="who">你</div>
           <div className="bubble">
-            {p.text}
+            <Clamp text={String(p.text ?? "")} />
             <Pictures client={props.client} list={p.images} />
           </div>
         </div>
@@ -407,14 +420,14 @@ function Row(props: {
       if (p.decision === "allow" && p.by !== "user") return null;
       return (
         <div className={`msg system gate ${p.decision}`}>
-          ✋ {p.by === "user" ? `你回答「${p.answer}」：` : p.decision === "deny" ? "TealPrint 拒絕：" : "要你決定："}
+          <IconHand size={13} /> {p.by === "user" ? `你回答「${p.answer}」：` : p.decision === "deny" ? "TealPrint 拒絕：" : "要你決定："}
           <code>{p.command}</code> <span className="hint">{p.reason}</span>
         </div>
       );
     case "ChangeMarked":
       return (
         <div className="msg mark" onMouseEnter={() => props.onHighlight(p.blocks ?? [])} onMouseLeave={() => props.onHighlight([])}>
-          ✎ <span className={`op ${p.op}`}>{OP_TEXT[p.op] ?? p.op}</span> {p.label || p.path || p.command}
+          <span className={`op ${p.op}`}>{OP_TEXT[p.op] ?? p.op}</span> {p.label || p.path || p.command}
           {(p.blocks ?? []).map((b: string) => (
             <button key={b} className="chip block" onClick={() => props.onOpenBlock(b)}>
               {props.names.get(b) ?? b}
@@ -428,7 +441,7 @@ function Row(props: {
           <div className="msg agent">
             <div className="who">施工者</div>
             <div className="bubble">
-              <Markdown text={p.detail || p.summary} />
+              <Clamp markdown text={String(p.detail || p.summary || "")} />
             </div>
           </div>
         );
@@ -439,10 +452,15 @@ function Row(props: {
           <div className={`msg tool ${result?.payload.kind === "error" ? "error" : ""}`}>
             <button className="tool-head" onClick={() => setOpen((v) => !v)}>
               <span className="tool-name">{p.tool}</span> <span className="tool-arg">{p.summary}</span>
-              {r && <span className="tool-result">{r.kind === "error" ? "✗ " : "→ "}{r.summary}</span>}
+              {r && <span className="tool-result">{r.kind === "error" ? "失敗：" : ""}{r.summary}</span>}
             </button>
             {r && <Pictures client={props.client} list={r.images} />}
-            {open && r?.detail && <pre className="tool-detail">{r.detail}</pre>}
+            {open && r?.detail && (
+              <div className="tool-open">
+                <Shut onClick={() => setOpen(false)} />
+                <pre className="tool-detail">{r.detail}</pre>
+              </div>
+            )}
           </div>
         );
       }

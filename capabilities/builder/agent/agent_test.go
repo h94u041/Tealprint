@@ -47,26 +47,20 @@ func call(id, name string, input map[string]any) llm.ToolCall {
 
 func turn(calls ...llm.ToolCall) llm.Response { return llm.Response{ToolCalls: calls} }
 
-var blocks = []build.BlockRef{
-	{ID: "combat", Name: "戰鬥", Paths: []string{"src/damage.ts"}, InScope: true},
-	{ID: "crit", Name: "暴擊設定", Area: "戰鬥", InScope: true},
-	{ID: "save", Name: "存檔"},
-}
-
 func TestAgentEditsTheProject(t *testing.T) {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "src"), 0o755)
 	os.WriteFile(filepath.Join(root, "src", "damage.ts"), []byte("export const crit = 1;\r\nexport const base = 2;\r\n"), 0o644)
 	m := &script{turns: []llm.Response{
 		turn(call("1", "list_files", map[string]any{"path": ""}), call("2", "read_file", map[string]any{"path": "src/damage.ts"})),
-		turn(call("3", "edit_file", map[string]any{"path": "src/damage.ts", "old_text": "export const crit = 1;\nexport const base", "new_text": "export const crit = 2;\nexport const base", "block": "combat"})),
-		turn(call("4", "write_file", map[string]any{"path": "src/crit.ts", "content": "export const rate = 0.1;\n", "block": "暴擊設定"}),
+		turn(call("3", "edit_file", map[string]any{"path": "src/damage.ts", "old_text": "export const crit = 1;\nexport const base", "new_text": "export const crit = 2;\nexport const base"})),
+		turn(call("4", "write_file", map[string]any{"path": "src/crit.ts", "content": "export const rate = 0.1;\n"}),
 			call("5", "read_file", map[string]any{"path": "../outside.txt"})),
 		turn(call("6", "run_command", map[string]any{"command": "echo built", "purpose": "check"})),
 		turn(call("7", "finish", map[string]any{"summary": "暴擊倍率改成 2"})),
 	}}
 	var actions []build.Action
-	out, err := (&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "把暴擊倍率改成 2", Blocks: blocks}, func(a build.Action) { actions = append(actions, a) })
+	out, err := (&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "把暴擊倍率改成 2"}, func(a build.Action) { actions = append(actions, a) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,21 +86,18 @@ func TestAgentEditsTheProject(t *testing.T) {
 	if r := results(4); !strings.Contains(r[0].Content, "built") || !strings.Contains(r[0].Content, "結束碼 0") {
 		t.Errorf("command result = %+v", r[0])
 	}
-	// Every change is marked with its block, with the actual diff or content.
+	// Every change is recorded, with the actual diff or content.
 	var marks []string
 	for _, a := range actions {
 		if a.Kind == "mark" {
-			marks = append(marks, strings.Join(a.Blocks, "+")+":"+a.Mark.Op+":"+a.Mark.Path)
+			marks = append(marks, a.Mark.Op+":"+a.Mark.Path)
 			if a.Mark.Op == "modify" && (!strings.Contains(a.Mark.Detail, "-export const crit = 1;") || !strings.Contains(a.Mark.Detail, "+export const crit = 2;")) {
 				t.Errorf("diff = %s", a.Mark.Detail)
 			}
 		}
 	}
-	if strings.Join(marks, ",") != "combat:modify:src/damage.ts,crit:add:src/crit.ts" {
+	if strings.Join(marks, ",") != "modify:src/damage.ts,add:src/crit.ts" {
 		t.Errorf("marks = %v", marks)
-	}
-	if !strings.Contains(m.seen[0].Messages[0].Text, "combat 【這次的範圍】戰鬥") {
-		t.Errorf("the prompt does not list the blocks:\n%s", m.seen[0].Messages[0].Text)
 	}
 	if m.seen[0].Task != llm.TaskBuild || len(m.seen[0].Tools) < 9 {
 		t.Errorf("request = task %q, %d tools", m.seen[0].Task, len(m.seen[0].Tools))
@@ -126,10 +117,10 @@ func TestEditMustBeUnique(t *testing.T) {
 	root := t.TempDir()
 	os.WriteFile(filepath.Join(root, "a.go"), []byte("x := 1\nx := 1\n"), 0o644)
 	m := &script{turns: []llm.Response{
-		turn(call("1", "edit_file", map[string]any{"path": "a.go", "old_text": "x := 1", "new_text": "x := 2", "block": "combat"})),
-		turn(call("2", "edit_file", map[string]any{"path": ".git/config", "old_text": "a", "new_text": "b", "block": "combat"})),
+		turn(call("1", "edit_file", map[string]any{"path": "a.go", "old_text": "x := 1", "new_text": "x := 2"})),
+		turn(call("2", "edit_file", map[string]any{"path": ".git/config", "old_text": "a", "new_text": "b"})),
 	}}
-	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p", Blocks: blocks}, func(build.Action) {})
+	(&agent.Builder{LLM: m}).Build(context.Background(), build.Job{Root: root, Prompt: "p"}, func(build.Action) {})
 	last := func(i int) llm.ToolResult { msgs := m.seen[i].Messages; return msgs[len(msgs)-1].Results[0] }
 	if r := last(1); !r.IsError || !strings.Contains(r.Content, "出現 2 次") {
 		t.Errorf("ambiguous edit = %+v", r)
@@ -175,7 +166,7 @@ func TestAgentUsesHarnessTools(t *testing.T) {
 		Project: func(context.Context, string) (build.Project, error) {
 			return build.Project{ID: "p", Engine: en, Objects: st}, nil
 		},
-		Active: func(string) (string, bool) { return "cs", true },
+		Active: func(string, string) (string, bool) { return "cs", true },
 	})
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()

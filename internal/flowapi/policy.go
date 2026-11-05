@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 
 	"tealprint/internal/api"
@@ -25,6 +26,7 @@ func (h handlers) mountPolicy(s *api.Server) {
 	s.Handle("PUT /v1/projects/{pid}/policy/{point}", api.ProjectUserOnly, h.setPolicy)
 	s.Handle("POST /v1/projects/{pid}/policy/{point}/reset", api.ProjectUserOnly, h.resetPolicy)
 	s.Handle("GET /v1/projects/{pid}/focus", api.ProjectScoped, h.focus)
+	s.Handle("POST /v1/projects/{pid}/focus/{block}", api.ProjectUserOnly, h.touchFocus)
 }
 
 // note puts a notice on a ChangeSet (TealPrint did something without asking, or learned).
@@ -34,18 +36,29 @@ func note(ctx context.Context, p build.Project, csID, key, text string) {
 	}
 }
 
-func (h handlers) touchesFocus(p build.Project, csID string) bool {
+// touchesFocus reports whether a ChangeSet changes a block in Focus (F6: its level goes one step up).
+func (h handlers) touchesFocus(ctx context.Context, p build.Project, csID string) bool {
 	d, ok := p.Engine.Projection().Detail(csID)
 	if !ok {
 		return false
 	}
-	var items []map[string]any
-	for _, it := range listOf(d.Node.Attrs["items"]) {
-		items = append(items, it)
+	scores, err := build.FocusScores(ctx, p.Engine.Log())
+	if err != nil {
+		log.Printf("focus: %v", err)
+		return true // when unsure, ask
 	}
-	touches := false
-	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) { touches = build.TouchesFocus(g, csID, items) })
-	return touches
+	return build.TouchesFocus(ctx, p, build.FocusOf(scores), &d.Node)
+}
+
+func strsOf(v any) []string {
+	arr, _ := v.([]any)
+	var out []string
+	for _, x := range arr {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func listOf(v any) []map[string]any {
@@ -68,18 +81,22 @@ func (h handlers) autoApprove(ctx context.Context, pid string, p build.Project, 
 	}
 	level := build.Level(ctx, p.Engine.Log(), h.d.Safety, "changeset")
 	major := d.Node.Attrs["major"] == true || d.Node.Attrs["risk"] == "high"
-	switch {
-	case level == policy.Always || level == policy.AlwaysLocked:
-		return
-	case h.touchesFocus(p, csID):
-		note(ctx, p, csID, "held", "這個提案碰到你目前關注的積木（Focus），一定先問你")
-		return
-	case level == policy.IfMajor && major:
+	focus := h.touchesFocus(ctx, p, csID)
+	if focus {
+		level = build.Stricter(level)
+	}
+	if level == policy.Always || level == policy.AlwaysLocked || (level == policy.IfMajor && major) {
+		if focus {
+			note(ctx, p, csID, "held", "這個提案碰到你目前關注的積木（Focus），提問程度提高一級成「"+build.LevelText(level)+"」，所以先問你")
+		}
 		return
 	}
 	text := "依照提問程度「" + build.LevelText(level) + "」，這個不重大的提案自動開始施工；可以停止，也可以撤回。"
 	if major {
 		text = "依照提問程度「" + build.LevelText(level) + "」，這個提案自動開始施工；可以停止，也可以撤回。"
+	}
+	if focus {
+		text = "這個提案碰到 Focus，提問程度提高一級後是「" + build.LevelText(level) + "」，所以自動開始施工；可以停止，也可以撤回。"
 	}
 	note(ctx, p, csID, "notice", text)
 	note(ctx, p, csID, "autoApproved", "true")
@@ -108,7 +125,15 @@ func (h handlers) afterBuild(ctx context.Context, p build.Project, csID string) 
 	}
 	level := build.Level(ctx, p.Engine.Log(), h.d.Safety, "result")
 	major := d.Node.Attrs["major"] == true || d.Node.Attrs["risk"] == "high"
-	if level == policy.Always || level == policy.AlwaysLocked || h.touchesFocus(p, csID) || (level == policy.IfMajor && major) {
+	if h.touchesFocus(ctx, p, csID) {
+		level = build.Stricter(level)
+	}
+	// The blocks it built are now what you are looking at (F1); judged before, so the result is not compared with itself.
+	defer h.touchBuilt(ctx, p, d.Node)
+	if h.smoothResult(ctx, p, csID) {
+		return
+	}
+	if level == policy.Always || level == policy.AlwaysLocked || (level == policy.IfMajor && major) {
 		return
 	}
 	if level == policy.IfMajor {
@@ -120,6 +145,58 @@ func (h handlers) afterBuild(ctx context.Context, p build.Project, csID string) 
 		return
 	}
 	note(ctx, p, csID, "notice", "依照確認點「施工結果」的等級「"+build.LevelText(level)+"」，結果自動確認；可以撤回。")
+}
+
+// touchBuilt records the blocks a construction changed as attention.
+func (h handlers) touchBuilt(ctx context.Context, p build.Project, cs graph.Node) {
+	var blocks []string
+	res, _ := cs.Attrs["result"].(map[string]any)
+	for _, b := range build.OwnersOf(ctx, p, strsOf(res["changedFiles"])) {
+		if !slices.Contains(blocks, b) {
+			blocks = append(blocks, b)
+		}
+	}
+	sort.Strings(blocks)
+	if err := build.TouchFocus(ctx, p.Engine, events.ActorTealPrint, build.TouchBuilt, blocks); err != nil {
+		log.Printf("focus: %v", err)
+	}
+}
+
+// touchSetting records a manual setting on blocks as attention (F1).
+func (h handlers) touchSetting(ctx context.Context, p build.Project, blocks ...string) {
+	if err := build.TouchFocus(ctx, p.Engine, events.ActorUser, build.TouchSetting, blocks); err != nil {
+		log.Printf("focus: %v", err)
+	}
+}
+
+// paramBlocks are the blocks a parameter configures.
+func paramBlocks(ctx context.Context, p build.Project, param string) []string {
+	d, ok := p.Engine.Projection().Detail(param)
+	if !ok {
+		return nil
+	}
+	path, _ := d.Node.Attrs["path"].(string)
+	if b := build.OwnersOf(ctx, p, []string{path})[path]; b != "" {
+		return []string{b}
+	}
+	return nil
+}
+
+// markBlocks are the blocks a mark is on.
+func markBlocks(ctx context.Context, p build.Project, seq int64) []string {
+	marks, err := build.ReadMarks(ctx, p.Engine.Log())
+	if err != nil {
+		return nil
+	}
+	for _, m := range marks {
+		if m.Seq == seq {
+			if b := build.OwnersOf(ctx, p, []string{m.Path()})[m.Path()]; b != "" {
+				return []string{b}
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 // confirmProvisional makes provisional results definite: construction goes
@@ -137,6 +214,7 @@ func (h handlers) confirmProvisional(ctx context.Context, p build.Project, excep
 	for _, id := range ids {
 		if err := build.Confirm(ctx, p.Engine, id); err != nil {
 			log.Printf("confirm provisional %s: %v", id, err)
+			continue
 		}
 	}
 }
@@ -192,18 +270,42 @@ func (h handlers) policyState(w http.ResponseWriter, r *http.Request, p build.Pr
 	api.WriteJSON(w, http.StatusOK, map[string]any{"points": st.Points, "changes": st.Changes, "majorBlockCount": policy.MajorBlockCount, "feedbackThreshold": policy.FeedbackThreshold, "relaxAfter": build.FeedbackToRelax})
 }
 
-// focus lists the blocks in Focus now.
+// focus lists the blocks in Focus now, highest score first.
 func (h handlers) focus(w http.ResponseWriter, r *http.Request) {
 	p, ok := h.project(w, r)
 	if !ok {
 		return
 	}
-	out := []string{}
-	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
-		for id := range build.Focus(g) {
-			out = append(out, id)
-		}
-	})
-	sort.Strings(out)
-	api.WriteJSON(w, http.StatusOK, out)
+	list, err := build.FocusList(r.Context(), p)
+	if err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, map[string]any{"blocks": list, "threshold": build.FocusThreshold})
+}
+
+// touchFocus is you opening a block, or putting it in or out of Focus yourself.
+func (h handlers) touchFocus(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		api.WriteError(w, http.StatusBadRequest, err)
+		return
+	}
+	switch req.Kind {
+	case build.TouchOpen, build.TouchPin, build.TouchRemove:
+	default:
+		api.WriteError(w, http.StatusBadRequest, errors.New("kind is open, pin or remove"))
+		return
+	}
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	if err := build.TouchFocus(r.Context(), p.Engine, events.ActorUser, req.Kind, []string{r.PathValue("block")}); err != nil {
+		api.WriteError(w, status(err), err)
+		return
+	}
+	h.focus(w, r)
 }

@@ -1,28 +1,32 @@
 import { useMemo, useState } from "react";
-import type { DriftFinding, Skeleton, SkeletonNode } from "../api/client";
+import type { Skeleton, SkeletonNode } from "../api/client";
 import { IconBlocks, IconChevron, IconCollapse, IconSparkle, IconSync, StatusDot } from "./Icons";
+import { useFloats } from "./floats";
+import { KIND_ORDER, KIND_TEXT } from "./kinds";
 
-// The blueprint as an explorer tree, like VS Code's: feature areas fold open
-// to their features. Colours tell the state the way Git decorations do; a
-// count shows what needs you; a spinner shows what is being built.
+// The blocks as an explorer tree, like VS Code's, listed by what tig says they
+// are (spec 32): they fold open to their hashids or folders. A spinner shows what
+// is being built.
 
 const STATUS_TEXT: Record<string, string> = { constructed: "已施工", partial: "部分施工", planned: "還不存在（虛線）" };
 
 export default function Explorer(props: {
   projectName: string;
   skeleton: Skeleton | null;
-  issues: Map<string, DriftFinding[]>;
   building: Map<string, number>;
   activeBlock: string | null;
   /** Blocks in Focus and what contains them: a faint glow (spec 5.4). */
   focused?: Set<string>;
   onOpen: (id: string) => void;
   onHighlight: (ids: string[]) => void;
-  onBuildBlueprint: () => void;
+  onAnalyze: () => void;
+  /** Opens the 母層 page (item 6). */
+  onOpenRoot?: () => void;
 }) {
-  const { skeleton, issues, building } = props;
+  const { skeleton, building } = props;
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [legend, setLegend] = useState(false);
+  const floats = useFloats();
 
   const { roots, children } = useMemo(() => {
     const children = new Map<string, SkeletonNode[]>();
@@ -32,13 +36,9 @@ export default function Explorer(props: {
       if (n.parent) children.set(n.parent, [...(children.get(n.parent) ?? []), n]);
       else roots.push(n);
     }
-    // Core at the bottom, like the 3D stack; names within a layer.
-    roots.sort((a, b) => b.layer - a.layer || (a.name ?? "").localeCompare(b.name ?? ""));
-    for (const list of children.values()) list.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
+    roots.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
     return { roots, children };
   }, [skeleton]);
-
-  const issueCount = (id: string): number => (issues.has(id) ? 1 : 0) + (children.get(id) ?? []).reduce((n, c) => n + issueCount(c.id), 0);
 
   const toggle = (id: string) =>
     setClosed((s) => {
@@ -50,14 +50,13 @@ export default function Explorer(props: {
   const item = (n: SkeletonNode, depth: number) => {
     const kids = children.get(n.id) ?? [];
     const open = !closed.has(n.id);
-    const count = issueCount(n.id);
     const progress = building.get(n.id);
     return (
       <div key={n.id}>
         <div
-          className={`tree-row ${props.activeBlock === n.id ? "active" : ""} ${n.status ?? ""} ${n.provisional ? "provisional" : ""} ${count ? "has-issues" : ""} ${props.focused?.has(n.id) ? "focus" : ""}`}
-          style={{ paddingLeft: 8 + depth * 12 }}
-          title={`${n.name ?? n.id}${n.status ? ` · ${STATUS_TEXT[n.status]}` : ""}${n.provisional ? " · 暫定" : ""}${props.focused?.has(n.id) ? " · Focus（你目前關注的）" : ""}`}
+          className={`tree-row ${props.activeBlock === n.id ? "active" : ""} ${n.status ?? ""} ${props.focused?.has(n.id) ? "focus" : ""}`}
+          style={{ paddingLeft: 20 + depth * 12 }}
+          title={`${n.name ?? n.id}${n.status ? ` · ${STATUS_TEXT[n.status]}` : ""}${props.focused?.has(n.id) ? " · Focus（你目前關注的）" : ""}`}
           onClick={() => props.onOpen(n.id)}
           onMouseEnter={() => props.onHighlight([n.id])}
           onMouseLeave={() => props.onHighlight([])}
@@ -72,21 +71,20 @@ export default function Explorer(props: {
           >
             {kids.length > 0 && <IconChevron open={open} size={14} />}
           </span>
-          {depth === 0 ? <IconBlocks size={15} className="tree-icon area" /> : <StatusDot status={n.status} provisional={n.provisional} />}
+          {depth === 0 ? <IconBlocks size={15} className="tree-icon area" /> : <StatusDot status={n.status} />}
           <span className="tree-label">{n.name ?? n.id.slice(0, 8)}</span>
-          {depth === 0 && kids.length > 0 && <span className="tree-desc">{kids.length} 項</span>}
+          {floats.get(n.id)?.map((f) => (
+            <span key={f.key} className={`float-text ${f.tone}`} title={f.about}>
+              {f.text}
+            </span>
+          ))}
           <span className="tree-deco">
             {progress !== undefined && (
               <span className="deco-building" title="施工中">
                 <IconSync size={12} /> {Math.round(progress * 100)}%
               </span>
             )}
-            {count > 0 && (
-              <span className="deco-count" title="需要你處理">
-                {count}
-              </span>
-            )}
-            {!count && progress === undefined && n.status && <span className={`deco-letter ${n.status}`}>{n.status === "constructed" ? "C" : n.status === "partial" ? "P" : "·"}</span>}
+            {progress === undefined && n.status && <span className={`deco-letter ${n.status}`}>{n.status === "constructed" ? "C" : n.status === "partial" ? "P" : "·"}</span>}
           </span>
         </div>
         {open && kids.map((k) => item(k, depth + 1))}
@@ -100,7 +98,7 @@ export default function Explorer(props: {
       <div className="view-header">
         <span>積木</span>
         <span className="view-actions">
-          <button title="建立積木圖（AI 掃描程式碼提出，你批准後建立）" onClick={props.onBuildBlueprint}>
+          <button title="分析拆解：AI 讀整個專案，把還沒對照的程式寫成文句並對上 hashid（會先問你花費）" onClick={props.onAnalyze}>
             <IconSparkle size={14} />
           </button>
           <button title="全部摺疊" onClick={() => setClosed(new Set(roots.map((r) => r.id)))}>
@@ -108,22 +106,29 @@ export default function Explorer(props: {
           </button>
         </span>
       </div>
-      <div className="section-header">
+      {/* 母層 (item 6): the project itself, above the first level; it opens its page. */}
+      <div className="section-header root-row" role="button" tabIndex={0} title="母層：整個專案。點一下看 tig 對照算出的積木" onClick={props.onOpenRoot} onKeyDown={(e) => e.key === "Enter" && props.onOpenRoot?.()}>
         <IconChevron open size={14} />
+        <span className="root-tag">母層</span>
         <span>{props.projectName || "沒有開啟專案"}</span>
+        {roots.length > 0 && <span className="tree-desc">{roots.length} 塊</span>}
       </div>
       <div className="tree" role="tree">
         {!skeleton && <div className="view-empty">載入積木圖…</div>}
         {empty && (
-          <div className="view-empty">
-            這個專案還沒有積木圖。
-            <button className="vsc-button" onClick={props.onBuildBlueprint}>
-              建立積木圖
-            </button>
-            <div className="hint">AI 會掃描程式碼提出功能積木，你批准後才建立。</div>
-          </div>
+          <div className="view-empty hint">積木由文檔與 tig 的對照算出來。文檔寫了文句，這裡就有虛線積木。</div>
         )}
-        {roots.map((r) => item(r, 0))}
+        {KIND_ORDER.map((k) => {
+          const list = roots.filter((r) => r.origin === k);
+          return (
+            list.length > 0 && (
+              <div key={k}>
+                <div className="tree-kind">{KIND_TEXT[k]}</div>
+                {list.map((r) => item(r, 0))}
+              </div>
+            )
+          );
+        })}
       </div>
       <div className="section-header bottom" onClick={() => setLegend((v) => !v)}>
         <IconChevron open={legend} size={14} />
@@ -134,19 +139,10 @@ export default function Explorer(props: {
           <div>
             <StatusDot status="constructed" /> 已施工 <span className="deco-letter constructed">C</span>
           </div>
-          <div>
-            <StatusDot status="partial" /> 部分施工 <span className="deco-letter partial">P</span>
+                    <div>
+            <StatusDot status="planned" /> 文句還沒有程式（虛線，可以施工）
           </div>
-          <div>
-            <StatusDot status="planned" /> 還不存在（虛線，可以施工）
-          </div>
-          <div>
-            <StatusDot provisional /> <i>暫定（AI 提出，等你確認）</i>
-          </div>
-          <div>
-            <span className="deco-count">2</span> 需要你處理的問題
-          </div>
-          <div>
+                              <div>
             <IconSync size={12} /> 施工中與進度
           </div>
         </div>

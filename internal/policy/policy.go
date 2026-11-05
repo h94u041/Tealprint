@@ -48,6 +48,12 @@ var flowTypes = map[string]bool{"Request": true, "ChangeSet": true, "Question": 
 func Guard(actor, command string, n *graph.Node, attrs map[string]any) error {
 	user := actor == events.ActorUser
 	switch command {
+	case engine.ConfirmEdge:
+		if user {
+			return nil
+		}
+		return fmt.Errorf("%w: only the user can confirm this", engine.ErrForbidden)
+
 	case engine.ConfirmNode:
 		if user {
 			return nil
@@ -88,16 +94,24 @@ func Guard(actor, command string, n *graph.Node, attrs map[string]any) error {
 		}
 		// A block goes only through the removal check: changes it shares with
 		// other features are found first and asked about (spec 7, marks).
-		// TealPrint's own provisional blocks for unowned code, and the seed's
-		// blueprint sync, are exempt.
+		// TealPrint's own provisional blocks for unowned code, its own
+		// uncalibrated blocks from 檢視, and the seed's blueprint sync, are exempt.
 		if n.Type == "Block" && actor != events.ActorSeed {
 			origin, _ := n.Attrs["origin"].(string)
-			if origin != "unowned" && origin != "unowned-area" && n.Attrs["removal"] != "checked" {
+			own := actor == events.ActorTealPrint && OwnUnfolded(n)
+			if origin != "unowned" && origin != "unowned-area" && !own && n.Attrs["removal"] != "checked" {
 				return fmt.Errorf("%w: 移除積木要先檢查有沒有被其他功能包含的改動（請用「移除積木」）", engine.ErrForbidden)
 			}
 		}
 	}
 	return nil
+}
+
+// OwnUnfolded reports whether a block is 檢視's own suggestion (spec 30) that
+// the user has not calibrated: a later 檢視 that does not keep it may take it
+// away, as rolling back TealPrint's own suggestion would.
+func OwnUnfolded(n *graph.Node) bool {
+	return n != nil && n.Type == "Block" && n.Attrs["unfolded"] == true && n.Provisional && n.CreatedBy == events.ActorTealPrint
 }
 
 // Feedback is a memory's positive feedback count.
@@ -163,8 +177,6 @@ type SafetyNet struct {
 	BlockRollback bool // spec 8
 }
 
-const notWired = "還沒接上提問程度（積木圖上的虛線）"
-
 var defaults = []Point{
 	{Key: "changeset", Name: "ChangeSet（施工前）", Default: IfMajor, Adjustable: true},
 	{Key: "result", Name: "施工結果", Default: IfMajor, Adjustable: true},
@@ -172,14 +184,14 @@ var defaults = []Point{
 	{Key: "external", Name: "外部修改的歸屬", Default: Always, Governed: "施工前每個積木問一題；你的回答依情況種類學習"},
 	{Key: "rollback", Name: "回滾（含依賴範圍）", Default: AlwaysLocked},
 	{Key: "remove_shared", Name: "移除含共用改動的積木", Default: AlwaysLocked},
-	{Key: "focus", Name: "會影響 Focus 或手動設定的改動", Default: AlwaysLocked},
-	{Key: "ai_note", Name: "AI 筆記晉升", Default: Never, Governed: notWired},
-	{Key: "fact", Name: "工程事實晉升", Default: IfMajor, Governed: notWired},
-	{Key: "schedule", Name: "排程判斷（平行化）", Default: Notify, Governed: notWired},
+	{Key: "focus", Name: "會影響 Focus 的改動", Governed: "比當時的提問程度提高一級（例如重大才問時，碰到 Focus 的提案每次問）"},
+	{Key: "ai_note", Name: "AI 筆記晉升", Default: Never, Adjustable: true},
+	{Key: "fact", Name: "工程事實晉升", Default: IfMajor, Adjustable: true},
+	{Key: "schedule", Name: "排程判斷（平行化）", Default: Notify, Governed: "平行施工本身還不存在（每個專案一次一個施工）"},
 	{Key: "commands", Name: "施工者執行指令", Default: IfMajor, Governed: "依專案設定的施工者權限：危險的一律拒絕，安裝、網路、不認得的指令問你"},
-	{Key: "retry", Name: "實作錯誤自動重試", Default: Notify, Governed: notWired},
-	{Key: "background", Name: "背景工作（常駐時）", Default: Always, Governed: notWired},
-	{Key: "migration", Name: "匯入、版本遷移、穩定版升級", Default: Always, Governed: notWired},
+	{Key: "retry", Name: "實作錯誤自動重試", Default: Notify, Adjustable: true},
+	{Key: "background", Name: "背景工作（常駐時）", Default: Always, Governed: "常駐模式本身還不存在（積木圖上的虛線）"},
+	{Key: "migration", Name: "匯入、版本遷移、穩定版升級", Default: Always, Governed: "都是你按了才會進行，本身就是每次問"},
 }
 
 // Points returns every confirmation point with its effective level.

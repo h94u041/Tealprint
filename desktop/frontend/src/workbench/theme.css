@@ -1,59 +1,104 @@
-/* TealPrint's workbench theme, after VS Code's Dark Modern and Light Modern.
+/* TealPrint's workbench theme. The layout is VS Code's workbench; the look is
+   a data terminal read in long sessions (taste-skill app style
+   "data-terminal", seed 5344121):
+   - one neutral ground for all the chrome, the work area one step darker,
+     surfaces told apart by a tone step, never by a glow;
+   - colour only on data (the blueprint, construction marks, progress, status)
+     and on one thing: every selection is a 1px teal line, the blueprint's own
+     teal, on the edge nearest to what is selected;
+   - one face, Public Sans, with the Traditional Chinese text in Microsoft
+     JhengHei UI, tabular figures everywhere; the one primary action is
+     inverted (white on dark, near-black on light), never a brand fill.
    The --vsc-* tokens are the workbench; the older tokens (--bg, --panel,
    --line…) that the panels use are mapped onto them, so every panel follows
    the theme. The 3D blocks keep their teal lines: that is TealPrint's own art. */
 
-:root {
-  --vsc-font: "Segoe UI", "Microsoft JhengHei UI", "Microsoft JhengHei", system-ui, sans-serif;
-  --vsc-mono: "Cascadia Code", Consolas, "Courier New", monospace;
-  --teal: #2de2e6;
+@font-face {
+  font-family: "Public Sans";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("../fonts/public-sans-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Public Sans";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("../fonts/public-sans-latin-ext-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 
-/* Dark Modern (default) */
+:root {
+  --vsc-font: "Public Sans", "Microsoft JhengHei UI", "Microsoft JhengHei", system-ui, sans-serif;
+  --vsc-mono: "Cascadia Code", Consolas, "Courier New", monospace;
+  --teal: #2de2e6;
+  /* the one selection mark */
+  --select-line: 1px solid var(--teal);
+}
+
+/* Dark (default): true neutral darks, no navy, no slate */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --vsc-titlebar: #181818;
-  --vsc-activitybar: #181818;
-  --vsc-activitybar-fg: #d7d7d7;
-  --vsc-activitybar-inactive: #868686;
-  --vsc-sidebar: #181818;
-  --vsc-sidebar-header: #cccccc;
-  --vsc-editor: #1f1f1f;
-  --vsc-panel: #181818;
-  --vsc-statusbar: #181818;
-  --vsc-statusbar-fg: #cccccc;
-  --vsc-statusbar-busy: #cc6633;
-  --vsc-statusbar-busy-fg: #ffffff;
-  --vsc-border: #2b2b2b;
-  --vsc-fg: #cccccc;
-  --vsc-fg-strong: #e7e7e7;
-  --vsc-muted: #9d9d9d;
-  --vsc-accent: #0078d4;
-  --vsc-accent-fg: #ffffff;
-  --vsc-link: #4daafc;
-  --vsc-focus: #0078d4;
-  --vsc-input: #313131;
-  --vsc-input-border: #3c3c3c;
-  --vsc-button-2: #313131;
-  --vsc-hover: #2a2d2e;
-  --vsc-selected: #04395e;
-  --vsc-selected-inactive: #37373d;
-  --vsc-tab: #181818;
-  --vsc-tab-active: #1f1f1f;
-  --vsc-tab-fg: #9d9d9d;
-  --vsc-badge: #616161;
-  --vsc-error: #f85149;
-  --vsc-warning: #cca700;
-  --vsc-info: #3794ff;
-  --vsc-ok: #2ea043;
-  --vsc-widget: #202020;
-  --vsc-shadow: rgba(0, 0, 0, 0.36);
-  --vsc-scene: #141414;
-  --c-add: #6ee7a8;
-  --c-del: #ff5c7a;
-  --c-lit: #ffd166;
-  --c-uninstall: #ff9f6b;
+  --vsc-titlebar: #171719;
+  --vsc-activitybar: #171719;
+  --vsc-activitybar-fg: #ffffff;
+  --vsc-activitybar-inactive: #8a8c92;
+  --vsc-sidebar: #171719;
+  --vsc-sidebar-header: #e4e4e6;
+  --vsc-editor: #131217;
+  --vsc-panel: #171719;
+  --vsc-statusbar: #171719;
+  --vsc-statusbar-fg: #a9abb0;
+  /* busy is said by a word and a teal line, never by painting the bar */
+  --vsc-statusbar-busy: #171719;
+  --vsc-statusbar-busy-fg: #e4e4e6;
+  --vsc-border: #222224;
+  --vsc-fg: #e4e4e6;
+  --vsc-fg-strong: #ffffff;
+  --vsc-muted: #8a8c92;
+  /* the one primary action, inverted */
+  --vsc-accent: #f2f2f3;
+  --vsc-accent-fg: #131217;
+  --vsc-link: #7fe3e6;
+  --vsc-focus: #2de2e6;
+  --vsc-input: #131217;
+  --vsc-input-border: #3a3a3e;
+  --vsc-button-2: #212023;
+  --vsc-hover: #1f1e22;
+  --vsc-selected: #2a292e;
+  --vsc-selected-inactive: #212023;
+  --vsc-tab: #171719;
+  --vsc-tab-active: #131217;
+  --vsc-tab-fg: #8a8c92;
+  --vsc-badge: #3a3a3e;
+  --vsc-error: #e5566f;
+  --vsc-warning: #d9a441;
+  --vsc-info: #8a8c92;
+  --vsc-ok: #44a282;
+  --vsc-widget: #212023;
+  --vsc-shadow: rgba(0, 0, 0, 0.45);
+  --vsc-scene: #131217;
+  --c-add: #5fc39c;
+  --c-del: #e5566f;
+  --c-lit: #d9a441;
+  --c-uninstall: #e08a5a;
+  /* status pills: a hue on a dark tint of itself */
+  --pill-ok-bg: #1b2828;
+  --pill-ok-fg: #5fc39c;
+  --pill-bad-bg: #2c1a20;
+  --pill-bad-fg: #e5566f;
+  --pill-warn-bg: #2a2416;
+  --pill-warn-fg: #d9a441;
+  --pill-bg: #212023;
+  --pill-fg: #bdbdc0;
+  /* code colouring (the files view) */
+  --tok-kw: #569cd6;
+  --tok-str: #ce9178;
+  --tok-com: #6a9955;
+  --tok-num: #b5cea8;
 
   /* the panels' tokens */
   --bg: var(--vsc-input);
@@ -65,50 +110,62 @@
   --warn: var(--vsc-warning);
 }
 
-/* Light Modern */
+/* Light: the same terminal on white; the teal line darkened to read on white */
 :root[data-theme="light"] {
   color-scheme: light;
-  --vsc-titlebar: #f8f8f8;
-  --vsc-activitybar: #f8f8f8;
-  --vsc-activitybar-fg: #1f1f1f;
-  --vsc-activitybar-inactive: #616161;
-  --vsc-sidebar: #f8f8f8;
-  --vsc-sidebar-header: #3b3b3b;
+  --vsc-titlebar: #f6f6f7;
+  --vsc-activitybar: #f6f6f7;
+  --vsc-activitybar-fg: #111113;
+  --vsc-activitybar-inactive: #5f6066;
+  --vsc-sidebar: #f6f6f7;
+  --vsc-sidebar-header: #2b2b2e;
   --vsc-editor: #ffffff;
-  --vsc-panel: #f8f8f8;
-  --vsc-statusbar: #f8f8f8;
-  --vsc-statusbar-fg: #3b3b3b;
-  --vsc-statusbar-busy: #fd716c;
-  --vsc-statusbar-busy-fg: #ffffff;
-  --vsc-border: #e5e5e5;
-  --vsc-fg: #3b3b3b;
-  --vsc-fg-strong: #1f1f1f;
-  --vsc-muted: #6b6b6b;
-  --vsc-accent: #005fb8;
+  --vsc-panel: #f6f6f7;
+  --vsc-statusbar: #f6f6f7;
+  --vsc-statusbar-fg: #4b4c52;
+  --vsc-statusbar-busy: #f6f6f7;
+  --vsc-statusbar-busy-fg: #111113;
+  --vsc-border: #e6e6e8;
+  --vsc-fg: #2b2b2e;
+  --vsc-fg-strong: #111113;
+  --vsc-muted: #5f6066;
+  --vsc-accent: #1d1f20;
   --vsc-accent-fg: #ffffff;
-  --vsc-link: #005fb8;
-  --vsc-focus: #005fb8;
+  --vsc-link: #0b7f84;
+  --vsc-focus: #0c9ea3;
   --vsc-input: #ffffff;
-  --vsc-input-border: #cecece;
-  --vsc-button-2: #e5e5e5;
-  --vsc-hover: #f2f2f2;
-  --vsc-selected: #e8e8e8;
-  --vsc-selected-inactive: #e4e6f1;
-  --vsc-tab: #f8f8f8;
+  --vsc-input-border: #cfd0d4;
+  --vsc-button-2: #ececee;
+  --vsc-hover: #efeff1;
+  --vsc-selected: #e6e6e9;
+  --vsc-selected-inactive: #ececee;
+  --vsc-tab: #f6f6f7;
   --vsc-tab-active: #ffffff;
-  --vsc-tab-fg: #616161;
-  --vsc-badge: #cccccc;
-  --vsc-error: #e51400;
-  --vsc-warning: #bf8803;
-  --vsc-info: #1a85ff;
-  --vsc-ok: #2ea043;
-  --vsc-widget: #f8f8f8;
-  --vsc-shadow: rgba(0, 0, 0, 0.16);
+  --vsc-tab-fg: #5f6066;
+  --vsc-badge: #d9d9dc;
+  --vsc-error: #c4242a;
+  --vsc-warning: #92400e;
+  --vsc-info: #5f6066;
+  --vsc-ok: #247b50;
+  --vsc-widget: #ffffff;
+  --vsc-shadow: rgba(0, 0, 0, 0.14);
   --vsc-scene: #f3f4f6;
-  --c-add: #1a7f37;
-  --c-del: #cf222e;
-  --c-lit: #b07800;
+  --c-add: #247b50;
+  --c-del: #c4242a;
+  --c-lit: #92400e;
   --c-uninstall: #bc4c00;
+  --pill-ok-bg: #dcfae5;
+  --pill-ok-fg: #04250e;
+  --pill-bad-bg: #ffedea;
+  --pill-bad-fg: #831c1e;
+  --pill-warn-bg: #fffbeb;
+  --pill-warn-fg: #92400e;
+  --pill-bg: #ececee;
+  --pill-fg: #3a3b3f;
+  --tok-kw: #0000ff;
+  --tok-str: #a31515;
+  --tok-com: #008000;
+  --tok-num: #098658;
   --teal: #0c9ea3;
 }
 
@@ -121,19 +178,29 @@ body,
   color: var(--vsc-fg);
   font-family: var(--vsc-font);
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
   overflow: hidden;
 }
 
-/* VS Code-like scrollbars */
+/* Thin scrollbars that only show while the mouse is over the scrolling area */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 3px;
+}
+:hover::-webkit-scrollbar-thumb {
   background: rgba(121, 121, 121, 0.4);
 }
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 100, 100, 0.7);
+/* Chromium repaints the scrollbar only when the element's own style changes. */
+:hover {
+  --scrollbar-hot: 1;
+}
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background: rgba(121, 121, 121, 0.7);
 }
 ::-webkit-scrollbar-corner,
 ::-webkit-scrollbar-track {

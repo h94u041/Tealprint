@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import Glossary from "./Glossary";
 import type { CoreClient, MemoryItem, PolicyState, Skeleton } from "./api/client";
 import { LEVELS } from "./workbench/AskLevel";
 
@@ -71,7 +72,6 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
 
   return (
     <div className="detail memory">
-      <h2>工程記憶</h2>
       <p className="hint">決策、限制和未來方向會放進每次提案與施工的 context。你寫下的立刻是長期記憶；AI 的筆記要被沿用、沒有異議才會晉升。</p>
       {error && <div className="error">{error}</div>}
       <div className="form">
@@ -101,10 +101,11 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
           {items.map((m) => (
             <li key={m.id} className={`${m.tier} ${m.objected ? "objected" : ""}`}>
               <span className="tag">{TYPE[m.type] ?? m.type}</span> {m.text}
+              {m.notice && <div className="hint">{m.notice}</div>}
               <div className="hint">
                 {m.objected ? "你標成不對" : m.tier === "long-term" ? "長期記憶" : `待確認（正回饋 ${m.feedback}）`}
                 {" · "}
-                {m.blocks.length ? m.blocks.map((b) => names.get(b) ?? b).join("、") : "整個專案"}
+                {m.blocks.filter((b) => names.has(b)).map((b) => names.get(b)).join("、") || "整個專案"}
                 {!m.objected && (
                   <button className="link" onClick={() => object(m.id)}>
                     不對
@@ -115,6 +116,7 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
           ))}
         </ul>
       )}
+      <Glossary client={client} version={version} />
       {points.length > 0 && (
         <>
           <h3>確認點：什麼時候會問你</h3>

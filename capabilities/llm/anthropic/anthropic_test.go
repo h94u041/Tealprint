@@ -92,6 +92,37 @@ func TestRequestShapeAndParsing(t *testing.T) {
 	}
 }
 
+// recorder is a tap that keeps the pieces it gets.
+type recorder struct{ got []llm.Piece }
+
+func (r *recorder) Begin(llm.Call)          {}
+func (r *recorder) Piece(p llm.Piece)       { r.got = append(r.got, p) }
+func (r *recorder) End(llm.Response, error) {}
+
+// The tail (spec 23): every stream event as it came, and the reply token by token.
+func TestTheStreamGoesToTheTail(t *testing.T) {
+	var seen map[string]any
+	srv := server(t, "end_turn", &seen)
+	tap := &recorder{}
+	_, err := anthropic.New().Complete(llm.WithTap(context.Background(), tap), llm.Config{BaseURL: srv.URL, Model: anthropic.DefaultModel, APIKey: "sk-test"},
+		llm.Request{Messages: []llm.Message{{Role: "user", Text: "hi"}}, MaxTokens: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text strings.Builder
+	for _, p := range tap.got {
+		if p.Raw == "" || strings.Contains(p.Raw, "sk-test") {
+			t.Errorf("raw = %q", p.Raw)
+		}
+		if p.Kind == llm.PieceText {
+			text.WriteString(p.Text)
+		}
+	}
+	if len(tap.got) != 7 || text.String() != `{"ok":true}` {
+		t.Fatalf("%d pieces, reply %q", len(tap.got), text.String())
+	}
+}
+
 func TestRefusalIsAnError(t *testing.T) {
 	var seen map[string]any
 	srv := server(t, "refusal", &seen)

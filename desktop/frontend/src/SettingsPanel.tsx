@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Browser } from "@wailsio/runtime";
-import type { CoreSession, LLMService, LLMSettings, ProviderView } from "./api/client";
+import { viaClaudeCode, type CoreSession, type CoreSettings, type LLMService, type LLMSettings, type ProviderView } from "./api/client";
 
 /** Says in the user's words what went wrong and what to do (codes come from the core). */
 export function failureText(code: string | undefined, error: string, service?: LLMService): string {
@@ -36,13 +36,18 @@ function open(url: string) {
 const KIND_TEXT: Record<string, string> = {
   anthropic: "Claude（Anthropic）",
   "openai-compatible": "OpenAI 相容（OpenRouter、Ollama…）",
+  "gemini-cli": "Gemini CLI（本機）",
 };
 
 const TASK_TEXT: Record<string, string> = {
   plan: "需求變成提案",
   build: "施工（寫程式）",
+  chat: "對話（積木、專案；沒設定就跟規劃一樣）",
   memory: "記憶整理",
   terms: "名詞判斷",
+  understand: "讀懂專案",
+  verify: "驗證失敗判斷",
+  transcribe: "語音輸入（F9）",
 };
 
 interface Draft {
@@ -66,10 +71,18 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
   const [key, setKey] = useState("");
   const [result, setResult] = useState<{ ok: boolean; text: string; billing?: string } | null>(null);
   const [advanced, setAdvanced] = useState(false);
+  const [core, setCore] = useState<CoreSettings | null>(null);
 
   useEffect(() => {
     session.llmSettings().then(setSettings).catch((e) => setError(String(e)));
+    session.coreSettings().then(setCore).catch(() => setCore(null));
   }, [session]);
+
+  const setResident = (resident: boolean) =>
+    session
+      .putCoreSettings({ ...core, resident })
+      .then(setCore)
+      .catch((e) => setError(String(e)));
 
   const run = async (fn: () => Promise<LLMSettings>) => {
     setBusy(true);
@@ -112,10 +125,35 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
   if (!settings) return <div className="loading">{error ?? "載入設定…"}</div>;
 
   const current = settings.providers.find((p) => p.name === settings.default);
-  const currentPreset = settings.presets.find((p) => p.service === current?.name && p.model === current?.model);
+  const currentPreset = settings.presets.find((p) => p.service === current?.service && p.model === current?.model);
   const chosen = settings.presets.find((p) => p.id === (pick || currentPreset?.id)) ?? settings.presets[0];
   const service = settings.services.find((s) => s.name === chosen.service)!;
-  const hasKey = settings.providers.some((p) => p.name === service.name && p.hasKey);
+  // A provider added by hand for the same service counts: its key is reused.
+  const standing = settings.providers.find((p) => p.service === service.name);
+  const hasKey = !!standing?.hasKey || standing?.auth === "claude_login";
+  const anthropic = service.kind === "anthropic";
+
+  // The local Claude Code login: no key; every call goes through Claude Code.
+  const useLogin = async () => {
+    setBusy(true);
+    setError(null);
+    setResult({ ok: true, text: "儲存並測試中（會開一次 Claude Code）…" });
+    try {
+      const name = standing?.name ?? service.name;
+      await session.putProvider(name, { kind: service.kind, baseURL: service.baseURL ?? "", model: chosen.model, auth: "claude_login" });
+      setSettings(await session.setDefaultProvider(name));
+      const r = await session.testProvider(name);
+      setResult(r.ok ? { ok: true, text: "可以使用：本機 Claude Code 的登入（你的訂閱）" } : { ok: false, text: failureText(r.code, r.error ?? "", service) });
+    } catch (e) {
+      setResult(null);
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Back to the stored API key.
+  const useAPIKey = () =>
+    run(() => session.putProvider(standing!.name, { kind: service.kind, baseURL: service.baseURL ?? "", model: chosen.model, auth: "api_key" }));
 
   // Save the choice, then send a tiny test request so problems show up here, not mid-work.
   const use = async () => {
@@ -123,9 +161,10 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
     setError(null);
     setResult({ ok: true, text: "儲存並測試中…" });
     try {
-      setSettings(await session.usePreset(chosen.id, key.trim()));
+      const next = await session.usePreset(chosen.id, key.trim());
+      setSettings(next);
       setKey("");
-      const r = await session.testProvider(service.name);
+      const r = await session.testProvider(next.providers.find((p) => p.service === service.name)?.name ?? service.name);
       setResult(
         r.ok
           ? { ok: true, text: `可以使用：${chosen.label}` }
@@ -146,13 +185,28 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
       {error && <div className="error">{error}</div>}
 
       <p>
-        目前使用：<b>{currentPreset ? `${currentPreset.label}（${settings.services.find((s) => s.name === currentPreset.service)?.label}）` : current ? `${current.name} · ${current.model || "預設模型"}` : "還沒有設定"}</b>
+        目前使用：
+        <b>
+          {viaClaudeCode(current)
+            ? `Claude 訂閱，經由本機 Claude Code 代勞（${current?.auth === "claude_login" ? "Claude Code 的登入" : "訂閱 token"}；模型用 Claude Code 自己的預設）`
+            : currentPreset
+              ? `${currentPreset.label}（${settings.services.find((s) => s.name === currentPreset.service)?.label}）`
+              : current
+                ? `${current.name} · ${current.model || "預設模型"}`
+                : "還沒有設定"}
+        </b>
       </p>
+      {viaClaudeCode(current) && (
+        <p className="hint">訂閱不直接呼叫 API：規劃、文檔、積木對話、施工都由本機的 Claude Code 代勞，它只能用 TealPrint 給的工具，照 TealPrint 的規則執行。每個積木、專案各有一段對話，在積木與施工流程裡看得到，也能在 Claude Code 的 /resume 接續。</p>
+      )}
 
       <h3>選一個模型</h3>
       {settings.services.map((svc) => (
         <div key={svc.name} className="preset-group">
-          <div className="hint">{svc.label}</div>
+          <div className="hint">
+            {svc.label}
+            {svc.kind === "anthropic" && viaClaudeCode(current) && "（經由 Claude Code 代勞時用 Claude Code 自己的預設模型，這裡的選擇不影響）"}
+          </div>
           {settings.presets
             .filter((p) => p.service === svc.name)
             .map((p) => (
@@ -165,15 +219,20 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
       ))}
       <div className="form">
         <label>
-          {service.label} 的 API key
+          {anthropic ? `${service.label} 的 API key 或訂閱 token` : `${service.label} 的 API key`}
           <input
             type="password"
             autoComplete="off"
             value={key}
-            placeholder={hasKey ? "已儲存，留空表示不變" : "貼上 API key"}
+            placeholder={hasKey ? "已儲存，留空表示不變" : anthropic ? "貼上 API key 或訂閱 token" : "貼上 API key"}
             onChange={(e) => setKey(e.target.value)}
           />
         </label>
+        {anthropic && (
+          <p className="hint">
+            API key 用 API 額度計費（和 Claude 訂閱分開）。有 Claude 訂閱的話，貼上 <code>claude setup-token</code> 產生的訂閱 token（sk-ant-oat…），或直接用本機 Claude Code 的登入：TealPrint 會改請 Claude Code 代勞。
+          </p>
+        )}
         <div className="row">
           <button onClick={use} disabled={busy || (!hasKey && !key.trim())}>
             使用這個模型
@@ -182,6 +241,18 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
             取得 key
           </button>
         </div>
+        {anthropic && (
+          <div className="row">
+            <button onClick={useLogin} disabled={busy || standing?.auth === "claude_login"}>
+              用本機 Claude Code 的登入（不貼 key）
+            </button>
+            {viaClaudeCode(standing) && standing?.hasKey && standing.auth === "claude_login" && (
+              <button className="link" onClick={useAPIKey} disabled={busy}>
+                改回用已存的 key
+              </button>
+            )}
+          </div>
+        )}
         {result && (
           <div className={result.ok ? "hint" : "warn-box"}>
             {result.text}
@@ -213,13 +284,13 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
               />{" "}
               <b>{p.name}</b>
             </label>
-            <span className="state">{p.hasKey ? "key 已設定" : "沒有 key"}</span>
+            <span className="state">{p.auth === "claude_login" ? "本機 Claude Code 登入" : p.kind === "gemini-cli" ? "本機 Gemini CLI 登入" : p.auth === "local" ? "本地模型，不用 key" : p.auth === "subscription" ? "訂閱 token 已設定" : p.hasKey ? "key 已設定" : "沒有 key"}</span>
             <div className="hint">
               {KIND_TEXT[p.kind] ?? p.kind} · {p.model || "預設模型"}
               {p.baseURL ? ` · ${p.baseURL}` : ""}
             </div>
             <div className="row">
-              <button onClick={() => test(p.name)} disabled={!p.hasKey}>測試</button>
+              <button onClick={() => test(p.name)} disabled={!p.hasKey && p.auth !== "claude_login" && p.auth !== "local" && p.kind !== "gemini-cli"}>測試</button>
               <button onClick={() => edit(p)}>修改</button>
               <button onClick={() => run(() => session.deleteProvider(p.name))}>刪除</button>
               {tests[p.name] && <span className="hint">{tests[p.name]}</span>}
@@ -318,6 +389,21 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
         })}
       </ul>
       </>
+      )}
+
+      {core && (
+        <>
+          <h2>關閉視窗之後</h2>
+          <label className="check">
+            <input type="checkbox" checked={core.resident} onChange={(e) => setResident(e.target.checked)} />
+            常駐：關掉視窗後，TealPrint 留在系統匣
+          </label>
+          <p className="hint">
+            {core.resident
+              ? "關掉視窗後，核心留在系統匣：施工完成等你確認、施工失敗或停下時會通知你。點系統匣圖示可以再打開，右鍵選「結束」就會結束（有施工在跑時，等它完成）。"
+              : "關掉視窗後，TealPrint 會在施工完成後才結束，不會把施工做到一半丟下。"}
+          </p>
+        </>
       )}
     </div>
   );

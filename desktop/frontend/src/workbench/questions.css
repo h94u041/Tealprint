@@ -1,0 +1,85 @@
+/* Questions one at a time, laid out like Claude Code's, and the wait for the AI (spec 25). */
+.qsteps,
+.waiting {
+  font-family: "Segoe UI", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif;
+}
+.qsteps { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--vsc-border); border-radius: 8px; background: color-mix(in srgb, var(--vsc-fg) 3%, transparent); outline: none; }
+.qsteps:focus-visible { border-color: color-mix(in srgb, var(--teal) 60%, var(--vsc-border)); }
+.qs-lights { display: flex; align-items: center; gap: 4px; }
+.qsteps .qs-light { flex: 1; max-width: 56px; height: 6px; padding: 0; border: none; border-radius: 3px; background: color-mix(in srgb, var(--vsc-fg) 16%, transparent); cursor: pointer; transition: background 0.2s; }
+.qsteps .qs-light.done { background: var(--teal); }
+.qsteps .qs-light.send { max-width: 26px; }
+.qsteps .qs-light.now { box-shadow: 0 0 0 1px var(--teal); animation: qs-now 1.6s ease-in-out infinite; }
+@keyframes qs-now { 50% { opacity: 0.6; } }
+.qs-count { margin-left: 10px; font-size: 12px; color: var(--vsc-muted); white-space: nowrap; }
+.qs-head { display: flex; gap: 8px; align-items: center; }
+.qs-chip { display: inline-block; padding: 1px 9px; border-radius: 10px; font-size: 12px; line-height: 18px; color: var(--teal); background: color-mix(in srgb, var(--teal) 12%, transparent); border: 1px solid color-mix(in srgb, var(--teal) 35%, transparent); white-space: nowrap; }
+.qs-multi { font-size: 12px; color: var(--vsc-muted); }
+.qs-text { font-size: 16px; line-height: 1.6; font-weight: 600; letter-spacing: 0.01em; color: var(--vsc-fg-strong); }
+.qs-options { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.qs-option { display: grid; grid-template-columns: 14px 26px minmax(0, 1fr) auto; align-items: start; gap: 0 4px; padding: 7px 8px; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
+.qs-option.cursor { background: color-mix(in srgb, var(--vsc-fg) 6%, transparent); }
+.qs-option.picked { border-color: color-mix(in srgb, var(--teal) 55%, transparent); background: color-mix(in srgb, var(--teal) 9%, transparent); }
+.qs-pointer { color: var(--teal); font-weight: 700; line-height: 22px; }
+.qs-num { color: var(--vsc-muted); font-size: 13px; line-height: 22px; font-variant-numeric: tabular-nums; }
+.qs-option.picked .qs-num,
+.qs-option.cursor .qs-num { color: var(--teal); }
+.qs-box { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; vertical-align: -1px; border: 1px solid var(--vsc-input-border); border-radius: 2px; }
+.qs-box.on { border-color: var(--teal); color: var(--teal); }
+.qs-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.qs-label { font-size: 14.5px; line-height: 22px; font-weight: 600; color: var(--vsc-fg-strong); }
+.qs-desc { font-size: 13px; line-height: 1.55; color: var(--vsc-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-desc.open { white-space: normal; }
+.qs-detail { margin-top: 5px; padding: 6px 10px; font-size: 13px; line-height: 1.7; color: var(--vsc-fg); border-left: 2px solid color-mix(in srgb, var(--teal) 55%, transparent); border-radius: 0 4px 4px 0; background: color-mix(in srgb, var(--vsc-fg) 4%, transparent); }
+.qsteps .qs-more { display: inline-flex; align-self: start; margin-top: 1px; padding: 3px; border: none; border-radius: 4px; background: transparent; color: var(--vsc-muted); cursor: pointer; }
+.qsteps .qs-more:hover { color: var(--teal); background: color-mix(in srgb, var(--teal) 10%, transparent); }
+.qsteps .qs-option.own textarea { display: block; resize: none; field-sizing: content; min-height: 1.6em; max-height: 9em; width: 100%; box-sizing: border-box; padding: 4px 8px; font: inherit; font-size: 14px; color: var(--vsc-fg); background: var(--vsc-input); border: 1px solid var(--vsc-border); border-radius: 4px; }
+.qsteps .qs-option.own textarea:focus { outline: none; border-color: var(--teal); }
+.qs-nav { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 2px; }
+.qs-keys { flex: 1; min-width: 0; font-size: 12px; color: var(--vsc-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qsteps .qs-nav button { padding: 4px 14px; font: inherit; font-size: 13px; color: var(--vsc-fg); background: transparent; border: 1px solid var(--vsc-border); border-radius: 4px; cursor: pointer; }
+.qsteps .qs-nav button.primary { color: var(--vsc-accent-fg); border-color: var(--vsc-accent); background: var(--vsc-accent); font-weight: 500; }
+.qsteps .qs-nav button:disabled { opacity: 0.4; cursor: default; }
+/* One grid for every answer, so the questions line up whatever the chips' widths. */
+.qs-review { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 0; }
+.qs-review li { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; gap: 2px 10px; padding: 7px 8px; border-radius: 6px; cursor: pointer; }
+.qs-review li > :not(.qs-chip) { grid-column: 2; }
+.qs-review li:hover { background: color-mix(in srgb, var(--vsc-fg) 6%, transparent); }
+.qs-review .qs-chip { grid-row: span 2; align-self: start; justify-self: start; }
+.qs-q { font-size: 13px; color: var(--vsc-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-a { font-size: 14px; font-weight: 600; color: var(--vsc-fg-strong); }
+.qs-a.missing { font-weight: 400; color: var(--warn); }
+.qsteps.compact { gap: 8px; margin-top: 6px; padding: 10px; }
+.qsteps.compact .qs-text { font-size: 14px; }
+.qsteps.compact .qs-label { font-size: 13px; }
+.qsteps.compact .qs-keys { display: none; }
+.qsteps.compact .qs-option { grid-template-columns: 10px 22px minmax(0, 1fr) auto; padding: 5px 6px; }
+
+/* The wait: lights with the percentage, a floating line, what came last, a box to add to it. */
+.waiting { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--teal) 35%, var(--vsc-border)); border-radius: 8px; background: color-mix(in srgb, var(--teal) 4%, transparent); }
+.wait-lights { display: flex; align-items: center; gap: 3px; }
+.wait-lights span { flex: 1; max-width: 22px; height: 8px; border-radius: 2px; background: color-mix(in srgb, var(--vsc-fg) 12%, transparent); transition: background 0.3s, box-shadow 0.3s; }
+.wait-lights span.on { background: var(--teal); }
+.wait-lights span.now { animation: wait-now 1s ease-in-out infinite; }
+@keyframes wait-now { 50% { background: color-mix(in srgb, var(--teal) 60%, transparent); } }
+.wait-lights b { min-width: 3.2em; margin-left: 8px; font-size: 13px; color: var(--teal); font-variant-numeric: tabular-nums; }
+.wait-status { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 13px; }
+.wait-spin { flex: none; width: 1em; text-align: center; font-weight: 700; color: var(--teal); }
+.wait-verb { font-weight: 600; white-space: nowrap; color: var(--vsc-fg-strong); animation: wait-shimmer 2.2s ease-in-out infinite; }
+@keyframes wait-shimmer { 50% { opacity: 0.55; } }
+.wait-meta { font-size: 12px; color: var(--vsc-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wait-line { font-family: var(--vsc-mono); font-size: 12px; color: var(--vsc-muted); opacity: 0.9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wait-add { display: flex; align-items: flex-end; gap: 6px; margin-top: 2px; }
+.waiting .wait-add textarea { resize: none; field-sizing: content; min-height: 1.6em; max-height: 8em; flex: 1; min-width: 0; padding: 4px 8px; font: inherit; font-size: 13px; color: var(--vsc-fg); background: var(--vsc-input); border: 1px solid var(--vsc-border); border-radius: 4px; }
+.waiting .wait-add textarea:focus { outline: none; border-color: var(--teal); }
+.waiting .wait-add button { padding: 3px 12px; font: inherit; font-size: 13px; color: var(--teal); background: color-mix(in srgb, var(--teal) 10%, transparent); border: 1px solid var(--teal); border-radius: 4px; cursor: pointer; }
+.waiting .wait-add button:disabled { opacity: 0.4; cursor: default; }
+.wait-added { font-size: 12px; color: var(--teal); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A wait opened from one line (spec 27): its box extends out to the right. */
+.waiting { position: relative; }
+.wait-add.extend { animation: wait-extend 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+@keyframes wait-extend { from { clip-path: inset(0 100% 0 0); opacity: 0.3; } to { clip-path: inset(0 0 0 0); opacity: 1; } }
+.waiting.compact { gap: 5px; margin-top: 6px; padding: 8px 10px; }
+.waiting.compact .wait-lights span { height: 6px; }
+.waiting.compact .wait-status { font-size: 13px; }
+.waiting.compact .wait-meta { margin-left: auto; }

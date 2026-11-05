@@ -1,18 +1,16 @@
 package build
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
-	"tealprint/internal/drift"
+	"github.com/h94u041/tig"
 	"tealprint/internal/events"
-	"tealprint/internal/graph"
 	"tealprint/internal/ids"
 	"tealprint/internal/store"
 )
@@ -33,12 +31,8 @@ func init() {
 }
 
 // TakeBaseline records the code as it is now as what TealPrint last left.
-// Without Git there is no baseline (constructions need Git anyway).
 func TakeBaseline(ctx context.Context, p Project, reason string) error {
-	if out, err := git(ctx, p.Root, "rev-parse", "--is-inside-work-tree"); err != nil || strings.TrimSpace(string(out)) != "true" {
-		return nil
-	}
-	snap, err := TakeSnapshot(ctx, p.Root, p.Objects)
+	snap, err := TakeSnapshot(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -71,7 +65,15 @@ func AdvanceBaseline(ctx context.Context, p Project, paths []string, reason stri
 	if err != nil {
 		return err
 	}
+	if snap.Tree != "" {
+		if snap, err = withFiles(ctx, p, snap, paths); err != nil {
+			return err
+		}
+	}
 	for _, path := range paths {
+		if snap.Tree != "" {
+			break
+		}
 		delete(snap.Sizes, path)
 		data, err := os.ReadFile(filepath.Join(p.Root, filepath.FromSlash(path)))
 		if err != nil {
@@ -144,15 +146,14 @@ func ExternalChanges(ctx context.Context, p Project) (string, []ExternalChange, 
 	if err != nil {
 		return "", nil, err
 	}
-	paths, err := changedSince(ctx, p.Root, snap)
+	paths, err := Changed(ctx, p, snap)
 	if err != nil {
 		return "", nil, err
 	}
-	var owners map[string]string
-	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) { owners = drift.Owners(g, paths) })
+	owners := OwnersOf(ctx, p, paths)
 	var out []ExternalChange
 	for _, path := range paths {
-		before, existed := snapshotContent(ctx, p.Root, snap, p.Objects, path)
+		before, existed := snapshotContent(ctx, p, snap, path)
 		after, err := os.ReadFile(filepath.Join(p.Root, filepath.FromSlash(path)))
 		exists := err == nil
 		c := ExternalChange{Path: path, Block: owners[path]}
@@ -177,66 +178,6 @@ func ExternalChanges(ctx context.Context, p Project) (string, []ExternalChange, 
 
 func normalize(b []byte) string { return strings.ReplaceAll(string(b), "\r\n", "\n") }
 
-// changedSince lists files that differ from the snapshot, also when HEAD moved
-// (the user committed in between).
-func changedSince(ctx context.Context, root string, snap Snapshot) ([]string, error) {
-	changed, err := Changed(ctx, root, snap)
-	if err != nil {
-		return nil, err
-	}
-	head := ""
-	if out, err := git(ctx, root, "rev-parse", "HEAD"); err == nil {
-		head = strings.TrimSpace(string(out))
-	}
-	if snap.Head == "" || head == "" || head == snap.Head {
-		return changed, nil
-	}
-	seen := map[string]bool{}
-	for _, c := range changed {
-		seen[c] = true
-	}
-	out, err := git(ctx, root, "diff", "--name-only", "-z", snap.Head, head)
-	if err != nil {
-		return changed, nil
-	}
-	for _, p := range bytes.Split(out, []byte{0}) {
-		path := string(p)
-		if path == "" || seen[path] {
-			continue
-		}
-		if _, wasDirty := snap.Saved[path]; wasDirty {
-			continue // Changed compared it with its saved content already
-		}
-		before, existed := snapshotContent(ctx, root, snap, nil, path)
-		after, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
-		if existed != (err == nil) || (existed && normalize(before) != normalize(after)) {
-			changed = append(changed, path)
-			seen[path] = true
-		}
-	}
-	sort.Strings(changed)
-	return changed, nil
-}
-
-// snapshotContent is a file's content at the snapshot, and whether it existed.
-func snapshotContent(ctx context.Context, root string, snap Snapshot, objects store.Objects, path string) ([]byte, bool) {
-	if saved, wasDirty := snap.Saved[path]; wasDirty {
-		if saved == "" || objects == nil {
-			return nil, saved != ""
-		}
-		data, err := objects.GetObject(ctx, saved)
-		return data, err == nil
-	}
-	if snap.Head == "" {
-		return nil, false
-	}
-	blob, err := git(ctx, root, "cat-file", "blob", snap.Head+":"+path)
-	if err != nil {
-		return nil, false
-	}
-	return blob, true
-}
-
 // RecordExternal records external changes as the user's "外部修改" marks on
 // their blocks (the diff, rollable on its own); the baseline moves forward
 // for those files.
@@ -247,7 +188,7 @@ func RecordExternal(ctx context.Context, p Project, hash string, changes []Exter
 	}
 	var drafts []events.Draft
 	for _, c := range changes {
-		before, _ := snapshotContent(ctx, p.Root, snap, p.Objects, c.Path)
+		before, _ := snapshotContent(ctx, p, snap, c.Path)
 		after, _ := os.ReadFile(filepath.Join(p.Root, filepath.FromSlash(c.Path)))
 		var detail string
 		switch c.Op {
@@ -285,7 +226,26 @@ func RecordExternal(ctx context.Context, p Project, hash string, changes []Exter
 	for _, c := range changes {
 		paths = append(paths, c.Path)
 	}
-	return AdvanceBaseline(ctx, p, paths, "記下外部修改")
+	if p.Joined() && snap.Tree != "" && len(paths) > 0 {
+		repo := p.Tig()
+		tree, err := repo.With(ctx, snap.Tree, paths)
+		if err == nil {
+			intent := "記下外部修改"
+			if note != "" {
+				intent += "：" + note
+			}
+			err = putEditCommit(ctx, repo, intent, tig.ResultDone, Snapshot{Tree: snap.Tree}, Snapshot{Tree: tree}, events.ActorUser, nil)
+		}
+		if err != nil {
+			log.Printf("tig: external changes: %v", err)
+		}
+	}
+	if err := AdvanceBaseline(ctx, p, paths, "記下外部修改"); err != nil {
+		return err
+	}
+	// A document among them: its edited lines get new marks.
+	_, err = SyncLines(ctx, p, events.ActorUser, "外部修改的文檔換上新的行標記")
+	return err
 }
 
 // RollbackExternal puts files back to how TealPrint last left them.
@@ -294,7 +254,7 @@ func RollbackExternal(ctx context.Context, p Project, hash string, paths []strin
 	if err != nil {
 		return err
 	}
-	return Restore(ctx, p.Root, snap, p.Objects, paths)
+	return Restore(ctx, p, snap, paths)
 }
 
 // LineDiff is a unified-style diff of two texts (+ and - lines with a little
