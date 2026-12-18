@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import type { CoreClient, Reminder } from "./api/client";
+import { errorWords } from "./workbench/errors";
+import ErrorLine from "./workbench/ErrorLine";
 
 // Future directions brought up when you touch a block (spec 6): opening it,
 // sending a request for it, or a proposal reaching it. Review opens the
@@ -42,7 +44,7 @@ export default function Reminders(props: {
     setErr(null);
     fn().then(
       () => setReload((n) => n + 1),
-      (e) => setErr(String(e)),
+      (e) => setErr(errorWords(e)),
     );
   };
   return (
@@ -70,7 +72,7 @@ export default function Reminders(props: {
           </span>
         </div>
       ))}
-      {err && <div className="error-text">{err}</div>}
+      {err && <ErrorLine text={err} />}
     </div>
   );
 }

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { AIDecision, CoreClient } from "../api/client";
 import { DocText } from "./DocRefs";
 import { RemoteButton } from "./AgentCommands";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // The head of 施工 (W1, W2): how many constructions are running and how many
 // wait on you, the 暢通 switch (the AI decides in your place), and what it
@@ -57,7 +59,7 @@ export default function FlowHead(props: { client: CoreClient; version: unknown; 
       const s = await client.updateProject({ smooth: !smooth });
       setSmooth(!!s.project.smooth);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
   const changeParallel = async (n: number) => {
@@ -66,7 +68,7 @@ export default function FlowHead(props: { client: CoreClient; version: unknown; 
       const s = await client.updateProject({ parallel: n });
       setParallel(s.project.parallel || 1);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
 
@@ -105,7 +107,7 @@ export default function FlowHead(props: { client: CoreClient; version: unknown; 
         暢通
       </label>
       <RemoteButton className="flow-chip remote" />
-      {error && <div className="error-text">{error}</div>}
+      {error && <ErrorLine text={error} />}
       {open && (
         <div className="decision-pop">
           <div className="decision-title">AI 替你做的決定</div>

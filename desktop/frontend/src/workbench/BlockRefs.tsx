@@ -1,5 +1,7 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import type { SkeletonNode } from "../api/client";
+import { RefText } from "./Chips";
+import { cutsAName } from "./refs";
 
 // Features named in what is said link to their block (item 6): in a reply,
 // 「問候」 or 問候 opens the block's tab, so you see where the thing talked
@@ -41,7 +43,7 @@ export function BlockText({ text }: { text: string }) {
     let last = 0;
     for (const m of text.matchAll(refs.find)) {
       const node = refs.blocks.find((b) => b.name!.trim() === m[0]);
-      if (!node) continue;
+      if (!node || cutsAName(text, m.index!, m.index! + m[0].length)) continue;
       if (m.index! > last) out.push(text.slice(last, m.index));
       out.push(node);
       last = m.index! + m[0].length;
@@ -50,12 +52,13 @@ export function BlockText({ text }: { text: string }) {
     if (last < text.length) out.push(text.slice(last));
     return out;
   }, [text, refs]);
-  if (!refs || !pieces) return <>{text}</>;
+  if (!refs) return <>{text}</>;
+  if (!pieces) return <RefText text={text} />;
   return (
     <>
       {pieces.map((p, i) =>
         typeof p === "string" ? (
-          p
+          <RefText key={i} text={p} />
         ) : (
           <span
             key={i}

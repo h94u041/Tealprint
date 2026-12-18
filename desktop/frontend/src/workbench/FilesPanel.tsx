@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { CoreClient, FileEntry } from "../api/client";
 import { fileTree, type TreeDir } from "./code";
 import { IconChevron, IconCollapse, IconFile, IconFolder, IconRefresh } from "./Icons";
+import { errorWords } from "./errors";
 
 // 檔案 (spec 28): the project's files as tig tracks them, like VS Code's
 // explorer. Each file shows, faintly, the block that owns it; opening one
@@ -35,7 +36,7 @@ export default function FilesPanel(props: {
         setTruncated(r.truncated);
         setError(null);
       })
-      .catch((e) => live && setError(String(e)));
+      .catch((e) => live && setError(errorWords(e)));
     return () => {
       live = false;
     };

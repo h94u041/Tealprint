@@ -48,6 +48,8 @@ type Info struct {
 	// PermissionMode is how the builder works right now (hands.Modes; "" asks
 	// by the rules): it can change during construction (item 2).
 	PermissionMode string `json:"permissionMode,omitempty"`
+	// AutoPort: when a service's port is taken, find a free one without asking.
+	AutoPort bool `json:"autoPort,omitempty"`
 	// Parallel is how many constructions build at once (並行施工; 0 or 1:
 	// one at a time, in the project folder; more: each in its own workspace).
 	Parallel int `json:"parallel,omitempty"`
@@ -55,7 +57,7 @@ type Info struct {
 	// BuilderClaudeCode (Claude Code, held to the same rules).
 	Builder string `json:"builder,omitempty"`
 	// MCPSources are MCP servers plugged in as reference (U8), such as a
-	// tig's `tigprint mcp`: the builders and the planning conversations use them.
+	// tig's `tigwx mcp`: the builders and the planning conversations use them.
 	MCPSources []mcpsrc.Source `json:"mcpSources,omitempty"`
 	// Smooth is 暢通 (W1): the AI decides in the user's place what would be
 	// asked about constructions, and records each decision.

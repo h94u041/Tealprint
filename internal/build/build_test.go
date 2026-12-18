@@ -70,9 +70,9 @@ func (f *fakeBuilder) Name() string { return "fake" }
 func (f *fakeBuilder) Build(_ context.Context, job build.Job, on func(build.Action)) (build.Outcome, error) {
 	f.prompts = append(f.prompts, job.Prompt)
 	on(build.Action{Kind: "tool", Tool: "Edit", Summary: "src/combat/damage.ts"})
-	put(f.dir, "src/combat/damage.ts", "export const crit = 2;\n")
-	put(f.dir, "src/combat/crit.ts", "export const rate = 0.1;\n")
-	put(f.dir, "src/map/grid.ts", "export const size = 10;\n") // out of scope
+	put(job.Root, "src/combat/damage.ts", "export const crit = 2;\n")
+	put(job.Root, "src/combat/crit.ts", "export const rate = 0.1;\n")
+	put(job.Root, "src/map/grid.ts", "export const size = 10;\n") // out of scope
 	return build.Outcome{Summary: "加入暴擊"}, nil
 }
 
@@ -117,7 +117,7 @@ func setup(t *testing.T, dir string) (build.Project, *engine.Engine) {
 			"doneWhen": []string{"暴擊時傷害加倍"},
 		}}),
 	)
-	p := build.Project{ID: "p", Root: dir, Engine: en, Objects: st}
+	p := build.Project{ID: "p", Root: dir, Engine: en, Objects: st, Cache: t.TempDir()}
 	return p, en
 }
 
@@ -157,8 +157,18 @@ func TestApproveBuildCheckConfirm(t *testing.T) {
 		t.Errorf("outside = %s", out)
 	}
 
-	if err := build.Confirm(ctx, en, "cs"); err != nil {
+	// A candidate: the project has not changed, until it is accepted.
+	if got := read(t, dir, "src/combat/damage.ts"); got != "export const crit = 1;\n" {
+		t.Errorf("the project changed before it was accepted: %q", got)
+	}
+	if err := build.Confirm(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
+	}
+	if got := read(t, dir, "src/combat/damage.ts"); got != "export const crit = 2;\n" {
+		t.Errorf("accepted, not in the project: %q", got)
+	}
+	if got := read(t, dir, "src/combat/crit.ts"); got != "export const rate = 0.1;\n" {
+		t.Errorf("accepted, new file not in the project: %q", got)
 	}
 	rule, _ := en.Projection().Detail("rule")
 	if policy.Feedback(&rule.Node) != 1 {
@@ -179,6 +189,12 @@ func TestUndoRestoresTheWorkingTree(t *testing.T) {
 	r := &build.Runner{Builder: &fakeBuilder{dir: dir}, Tokens: &tokens{}, MCPURL: func(string) string { return "" }}
 	if err := r.Build(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
+	}
+	if err := build.Merge(ctx, p, "cs", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, dir, "src/combat/damage.ts"); got != "export const crit = 2;\n" {
+		t.Errorf("not merged: %q", got)
 	}
 	if err := build.Undo(ctx, p, "cs"); err != nil {
 		t.Fatal(err)

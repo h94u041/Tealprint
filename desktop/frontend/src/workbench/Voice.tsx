@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { CoreSession } from "../api/client";
+import { errorWords } from "./errors";
 
 // Hold F9 to speak into whatever box you are typing in (U2, U3): the
 // recording goes to the core, a provider with an API key turns it into text,
@@ -73,7 +74,7 @@ export default function Voice({ session, onOpenSettings }: { session: CoreSessio
           } else if (r.needKey) hint("語音輸入需要 API key：在設定加入 OpenAI（或其他 OpenAI 相容、能轉寫語音的服務）的 key", true);
           else hint(r.ok ? "沒有聽到內容" : `轉成文字失敗：${r.error ?? ""}`);
         } catch (e) {
-          hint(`轉成文字失敗：${String(e)}`);
+          hint(`轉成文字失敗：${errorWords(e)}`);
         }
       };
       target.current = box;

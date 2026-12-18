@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { fuzzy, span } from "./finder";
 import { composing } from "./ime";
 
 // The command palette, like VS Code's: Ctrl+P opens blocks by name, ">"
@@ -11,6 +12,8 @@ export interface Command {
   category: string;
   label: string;
   keys?: string;
+  /** Other words it goes by, for finding it. */
+  keywords?: string;
   run: () => void;
 }
 
@@ -28,26 +31,6 @@ export interface QuickItem {
 export type PaletteMode =
   | { kind: "quick"; prefix: string }
   | { kind: "input"; prompt: string; placeholder: string; onSubmit: (text: string) => void };
-
-/** Fuzzy match: the query's letters in order; returns their positions or null. */
-export function fuzzy(text: string, query: string): number[] | null {
-  const t = text.toLowerCase();
-  const q = query.toLowerCase().replace(/\s+/g, "");
-  const hits: number[] = [];
-  let from = 0;
-  for (const ch of q) {
-    const at = t.indexOf(ch, from);
-    if (at < 0) return null;
-    hits.push(at);
-    from = at + 1;
-  }
-  return hits;
-}
-
-/** How far a match spreads: the first matched character to the last. */
-export function span(hits: number[]): number {
-  return hits.length ? hits[hits.length - 1] - hits[0] : 0;
-}
 
 function Highlight({ text, hits }: { text: string; hits: number[] }) {
   const set = new Set(hits);
@@ -120,6 +103,8 @@ export default function CommandPalette(props: {
       .map((it) => ({ it, hits: it.pinned ? ([] as number[]) : fuzzy(it.label, q) }))
       .filter((r) => r.hits)
       .sort((a, b) => (a.it.pinned !== b.it.pinned ? (a.it.pinned ? -1 : 1) : a.hits!.length && b.hits!.length ? a.hits![0] - b.hits![0] : 0))
+      // A project can have thousands of files; typing narrows it, so the list need not hold them all.
+      .slice(0, 200)
       .map((r) => ({ key: r.it.id, text: r.it.label, hits: r.hits!, detail: r.it.detail, run: r.it.run, section: r.it.section }));
   }, [query, mode, props.commands, props.items, commandsMode, searchMode, searchText, found]);
 
@@ -150,7 +135,7 @@ export default function CommandPalette(props: {
           ref={input}
           className="palette-input"
           value={query}
-          placeholder={mode.kind === "input" ? mode.placeholder : commandsMode ? "輸入指令名稱" : searchMode ? "輸入要找的文字（積木、名詞、記憶、施工標記、文件、程式碼）" : props.search ? "輸入積木名稱開啟它；> 執行指令；% 全文檢索" : "輸入積木名稱開啟它，或輸入 > 執行指令"}
+          placeholder={mode.kind === "input" ? mode.placeholder : commandsMode ? "輸入指令名稱" : searchMode ? "輸入要找的文字（積木、名詞、記憶、施工標記、文件、程式碼）" : props.search ? "輸入積木、hashid 或意圖開啟它；> 執行指令；% 全文檢索" : "輸入名稱開啟它，或輸入 > 執行指令"}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
             if (composing(e)) return; // the input method picks the word
@@ -171,7 +156,7 @@ export default function CommandPalette(props: {
           <div className="palette-list" ref={list}>
             {results.length === 0 && (
               <div className="palette-empty">
-                {commandsMode ? "沒有符合的指令" : searchMode ? (!searchText ? "輸入要找的文字" : found?.q === searchText ? "沒有找到" : "搜尋中…") : "沒有符合的積木"}
+                {commandsMode ? "沒有符合的指令" : searchMode ? (!searchText ? "輸入要找的文字" : found?.q === searchText ? "沒有找到" : "搜尋中…") : "沒有符合的項目"}
               </div>
             )}
             {results.map((r, i) => (

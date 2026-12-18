@@ -3,6 +3,8 @@ import type { CoreClient, Flow } from "../api/client";
 import { changeSetFeature, QuestionBox, STEPPED } from "../FlowPanel";
 import { IconQuestion } from "./Icons";
 import { QuestionSteps } from "./Questions";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // A proposal's questions on the main screen (spec 27): the side bar keeps
 // one line with 「回答 N 題」; here the planner's questions go one at a time
@@ -46,7 +48,7 @@ export default function AnswerPage(props: {
       await client.answer(qid, text);
       await props.reload();
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -98,7 +100,7 @@ export default function AnswerPage(props: {
       {asIs.map((q) => (
         <QuestionBox key={q.id} q={q} busy={busy} onAnswer={(ans) => answer(q.id, ans)} />
       ))}
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorLine text={error} />}
     </div>
   );
 }

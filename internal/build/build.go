@@ -25,6 +25,7 @@ import (
 	"tealprint/internal/llm"
 	"tealprint/internal/mcpsrc"
 	"tealprint/internal/memory"
+	"tealprint/internal/plan"
 	"tealprint/internal/policy"
 	"tealprint/internal/store"
 )
@@ -138,6 +139,10 @@ type Project struct {
 	Parallel func() int
 	// Sources are the MCP servers the project plugs in as reference (U8).
 	Sources []mcpsrc.Source
+	// AutoPort says whether a taken port is moved without asking, as it is now;
+	// SetAutoPort is 「之後不需詢問」. Either may be nil.
+	AutoPort    func() bool
+	SetAutoPort func(bool) error
 	// Remember stores a command the user allowed for good.
 	Remember func(command string) error
 	// Decide is set when the project is 暢通 (W1): the AI answers in the
@@ -170,8 +175,6 @@ type Runner struct {
 	Finished func(p Project, csID, goal, status string, stopped bool)
 
 	mu sync.Mutex
-	// locks keep a project's snapshots, merges and baseline one at a time.
-	locks map[string]*sync.Mutex
 	// active maps project id -> the ChangeSets being built, for MCP context.
 	active map[string][]string
 	// sessions are the running constructions' live controls, by ChangeSet.
@@ -212,21 +215,9 @@ func (r *Runner) Busy() bool {
 	return r.building > 0
 }
 
-func (r *Runner) lock(projectID string) *sync.Mutex {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.locks == nil {
-		r.locks = map[string]*sync.Mutex{}
-	}
-	if r.locks[projectID] == nil {
-		r.locks[projectID] = &sync.Mutex{}
-	}
-	return r.locks[projectID]
-}
-
 // locked runs f holding the project's lock.
 func (r *Runner) locked(projectID string, f func()) {
-	l := r.lock(projectID)
+	l := projectLock(projectID)
 	l.Lock()
 	defer l.Unlock()
 	f()
@@ -288,7 +279,9 @@ type DriftSummary struct {
 }
 
 // Build runs an approved ChangeSet to completion. It never returns before the
-// ChangeSet is marked built or failed (unless the ChangeSet cannot be read).
+// ChangeSet is marked built or failed, unless the ChangeSet cannot be read, or what
+// it was planned on has changed and someone has to say what to do (ErrStalePins):
+// it is then still approved and has not started.
 func (r *Runner) Build(ctx context.Context, p Project, csID string) error {
 	r.mu.Lock()
 	r.building++
@@ -300,8 +293,7 @@ func (r *Runner) Build(ctx context.Context, p Project, csID string) error {
 	}()
 	// 施工鍊: first what it needs is finished; the ones needing nothing go
 	// first, as many at once as the project builds (並行施工).
-	inPlace, ok := r.waitTurn(ctx, p, csID)
-	if !ok {
+	if !r.waitTurn(ctx, p, csID) {
 		if err := ctx.Err(); err != nil {
 			return err // the core is stopping
 		}
@@ -309,6 +301,17 @@ func (r *Runner) Build(ctx context.Context, p Project, csID string) error {
 	}
 	defer r.woken(p.ID) // after its place is free: the waiting ones look again
 	defer r.give(p.ID)
+	// It may have waited a long time: is what it was planned on still so?
+	if stale, err := StalePins(ctx, p, csID); err != nil {
+		log.Printf("施工 %s 的依據：%v", csID, err)
+	} else if len(stale) > 0 {
+		if p.Decide == nil {
+			return fmt.Errorf("%w: %s", ErrStalePins, csID)
+		}
+		if err := RepinSmooth(ctx, p, csID, stale); err != nil {
+			return err
+		}
+	}
 	r.setActive(p.ID, csID)
 	if cs, ok := p.Engine.Projection().Detail(csID); ok {
 		r.openSession(csID, str(cs.Node.Attrs["effort"]), str(cs.Node.Attrs["model"]))
@@ -323,13 +326,13 @@ func (r *Runner) Build(ctx context.Context, p Project, csID string) error {
 	if cs.Node.Attrs["status"] != policy.StatusApproved {
 		return fmt.Errorf("build: ChangeSet %s is %v, not approved", csID, cs.Node.Attrs["status"])
 	}
-	if err := r.set(ctx, p, csID, map[string]any{"status": policy.StatusBuilding, "startedAt": time.Now().UTC().Format(time.RFC3339)}); err != nil {
+	if err := r.set(ctx, p, csID, map[string]any{"status": policy.StatusBuilding, "startedAt": time.Now().UTC().Format(time.RFC3339), "review": nil}); err != nil {
 		return err
 	}
 
 	runCtx, cancel := context.WithCancelCause(ctx)
 	r.setCancel(p.ID, csID, cancel)
-	res, err := r.run(runCtx, p, csID, inPlace)
+	res, err := r.run(runCtx, p, csID)
 	stopped := errors.Is(context.Cause(runCtx), ErrStopped)
 	r.setCancel(p.ID, csID, nil)
 	cancel(nil)
@@ -343,18 +346,12 @@ func (r *Runner) Build(ctx context.Context, p Project, csID string) error {
 	} else if res.Tests.Ran && !res.Tests.Passed {
 		status = policy.StatusFailed
 	}
-	// The code as TealPrint now leaves it: later changes outside TealPrint are
-	// measured from here (spec 9).
-	r.locked(p.ID, func() {
-		if err := AdvanceBaseline(context.WithoutCancel(ctx), p, res.ChangedFiles, "施工結束"); err != nil {
-			log.Printf("baseline after %s: %v", csID, err)
-		}
-	})
 	// Not building any more before the final status is visible: whoever reads
 	// "built" may act on the project right away.
 	r.clearActive(p.ID, csID)
 	r.progress(ctx, p, csID, "done", 1, statusMessage(status))
-	err = r.set(ctx, p, csID, map[string]any{"status": status, "result": res, "finishedAt": time.Now().UTC().Format(time.RFC3339)})
+	// A candidate: it stays out of the project until it is accepted (pool.go).
+	err = r.set(ctx, p, csID, map[string]any{"status": status, "result": res, "candidate": true, "finishedAt": time.Now().UTC().Format(time.RFC3339)})
 	if r.Finished != nil {
 		r.Finished(p, csID, str(cs.Node.Attrs["goal"]), status, stopped)
 	}
@@ -380,22 +377,21 @@ func retryHeld(ctx context.Context, p Project, csID string) string {
 
 func statusMessage(status string) string {
 	if status == policy.StatusBuilt {
-		return "施工完成，等你確認"
+		return "施工完成，等你接受"
 	}
 	return "施工沒有成功，請看結果"
 }
 
-// run builds a construction: in the project folder (inPlace), or in its own
-// workspace whose changes are merged into the project folder when it ends,
-// whatever way it ends (as building in place would leave them).
-func (r *Runner) run(ctx context.Context, p Project, csID string, inPlace bool) (res Result, err error) {
+// run builds a construction in its own workspace, on what it stands on. Whatever way
+// it ends, what it left is kept as a tree and the project folder has not changed.
+func (r *Runner) run(ctx context.Context, p Project, csID string) (res Result, err error) {
 	res = Result{ChangedFiles: []string{}}
 	var binding Binding // the builder's latest report
 	var bindingMu sync.Mutex
 
 	r.progress(ctx, p, csID, "snapshot", 0.05, "記下施工前的狀態")
 	var snap Snapshot
-	r.locked(p.ID, func() { snap, err = Snap(ctx, p, tig.ReasonBefore, "") })
+	r.locked(p.ID, func() { snap, err = groundOf(ctx, p, csID) })
 	if err != nil {
 		return res, err
 	}
@@ -404,40 +400,48 @@ func (r *Runner) run(ctx context.Context, p Project, csID string, inPlace bool) 
 		return res, err
 	}
 
-	// bp is where the builder works: the project, or its workspace.
-	bp := p
-	merged := inPlace
-	mergeNow := func() error {
-		if merged {
+	r.progress(ctx, p, csID, "workspace", 0.07, "準備這次施工自己的工作區")
+	bp, w, werr := openWorkspace(ctx, p, csID, snap)
+	defer w.close()
+	if werr != nil {
+		return res, fmt.Errorf("準備施工的工作區：%w", werr)
+	}
+	// keep records what the workspace holds now, before it goes.
+	kept := false
+	keep := func() error {
+		if kept {
 			return nil
 		}
-		merged = true
-		var files []string
-		var err error
-		r.locked(p.ID, func() { files, err = merge(context.WithoutCancel(ctx), p, bp, snap) })
-		if err == nil {
-			res.ChangedFiles = files
+		kept = true
+		c := context.WithoutCancel(ctx)
+		changed, err := Changed(c, bp, snap)
+		if err != nil {
+			return err
 		}
-		return err
-	}
-	if !inPlace {
-		r.progress(ctx, p, csID, "workspace", 0.07, "準備這次施工自己的工作區（同時施工）")
-		ws, w, werr := openWorkspace(ctx, p, csID, snap)
-		defer w.close()
-		if werr != nil {
-			return res, fmt.Errorf("準備施工的工作區：%w", werr)
-		}
-		bp = ws
-		defer func() {
-			if merr := mergeNow(); merr != nil {
-				if err == nil {
-					err = merr
-				} else {
-					err = fmt.Errorf("%w；%w", err, merr)
-				}
+		res.ChangedFiles = ownFiles(changed)
+		bindingMu.Lock()
+		report := binding
+		bindingMu.Unlock()
+		attrs := map[string]any{"binding": report, "builderActor": actorOf(r.builderFor(p))}
+		if len(res.ChangedFiles) > 0 {
+			var after Snapshot
+			r.locked(p.ID, func() { after, err = Snap(c, bp, tig.ReasonAfter, events.ActorAgent) })
+			if err != nil {
+				return err
 			}
-		}()
+			attrs["tigAfter"] = after.Tree
+		}
+		return r.set(c, p, csID, attrs)
 	}
+	defer func() {
+		if kerr := keep(); kerr != nil {
+			if err == nil {
+				err = kerr
+			} else {
+				err = fmt.Errorf("%w；%w", err, kerr)
+			}
+		}
+	}()
 
 	task, used := TaskPrompt(p, csID)
 	if err := r.set(ctx, p, csID, map[string]any{"memoryUsed": used, "snapshot": res.Snapshot}); err != nil {
@@ -527,64 +531,22 @@ func (r *Runner) run(ctx context.Context, p Project, csID string, inPlace bool) 
 	}
 
 	r.progress(ctx, p, csID, "checks", 0.9, "比對變更與積木圖")
-	var changed []string
-	if inPlace {
-		if changed, err = Changed(ctx, p, snap); err != nil {
-			return res, err
-		}
-	} else {
-		r.progress(ctx, p, csID, "merge", 0.88, "把工作區的變更合併進專案")
-		if err := mergeNow(); err != nil {
-			return res, err
-		}
-		changed = res.ChangedFiles
-	}
-	res.ChangedFiles = changed
-	var after Snapshot
-	if len(changed) > 0 {
-		// A key moment in tig; failing it does not fail the construction. The
-		// history shows the construction as the change between the two.
-		var serr error
-		r.locked(p.ID, func() { after, serr = Snap(ctx, p, tig.ReasonAfter, events.ActorAgent) })
-		if serr == nil {
-			r.set(ctx, p, csID, map[string]any{"tigAfter": after.Tree})
-		}
+	if err := keep(); err != nil {
+		return res, err
 	}
 	// What it changed beyond its set is recorded and joins the set (spec 32):
-	// the commits about to be written name those files too.
-	res.Outside = outsideSet(p, csID, changed)
+	// the commits written when it is accepted name those files too.
+	res.Outside = outsideSet(p, csID, res.ChangedFiles)
 	if len(res.Outside) > 0 {
 		r.set(ctx, p, csID, map[string]any{"setOutside": res.Outside})
-	}
-	// The design and the code are bound: commits and hashids (spec 31).
-	bindingMu.Lock()
-	report := binding
-	bindingMu.Unlock()
-	if p.Joined() && (len(changed) > 0 || len(report.Marks) > 0) {
-		r.progress(ctx, p, csID, "tig", 0.93, "把改動綁到文檔的文句")
-		r.locked(p.ID, func() {
-			var terr error
-			res.Commits, res.DocsMarked, terr = r.writeCommits(ctx, p, csID, snap, after, changed, report)
-			if terr != nil {
-				log.Printf("tig after %s: %v", csID, terr)
-				res.TigError = terr.Error()
-			}
-		})
-	}
-	ForgetPicture(p)
-	// How far the code is from the design: tig's own report (spec 31).
-	if a, err := p.Tig().Analyze(ctx, ""); err == nil {
-		rep := a.Report
-		res.Drift = DriftSummary{Errors: len(rep.Broken), Warnings: len(rep.Stale)}
 	}
 	// Term drift: only what this construction changed (spec 9).
 	if r.Terms != nil && len(res.ChangedFiles) > 0 {
 		r.progress(ctx, p, csID, "terms", 0.95, "檢查名詞是否一致")
-		if fs, err := CheckTerms(ctx, r.Terms, p, snap, res.ChangedFiles); err != nil {
+		if fs, err := CheckTerms(ctx, r.Terms, bp, snap, res.ChangedFiles); err != nil {
 			log.Printf("terms after %s: %v", csID, err)
 		} else {
 			res.Terms = fs
-			res.Drift.Warnings += len(fs)
 		}
 	}
 	return res, nil
@@ -652,6 +614,12 @@ func TaskPrompt(p Project, csID string) (string, []string) {
 func setPrompt(cs *graph.Node) string {
 	var b strings.Builder
 	b.WriteString("\n## 這次施工的集合\n這是這次施工需要的全部關聯，由 tig 算出來的。先讀這裡列的檔案，不用通讀專案。\n")
+	pinOf := map[string]string{}
+	for _, p := range list(cs.Attrs["pins"]) {
+		if str(p["intent"]) != "" {
+			pinOf[str(p["text"])] = str(p["ref"])
+		}
+	}
 	if news := list(cs.Attrs["newSentences"]); len(news) > 0 {
 		b.WriteString("\n### 要成真的文句（已經寫進文檔，還沒有 hashid）\n")
 		for _, s := range news {
@@ -659,16 +627,30 @@ func setPrompt(cs *graph.Node) string {
 			if u := str(s["under"]); u != "" {
 				fmt.Fprintf(&b, "（%s）", u)
 			}
+			if ref := pinOf[str(s["text"])]; ref != "" {
+				fmt.Fprintf(&b, "〔%s〕", ref)
+			}
 			b.WriteString("\n")
 		}
 	}
+	if base := plan.BaseOf(cs); base.Kind == plan.BaseCandidate {
+		fmt.Fprintf(&b, "\n這次接在「%s」上：工作區已經有它的改動，它還沒有被接受。\n", base.Goal)
+	}
 	set, _ := cs.Attrs["set"].(map[string]any)
 	if ss := list(set["sentences"]); len(ss) > 0 {
-		b.WriteString("\n### 相關的文句\n")
+		b.WriteString("\n### 相關的文句（〔〕裡是這次依據的意圖版本）\n")
 		for _, s := range ss {
 			fmt.Fprintf(&b, "- %s", str(s["text"]))
 			if ids := strs(s["ids"]); len(ids) > 0 {
 				fmt.Fprintf(&b, "（%s）", strings.Join(ids, " "))
+			}
+			var refs []string
+			for _, it := range list(s["intents"]) {
+				revision, _ := it["revision"].(float64)
+				refs = append(refs, fmt.Sprintf("%s#%d", str(it["short"]), int(revision)))
+			}
+			if len(refs) > 0 {
+				fmt.Fprintf(&b, "〔%s〕", strings.Join(refs, " "))
 			}
 			b.WriteString("\n")
 		}

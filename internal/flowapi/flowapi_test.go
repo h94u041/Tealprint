@@ -58,7 +58,7 @@ type builder struct{ root string }
 func (b builder) Name() string { return "fake" }
 func (b builder) Build(_ context.Context, job build.Job, on func(build.Action)) (build.Outcome, error) {
 	on(build.Action{Kind: "tool", Tool: "Write", Summary: "src/combat/crit.ts"})
-	os.WriteFile(filepath.Join(b.root, "src", "combat", "crit.ts"), []byte("export const crit = 2;\n"), 0o644)
+	os.WriteFile(filepath.Join(job.Root, "src", "combat", "crit.ts"), []byte("export const crit = 2;\n"), 0o644)
 	on(build.Action{Kind: "mark", Mark: &build.Mark{Op: build.OpAdd, Path: "src/combat/crit.ts", Detail: "export const crit = 2;"}})
 	return build.Outcome{Summary: "done"}, nil
 }
@@ -649,7 +649,8 @@ func TestWorkingDocumentComesFirst(t *testing.T) {
 	list := func(k string) []map[string]any {
 		path := "/flow"
 		if k == "documents" {
-			path = "/docs"
+			// The list carries no texts unless asked (2026-11-20 P4).
+			path = "/docs?content=1"
 		}
 		_, raw := call("GET", path, nil)
 		var out []map[string]any
@@ -732,6 +733,14 @@ func TestWorkingDocumentComesFirst(t *testing.T) {
 		d := list("documents")
 		return d[0]["version"].(float64) == version+1 && openQ("doc_changed") != nil
 	})
+	// tig writing its marks is not an edit: the document follows, and nobody is asked.
+	call("POST", "/questions/"+openQ("doc_changed")["id"].(string)+"/answer", map[string]string{"answer": "只記下來"})
+	until("the answer", func() bool { return openQ("doc_changed") == nil })
+	os.WriteFile(filepath.Join(root, ".tealprint", "tealprint.md"), []byte("# 遊戲\n\n## 目的\n公開發行，支援手機。 <tig l=\"05df3c\"/>\n"), 0o644)
+	until("the marks", func() bool { return list("documents")[0]["version"].(float64) == version+2 })
+	if q := openQ("doc_changed"); q != nil {
+		t.Errorf("asked about marks: %v", q["attrs"])
+	}
 }
 
 // A working document already in the folder counts at once, even before

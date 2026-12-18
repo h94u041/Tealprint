@@ -1,34 +1,107 @@
 import { useEffect, useState } from "react";
-import type { CoreClient, ProjectInfo, StreamEvent, TigReport, UsageSum } from "../api/client";
+import type { CoreClient, ProjectInfo, StreamEvent, UsageSum } from "../api/client";
+import { composing } from "./ime";
 import { IconAdd, IconBlocks, IconError, IconInfo, IconProject, IconWarning } from "./Icons";
-import { tigProblems } from "./Commit";
+import type { TigFilter } from "./place";
+import { FILTER_TEXT, problemTotal, rowCounts } from "./standing";
+import { useGo, useTigView } from "./tigview";
+import { useTrouble } from "./Trouble";
+import { troubleLit } from "./troubleview";
 
 // The bottom panel's views (like VS Code's Problems and Output) and the
 // welcome page shown when no project is open.
 
-/** Problems: the documents compared with what tig knows (spec 32). */
-export function ProblemsPanel(props: { tig: TigReport | null; onOpenFile: (path: string, line?: number) => void }) {
-  const [filter, setFilter] = useState("");
-  if (!props.tig) return <div className="panel-message">檢查中…</div>;
-  const all = tigProblems(props.tig);
-  const shown = all.filter((f) => !filter || f.message.includes(filter));
+type PanelFilter = "check" | TigFilter;
+
+/** Problems: what `tigwx check` says, and all else about tig you may want to look through. */
+export function ProblemsPanel(props: {
+  onTigLog: () => void;
+  onDocGraph: () => void;
+  onIntents: () => void;
+  filter?: { filter: TigFilter; n: number } | null;
+  /** Asked to look into tig right away. */
+  troubleAt?: number;
+}) {
+  const view = useTigView();
+  const go = useGo();
+  const [filter, setFilter] = useState<PanelFilter>("check");
+  const [words, setWords] = useState("");
+  useEffect(() => {
+    if (props.filter) setFilter(props.filter.filter);
+  }, [props.filter?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  const trouble = useTrouble({
+    kind: "tig",
+    lit: troubleLit({ kind: "tig", problems: view.report ? problemTotal(view.report) : 0 }),
+    title: "查 tig：有沒有啟用、有沒有被鎖住、標記有沒有斷掉或過期。不改任何東西。",
+    autoAt: props.troubleAt,
+  });
+  if (!view.report) return <div className="panel-message">檢查中…</div>;
+  const total = problemTotal(view.report);
+  const counts = rowCounts(view.rows);
+  const q = words.trim().toLowerCase();
+  const shown = view.rows
+    .filter((r) => (filter === "check" ? r.check : filter === "all" || r.filter === filter))
+    .filter((r) => !q || r.message.toLowerCase().includes(q) || (r.where ?? "").toLowerCase().includes(q));
+  const tabs = (["disputed", "pending", "candidate", "open", "unbound"] as TigFilter[]).filter((f) => counts[f] > 0);
   return (
     <div className="problems">
       <div className="panel-toolbar">
-        <input className="vsc-input small" value={filter} placeholder="篩選" onChange={(e) => setFilter(e.target.value)} />
-        <span className="hint">{props.tig.marks ?? 0} 個標記 · {all.length} 個問題</span>
+        <div className="seg small">
+          <button className={filter === "check" ? "on" : ""} title="tigwx check 回報的問題" onClick={() => setFilter("check")}>
+            問題 {total}
+          </button>
+          {tabs.map((f) => (
+            <button key={f} className={filter === f ? "on" : ""} onClick={() => setFilter(f)}>
+              {FILTER_TEXT[f]} {counts[f]}
+            </button>
+          ))}
+        </div>
+        <input className="vsc-input small" value={words} placeholder="篩選這張清單" onChange={(e) => setWords(e.target.value)} onKeyDown={(e) => !composing(e) && e.key === "Escape" && setWords("")} />
+        <span className="panel-spacer" />
+        <span className="hint">{view.report.marks ?? 0} 個標記</span>
+        <button className="link" onClick={props.onTigLog} title="所有 commit">
+          tig 紀錄
+        </button>
+        <button className="link" onClick={props.onIntents} title="所有意圖，包括已淘汰的">
+          意圖
+        </button>
+        <button className="link" onClick={props.onDocGraph} title="文檔之間的連結和推算出的關係">
+          文檔關係圖
+        </button>
+        {trouble.button}
       </div>
-      {all.length === 0 && (
+      {trouble.panel}
+      {filter === "check" && total === 0 && (
         <div className="panel-message">
           <IconInfo size={14} /> 沒有問題：文句上的 hashid 都找得到，程式也沒有走離文句。
         </div>
       )}
+      {shown.length === 0 && (filter !== "check" || total > 0) && <div className="panel-message">這張清單是空的。</div>}
       <div className="problem-list">
-        {shown.map((f) => (
-          <div key={f.key} className={`problem ${f.severity} ${f.path ? "clickable" : ""}`} onClick={() => f.path && props.onOpenFile(f.path, f.line)}>
-            {f.severity === "error" ? <IconError size={14} className="sev error" /> : <IconWarning size={14} className="sev warning" />}
-            <span className="problem-msg">{f.message}</span>
-            {f.path && <span className="problem-where mono">{f.path}{f.line ? `:${f.line}` : ""}</span>}
+        {shown.map((r) => (
+          <div
+            key={r.key}
+            className={`problem ${r.severity} ${r.place ? "clickable" : ""}`}
+            role={r.place ? "button" : undefined}
+            tabIndex={r.place ? 0 : undefined}
+            onClick={() => r.place && go?.(r.place)}
+            onKeyDown={(e) => e.key === "Enter" && r.place && go?.(r.place)}
+          >
+            {r.severity === "error" ? <IconError size={14} className="sev error" /> : r.severity === "warning" ? <IconWarning size={14} className="sev warning" /> : <IconInfo size={14} className="sev" />}
+            <span className="problem-msg">{r.message}</span>
+            {r.where && <span className="problem-where mono">{r.where}</span>}
+            {r.file && r.place?.kind !== "file" && (
+              <button
+                className="link problem-file"
+                title={`打開 ${r.file}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  go?.({ kind: "file", path: r.file! });
+                }}
+              >
+                打開檔案
+              </button>
+            )}
           </div>
         ))}
       </div>
@@ -47,6 +120,10 @@ const STREAM_TEXT: Record<string, string> = {
   ToolActionRecorded: "施工者動作",
   BuildProgress: "施工進度",
   HandGate: "指令判定",
+  ActionStarted: "按鍵執行",
+  ActionStopped: "按鍵停止",
+  ActionEnded: "按鍵結束",
+  PortReplaced: "換掉占用埠的程式",
   UserSaid: "你插話",
   SessionTuned: "調整算力",
   LLMUsage: "模型呼叫",
@@ -172,7 +249,9 @@ export function Welcome(props: { projects: ProjectInfo[]; onAdd: () => void; onO
           <tbody>
             {[
               ["Ctrl+Shift+P / F1", "命令選單"],
-              ["Ctrl+P", "快速開啟積木"],
+              ["Ctrl+P", "快速開啟積木、hashid、意圖"],
+              ["Ctrl+Shift+F", "全域搜尋（連功能也找得到）"],
+              ["Alt+← / Alt+→", "上一處／下一處"],
               ["Ctrl+B", "顯示或隱藏側邊欄"],
               ["Ctrl+J", "顯示或隱藏面板"],
               ["Ctrl+W", "關閉分頁"],

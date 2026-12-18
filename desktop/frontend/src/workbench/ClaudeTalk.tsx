@@ -3,6 +3,7 @@ import type { ConversationTurn, CoreClient } from "../api/client";
 import Markdown from "../Markdown";
 import Clamp from "./Clamp";
 import { IconChevron } from "./Icons";
+import { errorWords } from "./errors";
 
 // AI 對話紀錄 (C3): the conversation Claude Code keeps for an object — a
 // block, or the project — when a subscription is used. Every turn is one line,
@@ -151,7 +152,7 @@ export default function ClaudeTalk(props: { client: CoreClient; object: string; 
         setTurns(r.turns);
         setDir(r.dir);
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(errorWords(e)));
   }, [client, object, props.version]);
 
   // The strip says nothing until there is something to say.

@@ -26,7 +26,7 @@ import (
 )
 
 // The document viewer's whole way (spec 32): opening a project with code asks once
-// about the baseline; 分析拆解 asks first, then writes sentences bound to commits;
+// about the baseline; 逆向標記 asks first, then proposes sentences bound to commits;
 // the relations show them, and a sentence leads to its set, which a request starts
 // from.
 func TestDocumentViewerAndAnalysis(t *testing.T) {
@@ -39,8 +39,9 @@ func TestDocumentViewerAndAnalysis(t *testing.T) {
 	en := engine.New(st, projection.New(reg), reg, capability.NewRegistry())
 	en.SetGuard(policy.Guard)
 	pl := &scripted{texts: []string{
-		`{"groups": [{"intent": "計算傷害", "sentence": "攻擊會依公式扣血。", "under": "戰鬥", "paths": ["src/combat/damage.ts", "not/there.ts"]},
-			{"intent": "沒有檔案的一組", "sentence": "不會寫進去。", "under": "戰鬥", "paths": ["not/there.ts"]}]}`,
+		`{"matches": [{"line": "L99", "quote": "", "files": ["src/combat/damage.ts"], "why": "沒有這一句"}],
+			"sentences": [{"sentence": "攻擊會依公式扣血。", "under": "戰鬥", "files": ["src/combat/damage.ts", "not/there.ts"], "why": "damage.ts 算血量"},
+			{"sentence": "不會寫進去。", "under": "戰鬥", "files": ["not/there.ts"], "why": "沒有這個檔案"}]}`,
 		`{"goal": "調整傷害", "risk": "low", "degree": "small", "sentences": [], "files": [], "doneWhen": ["可以用"], "questions": [], "gaps": []}`,
 	}}
 
@@ -93,7 +94,7 @@ func TestDocumentViewerAndAnalysis(t *testing.T) {
 	}
 
 	type relations struct {
-		Docs      map[string]string `json:"docs"`
+		Docs      map[string]string `json:"docs"` // no longer sent: texts come from docs/{id}
 		Sentences []struct {
 			Text   string   `json:"text"`
 			IDs    []string `json:"ids"`
@@ -107,42 +108,104 @@ func TestDocumentViewerAndAnalysis(t *testing.T) {
 	}
 	var rel relations
 	call("GET", "/tig/relations", nil, &rel)
-	if len(rel.Sentences) != 1 || len(rel.Sentences[0].IDs) != 0 || len(rel.Sentences[0].Blocks) != 1 || !strings.Contains(rel.Docs[".tealprint/tealprint.md"], "敵人") {
-		t.Fatalf("a sentence with no hashid, in a dashed block: %+v", rel)
+	if len(rel.Sentences) != 1 || len(rel.Sentences[0].IDs) != 0 || len(rel.Sentences[0].Blocks) != 1 || !strings.Contains(rel.Sentences[0].Text, "敵人") || rel.Docs != nil {
+		t.Fatalf("a sentence with no hashid, in a dashed block, and no document texts: %+v", rel)
 	}
 
-	// 分析拆解 spends nothing until you agree.
+	// The list is light; one document comes with its texts (P4).
+	var list struct {
+		Documents []struct {
+			ID      string `json:"id"`
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		} `json:"documents"`
+	}
+	call("GET", "/docs", nil, &list)
+	if len(list.Documents) == 0 || list.Documents[0].Content != "" {
+		t.Fatalf("the list carries no texts: %+v", list)
+	}
+	var full struct{ Documents []struct{ Content string } }
+	call("GET", "/docs?content=1", nil, &full)
+	if len(full.Documents) == 0 || !strings.Contains(full.Documents[0].Content, "敵人") {
+		t.Fatalf("asked with content=1: %+v", full)
+	}
+	var one struct {
+		ID      string `json:"id"`
+		Content string `json:"content"`
+		Text    string `json:"text"`
+	}
+	call("GET", "/docs/"+list.Documents[0].ID, nil, &one)
+	if one.ID != list.Documents[0].ID || !strings.Contains(one.Content, "敵人") || !strings.Contains(one.Text, "敵人") {
+		t.Fatalf("one document with what it is kept as and the file now: %+v", one)
+	}
+	if code := call("GET", "/docs/nope", nil, nil); code != 404 {
+		t.Fatalf("an unknown document: %d", code)
+	}
+
+	// 逆向標記: the program's part costs nothing and finds nothing to go on here, so
+	// the AI's part asks before it spends anything.
 	var started struct {
-		Question string `json:"question"`
-		Started  bool   `json:"started"`
+		Question  string `json:"question"`
+		Started   bool   `json:"started"`
+		Proposed  int    `json:"proposed"`
+		OpenFiles int    `json:"openFiles"`
 	}
 	call("POST", "/tig/analyze", nil, &started)
-	if started.Started || started.Question == "" {
+	if started.Started || started.Question == "" || started.Proposed != 0 || started.OpenFiles == 0 {
 		t.Fatalf("it asks first: %+v", started)
 	}
 	if strings.Contains(fileText(t, doc), "攻擊") {
 		t.Fatal("wrote before you agreed")
 	}
-	if code := call("POST", "/questions/"+started.Question+"/answer", map[string]any{"answer": "開始分析"}, nil); code != 200 {
+	if code := call("POST", "/questions/"+started.Question+"/answer", map[string]any{"answer": "讓 AI 讀"}, nil); code != 200 {
 		t.Fatalf("answer: %d", code)
 	}
-	bound := func() string {
-		rel = relations{}
-		call("GET", "/tig/relations", nil, &rel)
-		for _, x := range rel.Sentences {
-			if x.Text == "攻擊會依公式扣血。" && len(x.IDs) == 1 && len(x.Blocks) == 1 {
-				return x.IDs[0]
+	type linked struct {
+		Sentences []struct {
+			Text    string   `json:"text"`
+			IDs     []string `json:"ids"`
+			Blocks  []string `json:"blocks"`
+			Intents []struct {
+				Short string `json:"short"`
+				Links []struct {
+					Commit string   `json:"commit"`
+					State  string   `json:"state"`
+					By     string   `json:"by"`
+					Reason string   `json:"reason"`
+					Files  []string `json:"files"`
+				} `json:"links"`
+			} `json:"intents"`
+		} `json:"sentences"`
+	}
+	var props linked
+	proposed := func() int {
+		props = linked{}
+		call("GET", "/tig/relations", nil, &props)
+		for i, x := range props.Sentences {
+			if x.Text == "攻擊會依公式扣血。" && len(x.Intents) == 1 && len(x.Intents[0].Links) == 1 {
+				return i
 			}
 		}
-		return ""
+		return -1
 	}
 	end := time.Now().Add(10 * time.Second)
-	for bound() == "" && time.Now().Before(end) {
+	for proposed() < 0 && time.Now().Before(end) {
 		time.Sleep(50 * time.Millisecond)
 	}
-	id := bound()
-	if id == "" {
-		t.Fatalf("no bound sentence: %+v", rel)
+	at := proposed()
+	if at < 0 {
+		t.Fatalf("no proposal: %+v", props)
+	}
+	// A proposal binds nothing: no commit on the sentence, and the file stays open.
+	guess := props.Sentences[at]
+	link := guess.Intents[0].Links[0]
+	if len(guess.IDs) != 0 || link.State != "proposed" || link.By != "ai" || link.Reason != "damage.ts 算血量" || fmt.Sprint(link.Files) != "[src/combat/damage.ts]" {
+		t.Fatalf("the proposal: %+v", guess)
+	}
+	for _, x := range props.Sentences {
+		if x.Text == "不會寫進去。" {
+			t.Fatal("a sentence with no file on the list got in")
+		}
 	}
 	// A guess waits in the inferred document until you agree with it.
 	inferred := filepath.Join(filepath.Dir(doc), "inferred.md")
@@ -152,6 +215,7 @@ func TestDocumentViewerAndAnalysis(t *testing.T) {
 	if text := fileText(t, doc); strings.Contains(text, "攻擊") {
 		t.Fatalf("a guess in the design:\n%s", text)
 	}
+	id := link.Commit
 	var seen struct {
 		Kind string `json:"kind"`
 		Work struct {
@@ -170,23 +234,19 @@ func TestDocumentViewerAndAnalysis(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(listed.Documents), "inferred") {
 		t.Fatalf("the document list: %+v", listed)
 	}
-	var withIntents struct {
-		Sentences []struct {
-			Text    string `json:"text"`
-			Intents []struct {
-				Short string `json:"short"`
-			} `json:"intents"`
-		} `json:"sentences"`
-	}
-	call("GET", "/tig/relations", nil, &withIntents)
-	intent := ""
-	for _, x := range withIntents.Sentences {
-		if x.Text == "攻擊會依公式扣血。" && len(x.Intents) == 1 {
-			intent = x.Intents[0].Short
-		}
-	}
-	if code := call("POST", "/tig/intent", map[string]any{"intent": intent, "action": "confirm", "under": "戰鬥"}, nil); code != 200 {
+	// Agreeing that the code goes with it agrees with the sentence too.
+	intent := guess.Intents[0].Short
+	if code := call("POST", "/tig/link", map[string]any{"intent": intent, "work": id, "state": "confirmed"}, nil); code != 200 {
 		t.Fatalf("confirm %q: %d", intent, code)
+	}
+	rel = relations{}
+	call("GET", "/tig/relations", nil, &rel)
+	matched := false
+	for _, x := range rel.Sentences {
+		matched = matched || (x.Text == "攻擊會依公式扣血。" && len(x.IDs) == 1 && x.IDs[0] == id && len(x.Blocks) == 1)
+	}
+	if !matched {
+		t.Fatalf("confirmed, it binds: %+v", rel)
 	}
 	if text := fileText(t, doc); !strings.Contains(text, "攻擊會依公式扣血。 <tig l=\"") {
 		t.Fatalf("confirmed, the design:\n%s", text)

@@ -45,6 +45,8 @@ type Spec struct {
 	Open string `json:"open,omitempty"`
 	// Where says in one sentence where you look.
 	Where string `json:"where"`
+	// Dir is the folder it runs in, inside the project ("": the project's root).
+	Dir string `json:"dir,omitempty"`
 	// Requires is what must be there before it runs.
 	Requires  []Require `json:"requires,omitempty"`
 	Steps     []Step    `json:"steps,omitempty"`
@@ -204,11 +206,30 @@ type Status struct {
 	Error   string    `json:"error,omitempty"`
 	// Console: it runs in a console window of its own; its output is there.
 	Console bool `json:"console,omitempty"`
+	// What it actually runs and where it is: a port may have been moved.
+	Command string `json:"command,omitempty"`
+	Open    string `json:"open,omitempty"`
+	// Note is something done about this run you should know of.
+	Note string `json:"note,omitempty"`
+	// Produced is what a command left behind: the files it changed (see Produced).
+	Produced []string `json:"produced,omitempty"`
+}
+
+// Live is something running that you can stop.
+type Live struct {
+	ID      string
+	Title   string
+	Kind    string
+	Command string
+	Open    string
 }
 
 type run struct {
 	project string
+	root    string
+	pid     int
 	kind    string
+	title   string
 	cancel  context.CancelFunc
 	done    chan struct{}
 	stopped bool
@@ -239,13 +260,18 @@ func dial(addr string) bool {
 // Job is one run to start.
 type Job struct {
 	ID, Project, Root string
-	Kind, Command     string
-	Open              string
-	Env               []string
+	// Home is the project's root when it runs in a folder inside it: what it
+	// leaves behind is named from there ("": Root).
+	Home          string
+	Kind, Command string
+	Open          string
+	Env           []string
 	// Console runs it in a console window of its own (an interactive command);
 	// Title names that window.
 	Console bool
 	Title   string
+	// Note is told to whoever looks at the run.
+	Note string
 }
 
 // ErrRunning is a verification already running.
@@ -269,7 +295,10 @@ func (m *Manager) Start(ctx context.Context, j Job) error {
 	} else {
 		ctx, cancel = context.WithCancel(ctx)
 	}
-	r := &run{project: j.Project, kind: j.Kind, cancel: cancel, done: make(chan struct{}), status: Status{State: StateRunning, Started: time.Now(), Console: console}}
+	r := &run{project: j.Project, root: j.Root, kind: j.Kind, title: j.Title, cancel: cancel, done: make(chan struct{}), status: Status{State: StateRunning, Started: time.Now(), Console: console, Command: j.Command, Open: j.Open, Note: j.Note}}
+	if j.Home != "" {
+		r.root = j.Home
+	}
 	m.runs[j.ID] = r
 	m.mu.Unlock()
 
@@ -286,6 +315,9 @@ func (m *Manager) Start(ctx context.Context, j Job) error {
 		cancel()
 		return nil
 	}
+	m.mu.Lock()
+	r.pid = cmd.Process.Pid
+	m.mu.Unlock()
 	exited := make(chan struct{})
 	go func() {
 		select {
@@ -363,8 +395,14 @@ func (m *Manager) set(r *run, f func(*Status)) {
 // end records how a run ended. A service that ends by itself failed, unless
 // you stopped it; a program that ends without an error was closed.
 func (m *Manager) end(r *run, code int, msg string) {
+	var produced []string
+	if r.kind == KindCommand && r.root != "" {
+		// Before anyone is told it ended, and not while holding the lock: this reads the disk.
+		produced = Produced(r.root, r.status.Started)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	r.status.Produced = produced
 	s := &r.status
 	s.Exit, s.Ended = code, time.Now()
 	if msg != "" {
@@ -405,6 +443,53 @@ func (m *Manager) Stop(id string) bool {
 	return true
 }
 
+// Owner is the run a process belongs to: the process it started, or one that
+// process started. A program on a port is often one of TealPrint's own.
+func (m *Manager) Owner(pid int) (Live, bool) {
+	type cand struct {
+		live Live
+		pid  int
+	}
+	var runs []cand
+	m.mu.Lock()
+	for id, r := range m.runs {
+		if r.pid > 0 && (r.status.State == StateRunning || r.status.State == StateReady) {
+			runs = append(runs, cand{Live{ID: id, Title: r.title, Kind: r.kind, Command: r.status.Command, Open: r.status.Open}, r.pid})
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range runs {
+		if familyOf(c.pid)[uint32(pid)] {
+			return c.live, true
+		}
+	}
+	return Live{}, false
+}
+
+// PID is the process a running verification started (0: not running).
+func (m *Manager) PID(id string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.runs[id]
+	if !ok || (r.status.State != StateRunning && r.status.State != StateReady) {
+		return 0
+	}
+	return r.pid
+}
+
+// Focus brings a running program's window forward; false when it has none, or is not running.
+func (m *Manager) Focus(id string) bool {
+	m.mu.Lock()
+	r, ok := m.runs[id]
+	running := ok && (r.status.State == StateRunning || r.status.State == StateReady)
+	pid := 0
+	if ok {
+		pid = r.pid
+	}
+	m.mu.Unlock()
+	return running && pid != 0 && bringToFront(pid)
+}
+
 // StopProject stops every run of a project (it was closed or removed).
 func (m *Manager) StopProject(project string) {
 	m.stopWhere(func(r *run) bool { return r.project == project })
@@ -438,6 +523,42 @@ func (m *Manager) Status(id string) (Status, bool) {
 	s := r.status
 	s.Output = r.out.String()
 	return s, true
+}
+
+// ProjectOf is the project a run belongs to (false: it never ran).
+func (m *Manager) ProjectOf(id string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.runs[id]
+	if !ok {
+		return "", false
+	}
+	return r.project, true
+}
+
+// Running is what runs for a project right now.
+func (m *Manager) Running(project string) []Live {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Live
+	for id, r := range m.runs {
+		if r.project == project && (r.status.State == StateRunning || r.status.State == StateReady) {
+			out = append(out, Live{ID: id, Title: r.title, Kind: r.kind, Command: r.status.Command, Open: r.status.Open})
+		}
+	}
+	return out
+}
+
+// OnPort is what TealPrint itself runs on a port (false: nothing).
+func (m *Manager) OnPort(port int) (Live, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, r := range m.runs {
+		if (r.status.State == StateRunning || r.status.State == StateReady) && LocalPort(r.status.Open) == port {
+			return Live{ID: id, Title: r.title, Kind: r.kind, Command: r.status.Command, Open: r.status.Open}, true
+		}
+	}
+	return Live{}, false
 }
 
 // Wait waits until a run ended (tests).
@@ -474,7 +595,12 @@ type CheckResult struct {
 // RunCheck runs a check right away and waits for it (at most CheckTimeout):
 // it succeeds when what is checked is there.
 func RunCheck(ctx context.Context, root, command string, env []string) CheckResult {
-	ctx, cancel := context.WithTimeout(ctx, CheckTimeout)
+	return RunFor(ctx, root, command, env, CheckTimeout)
+}
+
+// RunFor runs a command and waits for it, at most limit.
+func RunFor(ctx context.Context, root, command string, env []string, limit time.Duration) CheckResult {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var out tail
 	cmd := exec.Command(shell[0], append(shell[1:], command)...)
@@ -503,7 +629,7 @@ func RunCheck(ctx context.Context, root, command string, env []string) CheckResu
 		res.Exit = -1
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		res.OK, res.Output = false, fmt.Sprintf("超過 %d 秒沒有結束", int(CheckTimeout.Seconds()))
+		res.OK, res.Output = false, fmt.Sprintf("超過 %d 秒沒有結束", int(limit.Seconds()))
 	}
 	return res
 }
@@ -549,7 +675,7 @@ func (t *tail) Write(p []byte) (int, error) {
 func (t *tail) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := strings.ToValidUTF8(string(t.buf), "")
+	s := readable(t.buf, t.cut)
 	if t.cut {
 		s = "…（前面的輸出省略）\n" + s
 	}

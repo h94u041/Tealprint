@@ -2,6 +2,7 @@ package build_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -94,7 +95,7 @@ func result(t *testing.T, en *engine.Engine, id string) (string, map[string]any)
 }
 
 // 並行施工: two constructions of different blocks build at once, each in its
-// own workspace, and both results land in the project folder.
+// own workspace; the project has neither until each is accepted.
 func TestParallelConstruction(t *testing.T) {
 	dir, p, en, b := parallelSetup(t, map[string][2]string{
 		"甲": {"src/combat/a.ts", "export const a = 1;\n"},
@@ -109,6 +110,12 @@ func TestParallelConstruction(t *testing.T) {
 		}
 		if changed, _ := res["changedFiles"].([]any); len(changed) != 1 || changed[0] != file {
 			t.Fatalf("%s changed %v, want only %s", id, changed, file)
+		}
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(file))); !os.IsNotExist(err) {
+			t.Fatalf("%s in the project before it was accepted: %v", file, err)
+		}
+		if err := build.Confirm(context.Background(), p, id); err != nil {
+			t.Fatal(err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(file))); err != nil {
 			t.Fatalf("%s not merged into the project: %v", file, err)
@@ -130,8 +137,8 @@ func TestParallelConstruction(t *testing.T) {
 	}
 }
 
-// Two constructions that change the same file: the first merged wins, the
-// other is not merged and says why.
+// Two constructions that change the same file: the first accepted goes in, the
+// other says which files are in the way and waits; overwriting is someone's decision.
 func TestParallelMergeConflict(t *testing.T) {
 	dir, p, en, b := parallelSetup(t, map[string][2]string{
 		"甲": {"notes.txt", "甲\n"},
@@ -139,21 +146,36 @@ func TestParallelMergeConflict(t *testing.T) {
 	})
 	buildBoth(t, p, b)
 
-	var statuses []string
+	ctx := context.Background()
+	if data, _ := os.ReadFile(filepath.Join(dir, "notes.txt")); string(data) != "draft\n" {
+		t.Fatalf("the project changed: %q", data)
+	}
 	for _, id := range []string{"a", "b"} {
-		status, res := result(t, en, id)
-		statuses = append(statuses, status)
-		if status == policy.StatusFailed && !strings.Contains(res["error"].(string), "合併衝突") {
-			t.Fatalf("%s failed for another reason: %v", id, res["error"])
+		if status, res := result(t, en, id); status != policy.StatusBuilt {
+			t.Fatalf("%s: %s %v", id, status, res["error"])
 		}
 	}
-	slices.Sort(statuses)
-	if !slices.Equal(statuses, []string{policy.StatusBuilt, policy.StatusFailed}) {
-		t.Fatalf("statuses %v", statuses)
+	if err := build.Confirm(ctx, p, "a"); err != nil {
+		t.Fatal(err)
 	}
-	data, _ := os.ReadFile(filepath.Join(dir, "notes.txt"))
-	if s := string(data); s != "甲\n" && s != "乙\n" {
-		t.Fatalf("notes.txt = %q", s)
+	err := build.Confirm(ctx, p, "b")
+	if !errors.Is(err, build.ErrMergeConflict) || !slices.Equal(build.MergeConflictFiles(err), []string{"notes.txt"}) {
+		t.Fatalf("the second one: %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "notes.txt")); string(data) != "甲\n" {
+		t.Fatalf("a conflict overwrote it: %q", data)
+	}
+	if status, _ := result(t, en, "b"); status != policy.StatusBuilt {
+		t.Fatalf("it is still a candidate: %s", status)
+	}
+	if err := build.Merge(ctx, p, "b", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := build.Confirm(ctx, p, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "notes.txt")); string(data) != "乙\n" {
+		t.Fatalf("overwriting: %q", data)
 	}
 }
 

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { CoreClient, PolicyState } from "../api/client";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // 提問程度 (E10): how much TealPrint asks before it starts a construction.
 // Four small circles at the top left; the more are filled, the more it asks.
@@ -45,7 +47,7 @@ export default function AskLevel(props: { client: CoreClient; version: unknown; 
         setState(s);
         setOpen(false);
       })
-      .catch((e) => setErr(String(e)));
+      .catch((e) => setErr(errorWords(e)));
   };
 
   return (
@@ -77,7 +79,7 @@ export default function AskLevel(props: { client: CoreClient; version: unknown; 
             </div>
           )}
           <div className="hint">你連續 {state?.relaxAfter ?? 3} 次直接同意會放寬一級（最多到事後提示），拒絕或撤回會收緊一級。碰到 Focus 的提案提高一級。</div>
-          {err && <div className="error-text">{err}</div>}
+          {err && <ErrorLine text={err} />}
           <button
             className="ask-more"
             onClick={() => {

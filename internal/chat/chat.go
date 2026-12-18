@@ -28,6 +28,7 @@ import (
 	"tealprint/internal/mcpsrc"
 	"tealprint/internal/plan"
 	"tealprint/internal/store"
+	"tealprint/internal/verify"
 )
 
 // EventType is the record of one message.
@@ -291,7 +292,9 @@ const system = `你是 TealPrint 的工程師，正在和使用者進行「積�
 - 你不能直接改檔或執行指令。要改動時用 propose：寫出一個清楚的需求（要做什麼、為什麼、怎樣算完成），鎖定在這個積木；它會留在對話裡等使用者按「送出」，之後照一般流程規劃、確認、施工。使用者明確要你直接施工時 build 設為 true（按了就是批准）。
 - 牽涉其他積木時要說出來。
 - 提到文檔（工作文檔、積木文檔）裡的內容時，用「」照原文引用那幾個字或那一節的標題，使用者可以點過去看文檔那裡。
-- 回答簡潔，用繁體中文。`
+- 回答簡潔，用繁體中文。
+
+` + verify.ButtonRules
 
 var blockTools = []llm.Tool{
 	{Name: "read_file", Description: "讀專案裡的一個檔案（行號開頭）。", Schema: map[string]any{
@@ -337,7 +340,9 @@ const verificationSystem = `你是 TealPrint 的工程師，正在和使用者�
 - 需要看程式碼時用 read_file、list_files、search（只能讀，只能在專案資料夾裡，不能碰 .git）。說明實現原理時，先讀相關的程式碼再說，指出檔案與函式。
 - 你不能直接改檔或執行指令。要修正或改動時用 propose：寫出一個清楚的需求，它會留在對話裡等使用者按「送出」，之後照一般流程規劃、確認、施工。
 - 提到文檔（工作文檔、積木文檔）裡的內容時，用「」照原文引用那幾個字或那一節的標題，使用者可以點過去看文檔那裡。
-- 回答簡潔，用繁體中文。`
+- 回答簡潔，用繁體中文。
+
+` + verify.ButtonRules
 
 // verificationContext is a verification conversation's system prompt: the
 // verification, its construction, and the blocks it checks with their marks.

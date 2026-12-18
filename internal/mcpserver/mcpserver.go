@@ -226,7 +226,7 @@ func newServer(pid, actor string, deps Deps) *mcp.Server {
 	// A verification (spec 28): how you check what was just built yourself.
 	// It belongs to the construction going on; its command is checked against
 	// the hands rules now, and again (asking you if needed) when you run it.
-	mcp.AddTool(s, &mcp.Tool{Name: "add_verification", Description: "留下一個使用者可以親自驗證的方式：跑一個指令、啟動服務並打開網址或畫面、啟動自己有視窗的程式、打開檔案或網址、或照著操作的步驟。使用者會在 TealPrint 的「驗證」分頁一鍵執行，結果在彈出的視窗看到。需要先安裝的東西寫在 requires。做出可以驗證的東西時使用。"},
+	mcp.AddTool(s, &mcp.Tool{Name: "add_verification", Description: "留下一個使用者可以親自驗證的方式：跑一個指令、啟動服務並打開網址或畫面、啟動自己有視窗的程式、打開檔案或網址、或照著操作的步驟。使用者會在 TealPrint 的「驗證」分頁一鍵執行，結果就在那一頁看（網頁、輸出、檔案）；服務由 TealPrint 啟動與管理，不要自己啟動要一直跑的程式。需要先安裝的東西寫在 requires。做出可以驗證的東西時使用。"},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in verificationInput) (*mcp.CallToolResult, any, error) {
 			p, err := project(ctx)
 			if err != nil {

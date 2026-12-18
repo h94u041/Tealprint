@@ -1,8 +1,14 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { createContext, Fragment, useContext, useState, type MouseEvent, type ReactNode } from "react";
+import { Browser } from "@wailsio/runtime";
+import { CodeRef } from "./workbench/Chips";
 import { DocRefsOff, DocText } from "./workbench/DocRefs";
 import { IconChevron } from "./workbench/Icons";
+import { BUTTON_LANG, parseButton } from "./workbench/buttons";
 import { parse, sectionLine, sections, type MdBlock, type MdSection } from "./workbench/md";
+import { headingSlug, resolveLink } from "./workbench/place";
 import { Shut } from "./workbench/Shut";
+import TextButton from "./workbench/TextButton";
+import { useGo } from "./workbench/tigview";
 
 // A small Markdown renderer for what the builder says and for documents:
 // headings, lists, tables, code blocks, quotes, bold, inline code and links.
@@ -10,6 +16,47 @@ import { Shut } from "./workbench/Shut";
 // as script. A document can be folded (spec 27): each section shows its
 // heading and one line until clicked. In what is said (not a folded
 // document), quotes of documents are linked to their place (DocRefs).
+
+/** The document being read: what a relative link in it starts from. */
+export const MdLinkBase = createContext("");
+
+/** Scrolls to a heading of the document being read. */
+function toHeading(from: HTMLElement, name: string) {
+  const root = from.closest(".md")?.parentElement ?? document;
+  const want = headingSlug(name);
+  const hit = [...root.querySelectorAll<HTMLElement>(".md-h")].find((h) => headingSlug(h.textContent ?? "") === want);
+  hit?.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+/**
+ * A link in what someone wrote. A document is not to be trusted: resolveLink only
+ * lets web addresses out of the app, and anything else stays inside the project.
+ */
+function MdLink({ label, url }: { label: string; url: string }) {
+  const base = useContext(MdLinkBase);
+  const go = useGo();
+  const to = resolveLink(base, url);
+  if (to.kind === "none" || (!go && to.kind !== "web")) {
+    return (
+      <span className="md-link dead" title={`連不到：${url}`}>
+        {label}
+      </span>
+    );
+  }
+  const open = (e: MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (to.kind === "web") Browser.OpenURL(to.url).catch(() => window.open(to.url, "_blank", "noopener"));
+    else if (to.kind === "anchor") toHeading(e.currentTarget, to.heading);
+    else if (to.path.toLowerCase().endsWith(".md")) go?.({ kind: "doc", path: to.path, heading: to.heading });
+    else go?.({ kind: "file", path: to.path, line: to.line });
+  };
+  return (
+    <a className={`md-link ${to.kind}`} href={to.kind === "web" ? to.url : "#"} title={to.kind === "web" ? `在瀏覽器打開 ${to.url}` : to.kind === "path" ? `打開 ${to.path}` : `跳到「${to.heading}」`} onClick={open}>
+      {label}
+    </a>
+  );
+}
 
 export function inline(text: string, key: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -23,17 +70,13 @@ export function inline(text: string, key: string): ReactNode[] {
     if (m.index > last) out.push(<DocText key={`${key}-t${i}`} text={text.slice(last, m.index)} />);
     const t = m[0];
     const k = `${key}-${i++}`;
-    if (t.startsWith("`")) out.push(<code key={k}>{t.slice(1, -1)}</code>);
+    if (t.startsWith("`")) out.push(<CodeRef key={k} text={t.slice(1, -1)} />);
     else if (t.trimStart().startsWith("<tig")) {
       // nothing to read
     } else if (t.startsWith("**")) out.push(<b key={k}><DocText text={t.slice(2, -2)} /></b>);
     else {
       const [, label, url] = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(t)!;
-      out.push(
-        <span key={k} className="md-link" title={url}>
-          {label}
-        </span>,
-      );
+      out.push(<MdLink key={k} label={label} url={url} />);
     }
     last = m.index + t.length;
   }
@@ -45,7 +88,7 @@ function block(b: MdBlock, key: string): ReactNode {
   switch (b.kind) {
     case "code": {
       const diff = b.lang === "diff";
-      return (
+      const code = (
         <pre key={key} className={`md-code ${diff ? "diff" : ""}`}>
           {b.lines.map((l, j) => (
             <span key={j} className={diff ? (l.startsWith("+") ? "plus" : l.startsWith("-") ? "minus" : "") : ""}>
@@ -54,6 +97,9 @@ function block(b: MdBlock, key: string): ReactNode {
           ))}
         </pre>
       );
+      // A button only when it is whole: a fence still open is a command still being written.
+      const button = b.lang === BUTTON_LANG && !b.unclosed ? parseButton(b.lines) : null;
+      return button ? <TextButton key={key} spec={button} fallback={code} /> : code;
     }
     case "table":
       return (

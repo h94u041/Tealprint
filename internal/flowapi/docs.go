@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +30,7 @@ import (
 
 func (h handlers) mountDocs(s *api.Server) {
 	s.Handle("GET /v1/projects/{pid}/docs", api.ProjectScoped, h.docList)
+	s.Handle("GET /v1/projects/{pid}/docs/{id}", api.ProjectScoped, h.docOne)
 	s.Handle("POST /v1/projects/{pid}/docs/project/ask", api.ProjectUserOnly, h.askProjectDoc)
 	s.Handle("POST /v1/projects/{pid}/docs/{id}/write", api.ProjectUserOnly, h.writeDoc)
 	s.Handle("POST /v1/projects/{pid}/docs/{id}/supplement", api.ProjectUserOnly, h.supplementDoc)
@@ -66,16 +70,16 @@ type docView struct {
 	Summary   string `json:"summary,omitempty"`
 	Error     string `json:"error,omitempty"`
 	ChangeSet string `json:"changeSet,omitempty"`
-	Content   string `json:"content"`
+	// Content is the document as TealPrint keeps it: only for one document, or
+	// a list asked for with ?content=1 (a list is read often; texts are big).
+	Content string `json:"content,omitempty"`
+	// Text is the file as it is in the folder now (what tig's line numbers
+	// count), only for one document.
+	Text string `json:"text,omitempty"`
 }
 
-func (h handlers) docList(w http.ResponseWriter, r *http.Request) {
-	p, ok := h.project(w, r)
-	if !ok {
-		return
-	}
-	h.syncDocs(r.Context(), p)
-	var out []docView
+// documentNodes are the project's documents as they are now.
+func documentNodes(p build.Project) []graph.Node {
 	var nodes []graph.Node
 	p.Engine.Projection().Read(func(g *graph.Graph, _ int64) {
 		for _, n := range g.Nodes() {
@@ -84,18 +88,59 @@ func (h handlers) docList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
-	for _, n := range nodes {
-		v, _ := n.Attrs["version"].(float64)
-		out = append(out, docView{
-			ID: n.ID, Name: str(n.Attrs["name"]), Kind: str(n.Attrs["kind"]), Path: str(n.Attrs["path"]),
-			Status: str(n.Attrs["status"]), Version: int(v), Summary: str(n.Attrs["summary"]), Error: str(n.Attrs["error"]),
-			ChangeSet: str(n.Attrs["changeSet"]), Content: docs.Content(r.Context(), p.Objects, &n),
-		})
+	return nodes
+}
+
+func viewOf(n graph.Node) docView {
+	v, _ := n.Attrs["version"].(float64)
+	return docView{
+		ID: n.ID, Name: str(n.Attrs["name"]), Kind: str(n.Attrs["kind"]), Path: str(n.Attrs["path"]),
+		Status: str(n.Attrs["status"]), Version: int(v), Summary: str(n.Attrs["summary"]), Error: str(n.Attrs["error"]),
+		ChangeSet: str(n.Attrs["changeSet"]),
 	}
-	if out == nil {
-		out = []docView{}
+}
+
+func (h handlers) docList(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	h.syncDocs(r.Context(), p)
+	withContent := r.URL.Query().Get("content") == "1"
+	out := []docView{}
+	for _, n := range documentNodes(p) {
+		v := viewOf(n)
+		if withContent {
+			v.Content = docs.Content(r.Context(), p.Objects, &n)
+		}
+		out = append(out, v)
 	}
 	api.WriteJSON(w, http.StatusOK, map[string]any{"documents": out, "required": h.d.RequireProjectDoc})
+}
+
+// docOne is one document with its text: what it is kept as, and the file as it is now.
+func (h handlers) docOne(w http.ResponseWriter, r *http.Request) {
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	h.syncDocs(r.Context(), p)
+	id := r.PathValue("id")
+	for _, n := range documentNodes(p) {
+		if n.ID != id {
+			continue
+		}
+		v := viewOf(n)
+		v.Content = docs.Content(r.Context(), p.Objects, &n)
+		if v.Path != "" {
+			if data, err := os.ReadFile(filepath.Join(p.Root, filepath.FromSlash(v.Path))); err == nil {
+				v.Text = string(data)
+			}
+		}
+		api.WriteJSON(w, http.StatusOK, v)
+		return
+	}
+	api.WriteError(w, http.StatusNotFound, fmt.Errorf("找不到這份文檔（%s）：可能還沒寫，或已經搬走", id))
 }
 
 func str(v any) string { s, _ := v.(string); return s }
@@ -275,6 +320,9 @@ func (h handlers) syncDocs(ctx context.Context, p build.Project) {
 	if err != nil {
 		log.Printf("sync working documents: %v", err)
 	}
+	if err := docs.TakeIn(ctx, p.Engine, p.Objects, p.Root, build.DocumentsOf(ctx, p)); err != nil {
+		log.Printf("take in documents of %s: %v", p.ID, err)
+	}
 	if len(edits) > 0 {
 		if _, err := build.SyncLines(ctx, p, events.ActorUser, "文檔改過，換上新的行標記"); err != nil {
 			log.Printf("sync lines of %s: %v", p.ID, err)
@@ -282,6 +330,9 @@ func (h handlers) syncDocs(ctx context.Context, p build.Project) {
 	}
 	for _, e := range edits {
 		build.AdvanceBaseline(ctx, p, []string{e.Path}, "記下工作文檔的修改")
+		if e.MarksOnly || e.Kind == docs.KindActions {
+			continue
+		}
 		if d, ok := p.Engine.Projection().Detail(e.Document); ok {
 			h.askDocChanged(ctx, p, d.Node, e.Before, e.After)
 		}

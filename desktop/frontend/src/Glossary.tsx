@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import type { CoreClient, Term } from "./api/client";
+import { errorWords } from "./workbench/errors";
+import ErrorLine from "./workbench/ErrorLine";
 
 // The glossary (spec 4): every term with its meaning and aliases. Asking or
 // searching by an alias finds the term; term drift knows the aliases too.
@@ -18,7 +20,7 @@ export default function Glossary({ client, version }: { client: CoreClient; vers
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    client.glossary().then(setTerms, (e) => setErr(String(e)));
+    client.glossary().then(setTerms, (e) => setErr(errorWords(e)));
   }, [client, version]);
 
   const edit = (t?: Term) => {
@@ -33,7 +35,7 @@ export default function Glossary({ client, version }: { client: CoreClient; vers
       setTerms(t ? await client.putTerm(t.id, { ...body, revision: t.revision }) : await client.addTerm(body));
       setEditing(null);
     } catch (e) {
-      setErr(String(e));
+      setErr(errorWords(e));
     }
   };
 
@@ -57,7 +59,7 @@ export default function Glossary({ client, version }: { client: CoreClient; vers
     <>
       <h3>名詞表</h3>
       <div className="hint">每個名詞在這個專案裡只有一個意思。用別名問或搜尋也找得到它；名詞類漂移也會把別名算進去。</div>
-      {err && <div className="error-text">{err}</div>}
+      {err && <ErrorLine text={err} />}
       {!terms ? (
         <div className="loading">載入中…</div>
       ) : (

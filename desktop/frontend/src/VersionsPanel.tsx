@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Restart } from "../bindings/tealprint/desktop/core";
 import type { CoreSession, Version, Versions } from "./api/client";
+import { errorWords } from "./workbench/errors";
 
 // TealPrint's builds of itself (spec 14): the running app builds the next
 // version from its own source; you choose when to switch, and a version that
@@ -17,7 +18,7 @@ export default function VersionsPanel({ session }: { session: CoreSession }) {
   const building = data?.state.versions.some((v) => v.status === "building") ?? false;
 
   useEffect(() => {
-    const load = () => session.versions().then(setData).catch((e) => setError(String(e)));
+    const load = () => session.versions().then(setData).catch((e) => setError(errorWords(e)));
     load();
     if (!building) return;
     const timer = window.setInterval(load, 2000);
@@ -31,7 +32,7 @@ export default function VersionsPanel({ session }: { session: CoreSession }) {
       const next = await fn();
       if (next) setData(next);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }

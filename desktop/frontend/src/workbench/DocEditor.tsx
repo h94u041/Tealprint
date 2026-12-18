@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import type { CoreClient, DocVersion, DocView } from "../api/client";
 import DocRelations from "./DocRelations";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
+import { useLead } from "./Facts";
+import { notify } from "./noticestore";
+import { useAction } from "./useAction";
 
 // A working document (spec 7) opened in the editor: read it beside what tig binds
 // it to (spec 32), edit it (the edit is your version, and TealPrint asks whether
@@ -17,8 +22,8 @@ export default function DocEditor(props: {
   onHighlight: (ids: string[]) => void;
   /** A construction was asked for from here. */
   onRequested: () => void;
-  /** A quote to jump to (n changes on every jump). */
-  focus?: { quote: string; n: number } | null;
+  /** A quote or a line to jump to (n changes on every jump). */
+  focus?: { quote: string; line?: number; n: number } | null;
 }) {
   const { id, client } = props;
   const [doc, setDoc] = useState<DocView | null>(null);
@@ -26,19 +31,24 @@ export default function DocEditor(props: {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [old, setOld] = useState<{ version: number; text: string } | null>(null);
-  const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // U4: saving answers at once and the corner says which version it became.
+  const action = useAction();
+  const busy = action.isBusy("save");
+  // U3: the hint is behind an ⓘ.
+  const hint = useLead("你也可以直接改檔案；TealPrint 會認出來，記成你的版本。", "也可以直接改檔案");
   useEffect(() => {
     let alive = true;
-    Promise.all([client.docs(), client.docVersions(id)])
-      .then(([d, v]) => {
+    // One document with its texts (the list carries none).
+    Promise.all([client.doc(id).catch(() => null), client.docVersions(id)])
+      .then(([found, v]) => {
         if (!alive) return;
-        const found = d.documents.find((x) => x.id === id) ?? null;
         setDoc(found);
         setVersions(v ?? []);
         if (!found) setNote("這份文檔還不存在（可能還沒寫，或已經搬走）。到「專案」開始問答就會產生。");
       })
-      .catch((e) => setNote(String(e)));
+      .catch((e) => setNote(errorWords(e)));
     return () => {
       alive = false;
     };
@@ -46,17 +56,17 @@ export default function DocEditor(props: {
 
   if (!doc) return <div className="editor-message">{note ?? "載入工作文檔…"}</div>;
 
-  const save = async () => {
-    setBusy(true);
-    try {
-      const r = await client.saveDoc(id, draft);
-      setEditing(false);
-      setNote(`存成第 ${r.version} 版。TealPrint 會問你要不要依照修改提出施工（在「施工」）。`);
-    } catch (e) {
-      setNote(String(e));
-    } finally {
-      setBusy(false);
-    }
+  const save = () => {
+    setError(null);
+    return action.run(
+      "save",
+      async () => {
+        const r = await client.saveDoc(id, draft);
+        setEditing(false);
+        notify({ tone: "ok", text: `已存成第 ${r.version} 版。TealPrint 會在「施工」問你要不要照這次修改施工。` });
+      },
+      { onError: setError },
+    );
   };
   const show = async (v: DocVersion) => {
     if (old?.version === v.version) return setOld(null);
@@ -68,7 +78,7 @@ export default function DocEditor(props: {
       <div className="be-head">
         <div className="be-title">
           <h1>{doc.name}</h1>
-          <span className="be-badge">{doc.kind === "project" ? "專案總文檔" : doc.kind === "inferred" ? "推測文檔" : doc.kind === "block" ? "積木文檔" : "需求工作文檔"}</span>
+          <span className="be-badge">{doc.kind === "project" ? "專案總文檔" : doc.kind === "inferred" ? "推測文檔" : doc.kind === "actions" ? "按鍵文檔" : doc.kind === "block" ? "積木文檔" : doc.kind === "detail" ? "明細文檔" : "需求工作文檔"}</span>
           {doc.version > 0 && <span className="be-badge">第 {doc.version} 版</span>}
         </div>
         <div className="be-facts">
@@ -83,9 +93,9 @@ export default function DocEditor(props: {
               <button
                 className="vsc-button secondary small"
                 onClick={() => {
-                  setDraft(doc.content);
+                  setDraft(doc.content ?? "");
                   setEditing(true);
-                  setNote(null);
+                  setError(null);
                 }}
               >
                 修改
@@ -94,17 +104,18 @@ export default function DocEditor(props: {
           )}
           {editing && (
             <>
-              <button className="vsc-button small" disabled={busy || draft === doc.content} onClick={save}>
-                存成新版本
+              <button className={`vsc-button small ${action.state("save").className}`} disabled={busy || draft === doc.content} aria-busy={busy} onClick={save}>
+                {busy ? "存檔中…" : "存成新版本"}
               </button>
-              <button className="vsc-button secondary small" onClick={() => setEditing(false)}>
+              <button className="vsc-button secondary small" disabled={busy} onClick={() => setEditing(false)}>
                 取消
               </button>
             </>
           )}
-          <span className="hint">你也可以直接改檔案；TealPrint 會認出來，記成你的版本。</span>
+          {hint.icons}
         </div>
-        {note && <div className="notice-box">{note}</div>}
+        {hint.texts}
+        {error && <ErrorLine text={error} />}
       </div>
 
       {editing ? (
@@ -113,7 +124,8 @@ export default function DocEditor(props: {
         <DocRelations
           client={client}
           path={doc.path}
-          content={doc.content}
+          content={doc.content ?? ""}
+          text={doc.text}
           version={props.version}
           focus={props.focus}
           onOpenBlock={props.onSelectBlock}

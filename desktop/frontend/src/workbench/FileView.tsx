@@ -1,9 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import type { CodeAnchor, CoreClient, FileContent } from "../api/client";
+import type { CodeAnchor, CoreClient, FileContent, TigSet } from "../api/client";
+import { BlockChip, HashChip, IntentChip } from "./Chips";
 import { innermost, langOf, regions, tokenize, type Region, type Token } from "./code";
 import { IconFile, IconMark } from "./Icons";
 import { Shut } from "./Shut";
 import { composing } from "./ime";
+import { useAmbient, useGo } from "./tigview";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // A file on the main screen (spec 28): read it, with line numbers and light
 // colouring. Point at the code and the function or block you are in shows a
@@ -54,8 +58,13 @@ export default function FileView(props: {
   onOpenBlock: (id: string) => void;
   /** A request was sent from a marked function or block. */
   onSent: () => void;
+  /** A line to go to (n changes on every jump). */
+  focus?: { line: number; n: number } | null;
 }) {
   const { client, path } = props;
+  const go = useGo();
+  const [set, setSet] = useState<TigSet | null>(null);
+  const self = useRef<HTMLDivElement>(null);
   const [file, setFile] = useState<FileContent | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [hover, setHover] = useState<Region | null>(null);
@@ -74,9 +83,34 @@ export default function FileView(props: {
         setFile(f);
         setError(null);
       })
-      .catch((e) => !ac.signal.aborted && setError(String(e)));
+      .catch((e) => !ac.signal.aborted && setError(errorWords(e)));
     return () => ac.abort();
   }, [client, path, props.version]);
+  useEffect(() => {
+    let alive = true;
+    client
+      .tigSet({ files: [path] })
+      .then((s) => alive && setSet(s))
+      .catch(() => alive && setSet(null));
+    return () => {
+      alive = false;
+    };
+  }, [client, path, props.version]);
+  const blocksHere = file?.blocks?.length ? file.blocks : file?.block ? [file.block] : [];
+  useAmbient(`file:${path}`, blocksHere);
+  // Going to a line: brought into view and lit a moment.
+  const focusLine = props.focus?.line;
+  const focusN = props.focus?.n;
+  const ready = !!file && !file.binary;
+  useEffect(() => {
+    if (!focusLine || !ready) return;
+    const row = self.current?.querySelector<HTMLElement>(`.code-line[data-line="${focusLine}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "center" });
+    row.classList.add("flash");
+    const t = window.setTimeout(() => row.classList.remove("flash"), 2500);
+    return () => window.clearTimeout(t);
+  }, [focusLine, focusN, ready]);
 
   const lang = langOf(path);
   const lines = useMemo(() => (file && !file.binary ? file.text.replace(/\n$/, "").split("\n") : []), [file]);
@@ -107,7 +141,7 @@ export default function FileView(props: {
       setSent(true);
       props.onSent();
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setSending(false);
     }
@@ -118,24 +152,60 @@ export default function FileView(props: {
     if (hover && n >= hover.start && n <= hover.end) return n === hover.start ? "head" : "in";
     return "";
   };
-  const owner = file?.block ? props.names.get(file.block) : undefined;
+  // Sentences that really name this file: what the set grew out from is not worth listing.
+  const said = (set?.sentences ?? []).slice(0, 6);
+  const meant = [...new Map((set?.sentences ?? []).flatMap((s) => s.intents ?? []).map((i) => [i.short, i])).values()];
 
   return (
-    <div className="file-view">
+    <div className="file-view" ref={self}>
       <div className="file-head">
         <IconFile size={14} />
         <span className="file-path" title={path}>
           {path}
         </span>
-        {file?.block ? (
-          <button className="link file-owner" title="打開這個積木" onClick={() => props.onOpenBlock(file.block!)}>
-            屬於：{owner ?? "積木"}
-          </button>
+        {blocksHere.length > 0 ? (
+          <span className="file-owner">
+            屬於：
+            {blocksHere.map((b) => (
+              <BlockChip key={b} id={b} name={props.names.get(b) ?? "積木"} />
+            ))}
+          </span>
         ) : (
           file && <span className="file-owner none">沒有歸屬的積木</span>
         )}
         {!marked && file && !file.binary && rs.length > 0 && <span className="file-hint">滑到程式碼上，按「標記」從一個函式或區塊提出施工</span>}
       </div>
+      {(!!set?.commits?.length || said.length > 0) && (
+        <div className="file-links">
+          {!!set?.commits?.length && (
+            <span className="file-links-part">
+              <span className="fact-key">commit</span>
+              {set.commits.map((c) => (
+                <HashChip key={c.short} id={c.short} />
+              ))}
+            </span>
+          )}
+          {meant.length > 0 && (
+            <span className="file-links-part">
+              <span className="fact-key">意圖</span>
+              {meant.map((i) => (
+                <IntentChip key={i.short} id={i.short} revision={i.revision} />
+              ))}
+            </span>
+          )}
+          {said.length > 0 && (
+            <span className="file-links-part">
+              <span className="fact-key">文句</span>
+              {said.map((s) => (
+                <button key={`${s.path}:${s.line}`} className="be-link" title={`${s.path}:${s.line}`} onClick={() => go?.({ kind: "sentence", path: s.path, line: s.line, text: s.text })}>
+                  {s.text}
+                </button>
+              ))}
+              {(set?.sentences?.length ?? 0) > said.length && <span className="hint">還有 {(set?.sentences?.length ?? 0) - said.length} 句</span>}
+            </span>
+          )}
+        </div>
+      )}
       {marked && (
         <div className="mark-bar">
           <Shut onClick={cancel} title="取消標記" />
@@ -177,7 +247,7 @@ export default function FileView(props: {
         </div>
       )}
       {sent && !marked && <div className="file-sent">已送出需求，左邊「施工」看得到規劃進度。</div>}
-      {error && <div className="error-line">{error}</div>}
+      {error && <ErrorLine text={error} />}
       {!file && !error && <div className="editor-message">載入檔案…</div>}
       {file?.binary && <div className="editor-message">這是二進位檔案（圖片、壓縮檔等），不顯示內容。</div>}
       {file && !file.binary && (

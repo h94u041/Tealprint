@@ -88,6 +88,10 @@ func CheckRevert(ctx context.Context, p Project, seq int64) (RevertCheck, *MarkR
 	if c.Cannot != "" {
 		return c, m, nil
 	}
+	if cs, ok := p.Engine.Projection().Detail(m.ChangeSet); ok && IsCandidate(&cs.Node) {
+		c.Cannot = "這次施工還在候選池，還沒有進專案：丟棄整次施工就好"
+		return c, m, nil
+	}
 	if cs, ok := p.Engine.Projection().Detail(m.ChangeSet); ok && (cs.Node.Attrs["status"] == "building" || cs.Node.Attrs["status"] == "approved") {
 		c.Cannot = "這次施工還在進行，結束後再撤回"
 		return c, m, nil

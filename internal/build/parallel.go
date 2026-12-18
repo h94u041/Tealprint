@@ -2,7 +2,6 @@ package build
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -15,21 +14,14 @@ import (
 	"github.com/h94u041/tig"
 )
 
-// 並行施工 (item 4): a project can build several constructions at once. With
-// one at a time (the default) a construction builds in the project folder, as
-// always. With more, every construction builds in its own workspace: a copy
-// of the project as its "before" snapshot, so what it changes, what its tests
-// see and what undoing it takes back are its own. When it ends its changes
-// are merged into the project folder; the 施工鍊 already keeps two
-// constructions of the same block from running together, and a file that
-// changed in the project meanwhile is never overwritten.
+// 並行施工 (item 4) and 候選池: every construction builds in its own workspace, a
+// copy of what it stands on, so what it changes, what its tests see and what taking
+// it back takes are its own, and the project folder does not change. What it leaves
+// is kept as a tree; accepting it brings it into the project (pool.go). A project
+// builds one at a time unless you say more.
 
 // MaxParallel is the most constructions a project builds at once.
 const MaxParallel = 4
-
-// ErrMergeConflict means a workspace's changes could not be merged: the
-// project folder changed the same files meanwhile.
-var ErrMergeConflict = errors.New("合併衝突")
 
 // parallel is how many constructions the project builds at once now.
 func (p Project) parallel() int {
@@ -40,16 +32,11 @@ func (p Project) parallel() int {
 }
 
 // slots are a project's running constructions.
-type slots struct {
-	n int
-	// inPlace: the one running builds in the project folder; nothing else runs.
-	inPlace bool
-}
+type slots struct{ n int }
 
-// take gives a construction a place to run, if there is one now: the project
-// folder when the project builds one at a time, otherwise its own workspace.
-// full says how many run at once when there is none.
-func (r *Runner) take(p Project) (inPlace, ok bool, full int) {
+// take gives a construction a place to run, if there is one now. full says how many
+// run at once when there is none.
+func (r *Runner) take(p Project) (ok bool, full int) {
 	limit := p.parallel()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -61,17 +48,11 @@ func (r *Runner) take(p Project) (inPlace, ok bool, full int) {
 		s = &slots{}
 		r.slots[p.ID] = s
 	}
-	switch {
-	case s.inPlace:
-		return false, false, 1
-	case limit == 1 && s.n > 0, s.n >= limit:
-		return false, false, max(s.n, limit)
-	case limit == 1:
-		s.n, s.inPlace = 1, true
-		return true, true, 0
+	if s.n >= limit {
+		return false, max(s.n, limit)
 	}
 	s.n++
-	return false, true, 0
+	return true, 0
 }
 
 // give frees the place a construction ran in.
@@ -80,7 +61,6 @@ func (r *Runner) give(projectID string) {
 	defer r.mu.Unlock()
 	if s := r.slots[projectID]; s != nil {
 		s.n--
-		s.inPlace = false
 		if s.n <= 0 {
 			delete(r.slots, projectID)
 		}
@@ -248,59 +228,4 @@ func (w *workspace) close() {
 	w.links = nil
 	os.RemoveAll(w.dir)
 	os.RemoveAll(w.dir + ".tig")
-}
-
-// merge brings a workspace's changes into the project folder and returns
-// them. A file that also changed in the project folder since the snapshot
-// (another construction, or you) is not overwritten: then nothing is merged.
-func merge(ctx context.Context, p, ws Project, snap Snapshot) ([]string, error) {
-	mine, err := ws.Tig().Changed(ctx, snap.Tree)
-	if err != nil {
-		return nil, err
-	}
-	if len(mine) == 0 {
-		return []string{}, nil
-	}
-	theirs, err := p.Tig().Changed(ctx, snap.Tree)
-	if err != nil {
-		return nil, err
-	}
-	other := map[string]bool{}
-	for _, c := range theirs {
-		other[c.Path] = true
-	}
-	var clash []string
-	for _, c := range mine {
-		if other[c.Path] {
-			clash = append(clash, c.Path)
-		}
-	}
-	if len(clash) > 0 {
-		return nil, fmt.Errorf("%w：施工期間專案裡的 %s 也被改了，這次施工的結果沒有合併進專案，可以重新施工", ErrMergeConflict, strings.Join(clash, "、"))
-	}
-	for _, c := range mine {
-		dst := filepath.Join(p.Root, filepath.FromSlash(c.Path))
-		if c.Op == "delete" {
-			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
-			continue
-		}
-		src := filepath.Join(ws.Root, filepath.FromSlash(c.Path))
-		data, err := os.ReadFile(src)
-		if err != nil {
-			return nil, err
-		}
-		mode := fs.FileMode(0o644)
-		if fi, err := os.Stat(src); err == nil {
-			mode = fi.Mode().Perm()
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(dst, data, mode); err != nil {
-			return nil, err
-		}
-	}
-	return tig.Paths(mine), nil
 }

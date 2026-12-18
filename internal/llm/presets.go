@@ -125,6 +125,10 @@ var (
 	ErrNoModel     = errors.New("llm: the model is not available to this account")
 	ErrRateLimited = errors.New("llm: rate limited")
 	ErrOverloaded  = errors.New("llm: the service is overloaded")
+	// ErrNotLoggedIn: a program on this computer (Claude Code, Codex, Gemini
+	// CLI) that calls the service for you is not signed in. It has no API key
+	// to be wrong about, so it must never read as one.
+	ErrNotLoggedIn = errors.New("llm: the local program is not signed in")
 )
 
 // Code classifies an error for clients ("" when unknown).
@@ -132,7 +136,7 @@ func Code(err error) string {
 	for code, e := range map[string]error{
 		"no_credit": ErrNoCredit, "bad_key": ErrBadKey, "forbidden": ErrForbidden, "no_model": ErrNoModel,
 		"rate_limited": ErrRateLimited, "overloaded": ErrOverloaded, "not_configured": ErrNotConfigured,
-		"need_key": ErrNeedKey, "refused": ErrRefused,
+		"need_key": ErrNeedKey, "refused": ErrRefused, "not_logged_in": ErrNotLoggedIn,
 	} {
 		if errors.Is(err, e) {
 			return code

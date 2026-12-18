@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type R
 import { createPortal } from "react-dom";
 import type { CoreClient } from "../api/client";
 import { BlockText } from "./BlockRefs";
+import { FloatCard, useCards } from "./FloatCard";
 import { index, link, type DocHit, type DocIndex } from "./docref";
 
 // Quotes of documents in what anyone says (docref.ts): hovered, the place in
@@ -18,8 +19,7 @@ const Ctx = createContext<Refs | null>(null);
 export function DocRefProvider(props: { client: CoreClient | null; version: number; onOpen: (hit: DocHit) => void; children: ReactNode }) {
   const { client, version } = props;
   const [ix, setIx] = useState<DocIndex>([]);
-  const [card, setCard] = useState<{ hit: DocHit; at: DOMRect } | null>(null);
-  const timer = useRef<number>(0);
+  const { cards, hover, keep, pin, close, dismiss } = useCards<DocHit>();
   const onOpen = useRef(props.onOpen);
   onOpen.current = props.onOpen;
 
@@ -27,8 +27,8 @@ export function DocRefProvider(props: { client: CoreClient | null; version: numb
     if (!client) return setIx([]);
     let alive = true;
     client
-      .docs()
-      .then((d) => alive && setIx(index(d.documents.filter((x) => x.content))))
+      .docs({ content: true })
+      .then((d) => alive && setIx(index(d.documents.flatMap((x) => (x.content ? [{ ...x, content: x.content }] : [])))))
       .catch(() => {});
     return () => {
       alive = false;
@@ -39,22 +39,37 @@ export function DocRefProvider(props: { client: CoreClient | null; version: numb
     () => ({
       ix,
       open: (hit) => {
-        setCard(null);
+        dismiss();
         onOpen.current(hit);
       },
-      // Shown after a moment; hidden a moment later, so the pointer can move onto the window.
-      show: (hit, at) => {
-        window.clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => setCard(hit && at ? { hit, at } : null), hit ? 250 : 200);
-      },
+      show: (hit, at) => hover(hit, at),
     }),
-    [ix],
+    [ix, dismiss, hover],
   );
 
   return (
     <Ctx.Provider value={refs}>
       {props.children}
-      {card && createPortal(<Card hit={card.hit} at={card.at} refs={refs} />, document.body)}
+      {cards.length > 0 &&
+        createPortal(
+          cards.map((c) => (
+            <FloatCard
+              key={c.id}
+              className="doc-ref-card"
+              at={c.at}
+              width={380}
+              pinned={c.pinned}
+              onPin={() => pin(c.id)}
+              onClose={() => close(c.id)}
+              onOpen={() => refs.open(c.item)}
+              onEnter={keep}
+              onLeave={() => !c.pinned && hover(null)}
+            >
+              <CardBody hit={c.item} />
+            </FloatCard>
+          )),
+          document.body,
+        )}
     </Ctx.Provider>
   );
 }
@@ -103,21 +118,9 @@ export function DocText({ text }: { text: string }) {
   );
 }
 
-function Card({ hit, at, refs }: { hit: DocHit; at: DOMRect; refs: Refs }) {
-  const W = 380;
-  const left = Math.max(8, Math.min(at.left, window.innerWidth - W - 8));
-  const below = at.bottom + 6 + 200 < window.innerHeight;
-  const style = below ? { left, top: at.bottom + 6, width: W } : { left, bottom: window.innerHeight - at.top + 6, width: W };
+function CardBody({ hit }: { hit: DocHit }) {
   return (
-    <div
-      className="doc-ref-card"
-      style={style}
-      role="button"
-      tabIndex={-1}
-      onMouseEnter={() => refs.show(hit, at)}
-      onMouseLeave={() => refs.show(null)}
-      onClick={() => refs.open(hit)}
-    >
+    <>
       <div className="doc-ref-where">
         <span className="doc-ref-doc">{hit.name}</span>
         {hit.trail.slice(1).map((t, i) => (
@@ -131,8 +134,8 @@ function Card({ hit, at, refs }: { hit: DocHit; at: DOMRect; refs: Refs }) {
           </div>
         ))}
       </div>
-      <div className="doc-ref-go">點一下跳到文檔這裡</div>
-    </div>
+      <div className="doc-ref-go">點一下跳到文檔這裡；拖曳可以留在畫面上</div>
+    </>
   );
 }
 

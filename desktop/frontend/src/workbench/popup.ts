@@ -1,8 +1,8 @@
 import { OpenOutput, OpenWindow } from "../../bindings/tealprint/desktop/core";
 
-// What a verification shows pops out of TealPrint (spec 29). Without the
-// desktop app (a preview in a browser), the browser's own pop-up windows
-// stand in.
+// Results show on the verification page; these are for when you ask to see one
+// outside TealPrint. Without the desktop app (a preview in a browser), the
+// browser's own pop-up windows stand in.
 
 /** A web page (or a file of the project) in a new window of the default browser. */
 export function openWindow(url: string) {

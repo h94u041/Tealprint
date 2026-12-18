@@ -4,7 +4,7 @@ import { IconAdd, IconTrash } from "./Icons";
 import { composing } from "./ime";
 
 // The plug (U8): MCP servers this project uses as reference, such as a tig's
-// documents and footprint (`tigprint mcp`). Builders (Claude Code, the
+// documents and footprint (`tigwx mcp`). Builders (Claude Code, the
 // built-in builder) and the planning conversations all get their tools; a
 // builder's call to one still goes through the hands rules first.
 
@@ -13,7 +13,7 @@ export function words(line: string): string[] {
   return (line.match(/"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^"(.*)"$/, "$1"));
 }
 
-const TIG: McpSource = { name: "tig", command: "tigprint", args: ["mcp"] };
+const TIG: McpSource = { name: "tig", command: "tigwx", args: ["mcp"] };
 
 export default function McpSources(props: { sources: McpSource[]; busy: boolean; onSave: (list: McpSource[]) => void }) {
   const { sources } = props;
@@ -71,7 +71,7 @@ export default function McpSources(props: { sources: McpSource[]; busy: boolean;
           </div>
           <input
             value={target}
-            placeholder={kind === "url" ? "https://…/mcp" : "例如 tigprint mcp"}
+            placeholder={kind === "url" ? "https://…/mcp" : "例如 tigwx mcp"}
             onChange={(e) => setTarget(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && !composing(e) && submit()}
           />
@@ -88,7 +88,7 @@ export default function McpSources(props: { sources: McpSource[]; busy: boolean;
             <IconAdd size={13} /> 接上 MCP 來源
           </button>
           {!sources.some((s) => s.name === TIG.name) && (
-            <button disabled={props.busy} onClick={() => add(TIG)} title="用本機的 tigprint 把這個專案的 tig（文檔鏈與足跡）當作來源">
+            <button disabled={props.busy} onClick={() => add(TIG)} title="用本機的 tigwx 把這個專案的 tig（文檔鏈與足跡）當作來源">
               接上 tig
             </button>
           )}

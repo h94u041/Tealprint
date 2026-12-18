@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import type { CoreClient, Parameter, ParameterDecl } from "./api/client";
+import { errorWords } from "./workbench/errors";
+import { notify } from "./workbench/noticestore";
+import { pressed } from "./workbench/useAction";
 
 // A feature's adjustable settings (colours, physical properties, numbers,
 // switches…), each tied to the exact value in the code. Changing one changes
@@ -34,17 +37,19 @@ export default function ParametersPanel(props: {
   const [reload, setReload] = useState(0);
 
   useEffect(() => {
-    client.parameters(blockId).then(setList).catch((e) => setError(String(e)));
+    client.parameters(blockId).then(setList).catch((e) => setError(errorWords(e)));
   }, [client, blockId, props.revision, reload]);
 
+  // U4: the control pressed says 處理中 at once; done, the corner says it was saved.
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     setError(null);
     try {
-      await fn();
+      await pressed(fn);
+      notify({ tone: "ok", text: "已儲存參數。" });
       setReload((r) => r + 1);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }

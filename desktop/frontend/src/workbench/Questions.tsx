@@ -6,6 +6,8 @@ import { FoldMark, Shut } from "./Shut";
 import "./questions.css";
 import { composing } from "./ime";
 import { IconCheck, IconChevron } from "./Icons";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // Questions one at a time, and the wait for the AI (spec 25).
 
@@ -135,7 +137,7 @@ export function QuestionSteps(props: {
       await props.onSubmit(questions.map((x) => ({ id: x.id, answer: answer(x) })));
       for (const x of questions) saveDraft(x.id, null);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -294,7 +296,7 @@ export function QuestionSteps(props: {
               </li>
             ))}
           </ol>
-          {error && <div className="error">{error}</div>}
+          {error && <ErrorLine text={error} />}
           <div className="qs-nav">
             <span className="qs-keys">{missing ? `還有 ${missing} 題沒回答` : (props.submitHint ?? "送出後就不能再改")}</span>
             <button onClick={() => go(n - 1)}>上一題</button>
@@ -366,7 +368,7 @@ export function WaitBox(props: {
       setAdded((a) => [...a, t]);
       setText("");
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
 
@@ -455,7 +457,7 @@ export function WaitBox(props: {
           {props.addedText} {added.length} 則{props.addedHint ? `：${props.addedHint}` : ""}
         </div>
       )}
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorLine text={error} />}
     </div>
   );
 }

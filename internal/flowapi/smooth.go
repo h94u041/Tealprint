@@ -2,6 +2,7 @@ package flowapi
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"sort"
@@ -103,7 +104,11 @@ func (h handlers) smoothResult(ctx context.Context, p build.Project, csID string
 	if !ok || d.Node.Attrs["status"] != policy.StatusBuilt {
 		return false
 	}
-	if err := build.Confirm(ctx, p.Engine, csID); err != nil {
+	if err := build.ConfirmAs(ctx, p, csID, build.AcceptedBySmooth); err != nil {
+		if errors.Is(err, build.ErrMergeConflict) {
+			h.askConflict(ctx, p.ID, p, csID, err)
+			return true
+		}
 		log.Printf("暢通 confirm %s: %v", csID, err)
 		return false
 	}

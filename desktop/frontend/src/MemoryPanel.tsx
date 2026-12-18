@@ -2,6 +2,10 @@ import { useEffect, useState } from "react";
 import Glossary from "./Glossary";
 import type { CoreClient, MemoryItem, PolicyState, Skeleton } from "./api/client";
 import { LEVELS } from "./workbench/AskLevel";
+import { errorWords } from "./workbench/errors";
+import ErrorLine from "./workbench/ErrorLine";
+import { notify } from "./workbench/noticestore";
+import { pressed } from "./workbench/useAction";
 
 // Engineering memory (spec 6): what you state is long-term right away; what
 // the AI notes is pending until it earns positive feedback.
@@ -32,7 +36,7 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
   const points = policy?.points ?? [];
 
   useEffect(() => {
-    client.memory().then(setItems).catch((e) => setError(String(e)));
+    client.memory().then(setItems).catch((e) => setError(errorWords(e)));
   }, [client, version]);
 
   useEffect(() => {
@@ -43,37 +47,40 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
     setPolicyErr(null);
     run()
       .then(setPolicy)
-      .catch((e) => setPolicyErr(String(e)));
+      .catch((e) => setPolicyErr(errorWords(e)));
   };
   const pointName = new Map(points.map((p) => [p.key, p.name]));
 
   const names = new Map(skeleton?.nodes.map((n) => [n.id, n.name ?? n.id]) ?? []);
   const selectedName = selected ? names.get(selected) : null;
 
+  // U4: the button pressed says 處理中 at once; done, the corner says what was kept.
   const add = async () => {
     setError(null);
     try {
-      await client.addMemory(type, text.trim(), attach && selected ? [selected] : []);
+      await pressed(() => client.addMemory(type, text.trim(), attach && selected ? [selected] : []));
       setText("");
+      notify({ tone: "ok", text: `已記下這條${TYPE[type] ?? "記憶"}，之後的提案與施工都會帶著它。` });
       setItems(await client.memory());
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
 
   const object = async (id: string) => {
     try {
-      await client.objectMemory(id);
+      await pressed(() => client.objectMemory(id));
+      notify({ tone: "ok", text: "已記下你的異議，這條筆記不會晉升。" });
       setItems(await client.memory());
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
 
   return (
     <div className="detail memory">
       <p className="hint">決策、限制和未來方向會放進每次提案與施工的 context。你寫下的立刻是長期記憶；AI 的筆記要被沿用、沒有異議才會晉升。</p>
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorLine text={error} />}
       <div className="form">
         <select value={type} onChange={(e) => setType(e.target.value)}>
           {Object.entries(TYPE).map(([k, v]) => (
@@ -155,7 +162,7 @@ export default function MemoryPanel({ client, skeleton, selected, version }: { c
               );
             })}
           </ul>
-          {policyErr && <div className="error-text">{policyErr}</div>}
+          {policyErr && <ErrorLine text={policyErr} />}
           <h3>學習紀錄</h3>
           {policy && policy.changes.length === 0 ? (
             <div className="hint">還沒有調整過。</div>

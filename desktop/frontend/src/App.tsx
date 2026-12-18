@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Connection as getConnection, PickFolder } from "../bindings/tealprint/desktop/core";
-import { ActionEvent, CoreSession, detailKey, Flow, ProjectInfo, Skeleton, SkeletonNode, StreamEvent, TigReport } from "./api/client";
+import { ActionEvent, CoreSession, detailKey, Flow, ProjectInfo, SearchHit, Skeleton, SkeletonNode, StreamEvent, TigReport } from "./api/client";
 import FlowPanel, { latestProgress, waitingOnUser } from "./FlowPanel";
 import MemoryPanel from "./MemoryPanel";
 import ProjectPanel, { openFold } from "./ProjectPanel";
@@ -14,7 +14,22 @@ import BlockEditor from "./workbench/BlockEditor";
 import BlockChat from "./workbench/BlockChat";
 import DocEditor from "./workbench/DocEditor";
 import { DocRefProvider } from "./workbench/DocRefs";
-import CommitPage, { TigRefProvider } from "./workbench/Commit";
+import BlockBadge from "./workbench/BlockBadge";
+import CommitPage from "./workbench/Commit";
+import DocGraph from "./workbench/DocGraph";
+import { IconPlay } from "./workbench/Icons";
+import { ButtonHost } from "./workbench/TextButton";
+import { TroubleHost, type TroubleHostValue } from "./workbench/Trouble";
+import { running as isRunning } from "./workbench/buttons";
+import IntentPage from "./workbench/IntentPage";
+import { PanelSearchBox, PanelSearchResults, useFinding } from "./workbench/PanelSearch";
+import { PeekProvider } from "./workbench/Peek";
+import { RESET_LABELS } from "./workbench/drag";
+import { emptyNav, goBack, goForward, visit, type Nav } from "./workbench/navhistory";
+import type { Place, TigFilter } from "./workbench/place";
+import { problemTotal } from "./workbench/standing";
+import { excerptWords } from "./workbench/finder";
+import { AmbientProvider, GoProvider, LitProvider, SetLitProvider, TigViewProvider, useTigData } from "./workbench/tigview";
 import { BlockRefProvider } from "./workbench/BlockRefs";
 import { AgentProvider, RemoteButton, type Agent } from "./workbench/AgentCommands";
 import Explorer from "./workbench/Explorer";
@@ -22,14 +37,17 @@ import RootView from "./workbench/RootView";
 import FilesPanel from "./workbench/FilesPanel";
 import FileView from "./workbench/FileView";
 import RelatedView from "./workbench/RelatedView";
-import VerifyPage from "./workbench/VerifyPage";
+import VerifyPage, { type VerifyFocus } from "./workbench/VerifyPage";
+import { newlyAnswered } from "./workbench/verifyview";
 import DocsPanel from "./workbench/DocsPanel";
 import StartGuide from "./workbench/StartGuide";
 import CommandPalette, { Command, PaletteMode, QuickItem } from "./workbench/CommandPalette";
+import Notices from "./workbench/Notices";
 import { OutputPanel, ProblemsPanel, UsagePanel, Welcome } from "./workbench/Panels";
 import * as G from "./workbench/groups";
 import { Tab, tabKey } from "./workbench/groups";
 import {
+  IconBack,
   IconBell,
   IconBlocks,
   IconBuild,
@@ -41,6 +59,7 @@ import {
   IconFile,
   IconFiles,
   IconFlag,
+  IconForward,
   IconGear,
   IconLayers,
   IconPanel,
@@ -67,11 +86,12 @@ import {
 
 const BlockScene = lazy(() => import("./view3d/BlockScene"));
 import type { Inside } from "./view3d/BlockScene";
-import type { TigSentence } from "./api/client";
+import type { ButtonList, CoreClient, DocView, TigSentence } from "./api/client";
 import ModelMenu, { OPEN_SETTINGS } from "./workbench/ModelMenu";
 import { PermissionModeButton, PermissionPrompt } from "./workbench/Permission";
 import { takeEvents } from "./workbench/floats";
-import { tigProblems } from "./workbench/Commit";
+import { NodeKinds, TOPICS, bump, noCounts, sumOf, topicsOf, type Counts, type Topic } from "./workbench/changes";
+import { errorWords } from "./workbench/errors";
 
 const SettingsPanel = lazy(() => import("./SettingsPanel"));
 
@@ -111,6 +131,14 @@ function save(key: string, value: unknown) {
   }
 }
 
+/** Where you were: a tab, and the sentence or line it was opened at. */
+interface Spot {
+  tab: Tab;
+  quote?: string;
+  line?: number;
+}
+const spotKey = (s: Spot) => `${tabKey(s.tab)}|${s.quote ?? ""}|${s.line ?? ""}`;
+
 export default function App() {
   const [session, setSession] = useState<CoreSession | null>(null);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
@@ -121,11 +149,39 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [highlight, setHighlight] = useState<string[]>([]);
   // The quote of a document last clicked: its document opens there (DocRefs).
-  const [docFocus, setDocFocus] = useState<{ doc: string; quote: string; n: number } | null>(null);
+  const [docFocus, setDocFocus] = useState<{ doc: string; quote: string; line?: number; n: number } | null>(null);
+  // The line of a file gone to, and the kind of sentences a block was opened for.
+  const [fileFocus, setFileFocus] = useState<{ path: string; line: number; n: number } | null>(null);
+  const [blockFilter, setBlockFilter] = useState<{ id: string; filter: TigFilter; n: number } | null>(null);
+  // The block under the pointer on the graph, and the blocks the pages shown are about.
+  const [sceneHover, setSceneHover] = useState<string | null>(null);
+  const [ambient, setAmbient] = useState<Map<string, string[]>>(new Map());
+  // Where you have been (上一處／下一處), and what the panel's search box holds (null: closed).
+  const [nav, setNav] = useState<Nav<Spot>>(() => emptyNav<Spot>());
+  const [panelQuery, setPanelQuery] = useState<string | null>(null);
   const [verified, setVerified] = useState<{ ok: boolean; text: string } | null>(null);
   const [mode, setMode] = useState<"3d" | "2d">(load("mode", "3d"));
   const [tigReport, setTigReport] = useState<TigReport | null>(null);
-  const [version, setVersion] = useState(0);
+  // What changed, by topic (changes.ts): a screen reads again only when what it shows changed.
+  const [counts, setCounts] = useState<Counts>(noCounts);
+  const changed = (...topics: Topic[]) => sumOf(counts, topics);
+  /** Something here changed these (none named: everything); the screens showing them read again. */
+  const touch = useCallback((...topics: Topic[]) => setCounts((c) => bump(c, topics.length ? topics : TOPICS)), []);
+  const recheckTig = useCallback(() => {
+    client?.tigCheck().then(setTigReport).catch(() => setTigReport(null));
+  }, [client]);
+  // What every screen reads about tig.
+  const view = useTigData(client, changed("tig", "docs", "blocks"), tigReport, recheckTig);
+  const setPageBlocks = useCallback(
+    (owner: string, ids: string[] | null) =>
+      setAmbient((m) => {
+        const next = new Map(m);
+        if (ids) next.set(owner, ids);
+        else next.delete(owner);
+        return next;
+      }),
+    [],
+  );
   // The project came with code and nothing is bound yet: asked once (spec 32).
   const [flow, setFlow] = useState<Flow | null>(null);
   const [buildEvents, setBuildEvents] = useState<ActionEvent[]>([]);
@@ -142,6 +198,8 @@ export default function App() {
   const [sidebarWidth, setSidebarWidth] = useState<number>(load("sidebarWidth", 320));
   const [panel, setPanel] = useState<boolean>(load("panel", false));
   const [panelTab, setPanelTab] = useState<PanelTab>("problems");
+  // The status bar's model menu, opened from elsewhere (a fix in 排錯), with a search.
+  const [modelAsk, setModelAsk] = useState({ n: 0, query: "" });
   const [panelHeight, setPanelHeight] = useState<number>(load("panelHeight", 220));
   // Editor groups side by side (VS Code's split editor); see workbench/groups.ts.
   const [layout, setLayout] = useState<G.Layout>(G.single([{ kind: "graph" }]));
@@ -208,13 +266,27 @@ export default function App() {
     return f && f.kind === "file" ? f.id : null;
   })();
   // Spec 28: a construction's blocks (相關積木), and the 驗證 page opened at a stage.
-  const [verifyFocus, setVerifyFocus] = useState<string | undefined>(undefined);
+  const [verifyFocus, setVerifyFocus] = useState<VerifyFocus>({ n: 0 });
+  // Asked from the command palette to look into calling the AI, or tig.
+  const [troubleAt, setTroubleAt] = useState({ ai: 0, tig: 0 });
   const openRelated = (cs: string) => openTab({ kind: "related", id: cs });
   const openCommit = useCallback((ref: string) => openTab({ kind: "commit", id: ref }), [openTab]);
-  const openVerify = (cs?: string) => {
-    setVerifyFocus(cs);
+  const openVerify = (id?: string, more: { block?: string; pressed?: boolean; start?: boolean } = {}) => {
+    setVerifyFocus((f) => ({ id, ...more, n: f.n + 1 }));
     openTab({ kind: "verify" });
   };
+  // A request that came back with something to look at leads to the page. Nothing runs
+  // until you press it; opening a project does not jump, only what comes back while you work.
+  const answeredSeen = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    answeredSeen.current = null;
+  }, [projectId]);
+  useEffect(() => {
+    if (!flow) return;
+    const { seen, fresh } = newlyAnswered(answeredSeen.current, flow.requests);
+    answeredSeen.current = seen;
+    if (fresh.length) openVerify(fresh[fresh.length - 1]);
+  }, [flow]);
 
   // 工程記憶 lives in 專案 (U7): open it there.
   const showMemory = () => {
@@ -254,7 +326,7 @@ export default function App() {
         if (pick) setProjectId(pick.id);
         else setLayout(G.single([{ kind: "welcome" }]));
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(errorWords(e)));
   }, []);
 
   const selectProject = (id: string) => {
@@ -267,6 +339,11 @@ export default function App() {
     setBuildEvents([]);
     setStreamLog([]);
     setLayout(G.single([{ kind: "graph" }]));
+    setNav(emptyNav<Spot>());
+    setDocFocus(null);
+    setFileFocus(null);
+    setBlockFilter(null);
+    setPanelQuery(null);
   };
 
   const addProject = async () => {
@@ -289,25 +366,54 @@ export default function App() {
       setActivity("project"); // check Git, tests and the blueprint first
       setSidebar(true);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
 
-  // Load the skeleton first, then follow the stream; refetch (debounced) on change.
+  // Load the skeleton first, then follow the stream. Events are gathered for
+  // 150 ms; then only the topics they changed are read again (changes.ts).
   useEffect(() => {
     if (!client) return;
     let timer: number | undefined;
-    let domainChanged = false;
+    let pending = new Set<Topic>();
+    const kinds = new NodeKinds();
+    // Events up to what the first skeleton shows are history: the screens
+    // loaded after them already (P2: opening a project does not read everything twice).
+    let shownUpTo = Infinity;
+    let early: StreamEvent[] = [];
     const refresh = () =>
       client
         .skeleton()
         .then((s) => {
           setSkeleton(s);
           setError(null);
+          return s;
         })
-        .catch((e) => setError(String(e)));
+        .catch((e) => {
+          setError(errorWords(e));
+          return null;
+        });
     const checkTig = () => client.tigCheck().then(setTigReport).catch(() => setTigReport(null));
-    refresh();
+    const flush = () => {
+      const topics = pending;
+      pending = new Set();
+      if (topics.size === 0) return;
+      if (topics.has("blocks")) refresh();
+      if (topics.has("tig")) checkTig();
+      setCounts((c) => bump(c, topics));
+    };
+    const take = (e: StreamEvent) => {
+      if (e.seq <= shownUpTo) return;
+      for (const t of topicsOf(e, kinds)) pending.add(t);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(flush, 150);
+    };
+    refresh().then((s) => {
+      shownUpTo = s?.seq ?? 0;
+      // What came before the skeleton answered, and is newer than it.
+      early.forEach(take);
+      early = [];
+    });
     checkTig();
     client.verify().then((v) => setVerified({ ok: v.ok, text: v.ok ? `${v.verified} 筆事件驗證通過` : `驗證失敗：${v.error}` }));
     const stop = client.stream(
@@ -315,16 +421,9 @@ export default function App() {
       (e) => {
         const at = new Date().toLocaleTimeString("zh-TW", { hour12: false });
         setStreamLog((log) => (log.length > 2000 ? [...log.slice(-1500), { ...e, at }] : [...log, { ...e, at }]));
-        if (e.stream === "domain") domainChanged = true;
-        window.clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          if (domainChanged) {
-            domainChanged = false;
-            refresh();
-            checkTig();
-          }
-          setVersion((v) => v + 1);
-        }, 150);
+        kinds.learn(e);
+        if (shownUpTo === Infinity) early.push(e);
+        else take(e);
       },
       setConnected,
     );
@@ -334,9 +433,22 @@ export default function App() {
     };
   }, [client]);
 
+  // Back from another window (an editor, say): documents and files may have
+  // been changed there; the core takes them in when they are read.
   useEffect(() => {
-    loadFlow().catch((e) => setError(String(e)));
-  }, [client, version]);
+    let last = 0;
+    const back = () => {
+      if (Date.now() - last < 2000) return;
+      last = Date.now();
+      touch("docs", "files", "tig");
+    };
+    window.addEventListener("focus", back);
+    return () => window.removeEventListener("focus", back);
+  }, [touch]);
+
+  useEffect(() => {
+    loadFlow().catch((e) => setError(errorWords(e)));
+  }, [client, changed("flow")]);
 
   // Status bar facts: the builder's permission level, the model, the cost so far.
   useEffect(() => {
@@ -347,29 +459,35 @@ export default function App() {
         setPermMode(s.project.permissionMode ?? "");
       })
       .catch(() => {});
+  }, [client, changed("setup")]);
+  useEffect(() => {
     client
       ?.usage()
       .then((u) => setProjectTokens(u.total))
       .catch(() => {});
-  }, [client, version]);
+  }, [client, changed("usage")]);
   // A project not ready for construction shows its steps on the main screen
   // (spec 24): once per project, when it is opened.
   const startShown = useRef<string | null>(null);
+  // The documents' list (no texts), fetched once for every screen here that needs it.
+  const [docList, setDocList] = useState<{ client: CoreClient; list: DocView[] } | null>(null);
   useEffect(() => {
-    if (!client || !skeleton || !projectId || startShown.current === projectId) return;
-    startShown.current = projectId;
-    // A project with its document opens on it: the document is what everything hangs on.
+    if (!client) return;
     client
       .docs()
-      .then((d) => {
-        const main = d.documents.find((x) => x.kind === "project" && x.version > 0);
-        if (main) {
-          setActivity("docs");
-          openTab({ kind: "doc", id: main.id });
-        } else openTab({ kind: "start" });
-      })
+      .then((d) => setDocList({ client, list: d.documents }))
       .catch(() => {});
-  }, [client, skeleton, projectId]);
+  }, [client, changed("docs")]);
+  useEffect(() => {
+    if (!client || !skeleton || !projectId || startShown.current === projectId || docList?.client !== client) return;
+    startShown.current = projectId;
+    // A project with its document opens on it: the document is what everything hangs on.
+    const main = docList.list.find((x) => x.kind === "project" && x.version > 0);
+    if (main) {
+      setActivity("docs");
+      openTab({ kind: "doc", id: main.id });
+    } else openTab({ kind: "start" });
+  }, [client, skeleton, projectId, docList]);
   // Feature areas under construction glow with their progress (spec 13.1).
   const buildingCS = flow?.changeSets.find((c) => c.attrs.status === "approved" || c.attrs.status === "building") ?? null;
   const { value: buildProgress } = latestProgress(buildEvents);
@@ -409,19 +527,11 @@ export default function App() {
     for (let i = 0; i < 32 && parent.get(id); i++) id = parent.get(id)!;
     return id;
   };
-  const problemCount = tigProblems(tigReport).length;
+  // The number the check itself gives: what is wrong, and nothing else.
+  const problemCount = problemTotal(tigReport);
   const names = useMemo(() => new Map(skeleton?.nodes.map((n) => [n.id, n.name ?? n.id]) ?? []), [skeleton]);
-  const [docNames, setDocNames] = useState<Map<string, string>>(new Map());
-  const [docPaths, setDocPaths] = useState<Map<string, string>>(new Map());
-  useEffect(() => {
-    client
-      ?.docs()
-      .then((d) => {
-        setDocNames(new Map(d.documents.map((x) => [x.id, x.name])));
-        setDocPaths(new Map(d.documents.map((x) => [x.path, x.id])));
-      })
-      .catch(() => {});
-  }, [client, version]);
+  const docNames = useMemo(() => new Map((docList?.list ?? []).map((x) => [x.id, x.name])), [docList]);
+  const docPaths = useMemo(() => new Map((docList?.list ?? []).map((x) => [x.path, x.id])), [docList]);
 
   // What is inside the opened block: its hashids or folders, from the skeleton.
   const openId = openPath[openPath.length - 1];
@@ -437,7 +547,7 @@ export default function App() {
       .focus()
       .then(setFocus)
       .catch(() => setFocus([]));
-  }, [client, flow, version, focusTick]);
+  }, [client, changed("flow", "blocks"), focusTick]);
   const focused = useMemo(() => {
     const parent = new Map(skeleton?.nodes.map((n) => [n.id, n.parent]) ?? []);
     const out = new Set<string>();
@@ -507,8 +617,9 @@ export default function App() {
         <div className="layer">
           <div className="layer-blocks">
             {sceneInside?.nodes.map((n) => (
-              <button key={n.id} className={"block confirmed " + (n.status ?? "") + (highlight.includes(n.id) ? " lit" : "")} onClick={() => openBlock(n.id)}>
+              <button key={n.id} className={"block confirmed " + (n.status ?? "") + (litOnGraph.has(n.id) ? " lit" : "")} onClick={() => openBlock(n.id)}>
                 <span className="block-name">{n.name ?? n.id}</span>
+                <BlockBadge standing={view.standings.get(n.id)} onLight={(filter) => go({ kind: "block", id: n.id, filter })} />
               </button>
             ))}
           </div>
@@ -516,13 +627,95 @@ export default function App() {
       </div>
     </section>
   );
-  // A sentence named elsewhere opens in the document viewer, picked.
-  const openSentence = (s: TigSentence) => {
-    const doc = docPaths.get(s.path);
-    if (!doc) return openTab({ kind: "file", id: s.path });
-    openTab({ kind: "doc", id: doc });
-    setDocFocus((f) => ({ doc, quote: s.text, n: (f?.n ?? 0) + 1 }));
+  // The one way anything leads anywhere. Every jump opens a tab of its own; the same
+  // thing already open is brought forward rather than opened twice.
+  const goNow = (p: Place) => {
+    const toLine = (path: string, line?: number) => {
+      openTab({ kind: "file", id: path });
+      if (line) setFileFocus((f) => ({ path, line, n: (f?.n ?? 0) + 1 }));
+    };
+    switch (p.kind) {
+      case "block":
+        if (p.filter) setBlockFilter((f) => ({ id: p.id, filter: p.filter!, n: (f?.n ?? 0) + 1 }));
+        return openBlock(p.id);
+      case "commit":
+        return openCommit(p.ref);
+      case "intent":
+        return openTab({ kind: "intent", id: p.ref });
+      case "docgraph":
+        return openTab({ kind: "docgraph" });
+      case "verify":
+        return openVerify(p.id, { block: p.block, pressed: p.pressed });
+      case "file":
+        return toLine(p.path, p.line);
+      case "doc": {
+        const doc = docPaths.get(p.path);
+        if (!doc) return toLine(p.path);
+        openTab({ kind: "doc", id: doc });
+        if (p.heading) setDocFocus((f) => ({ doc, quote: p.heading!, n: (f?.n ?? 0) + 1 }));
+        return;
+      }
+      case "sentence": {
+        const doc = docPaths.get(p.path);
+        if (!doc) return toLine(p.path, p.line);
+        openTab({ kind: "doc", id: doc });
+        setDocFocus((f) => ({ doc, quote: p.text, line: p.line, n: (f?.n ?? 0) + 1 }));
+      }
+    }
   };
+  const goRef = useRef(goNow);
+  goRef.current = goNow;
+  const go = useCallback((p: Place) => goRef.current(p), []);
+  const openSentence = (s: TigSentence) => go({ kind: "sentence", path: s.path, line: s.line, text: s.text });
+
+  // 上一處／下一處: every place you were shown goes on the way back, like a browser's.
+  const here = G.activeTab(layout.groups[layout.focus]);
+  const hereKey = here ? tabKey(here) : "";
+  useEffect(() => {
+    if (!here) return;
+    const spot: Spot = { tab: here };
+    if (here.kind === "doc" && docFocus?.doc === here.id) {
+      spot.quote = docFocus.quote;
+      spot.line = docFocus.line;
+    }
+    if (here.kind === "file" && fileFocus?.path === here.id) spot.line = fileFocus.line;
+    setNav((n) => visit(n, spot, spotKey));
+  }, [hereKey, docFocus?.n, fileFocus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  const stepNow = (step: typeof goBack) => {
+    const exists = (s: Spot) => s.tab.kind !== "block" || !!skeleton?.nodes.some((n) => n.id === (s.tab as { id: string }).id);
+    let from = nav;
+    let next = step(nav) as Nav<Spot>;
+    while (next !== from && next.now && !exists(next.now)) {
+      from = next;
+      next = step(from) as Nav<Spot>;
+    }
+    if (next === from || !next.now) return;
+    const s = next.now;
+    setNav(next);
+    setLayout((l) => G.open(l, s.tab));
+    const { tab } = s;
+    if (tab.kind === "doc") setDocFocus((f) => (s.quote || s.line ? { doc: tab.id, quote: s.quote ?? "", line: s.line, n: (f?.n ?? 0) + 1 } : f?.doc === tab.id ? null : f));
+    if (tab.kind === "file") setFileFocus((f) => (s.line ? { path: tab.id, line: s.line, n: (f?.n ?? 0) + 1 } : f?.path === tab.id ? null : f));
+  };
+  const stepRef = useRef(stepNow);
+  stepRef.current = stepNow;
+  const stepBack = useCallback(() => stepRef.current(goBack), []);
+  const stepForward = useCallback(() => stepRef.current(goForward), []);
+  // The mouse's own back and forward buttons.
+  useEffect(() => {
+    const onUp = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      if (e.button === 3) stepBack();
+      else stepForward();
+    };
+    window.addEventListener("mouseup", onUp);
+    return () => window.removeEventListener("mouseup", onUp);
+  }, [stepBack, stepForward]);
+  const openSearch = useCallback(() => {
+    setPanel(true);
+    setPanelQuery((q) => q ?? "");
+  }, []);
   const analyze = async () => {
     if (!client) return;
     try {
@@ -531,7 +724,18 @@ export default function App() {
       setSidebar(true);
       await loadFlow();
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
+    }
+  };
+  const forceInit = async () => {
+    if (!client) return;
+    try {
+      await client.tigForceInit();
+      setActivity("work");
+      setSidebar(true);
+      await loadFlow();
+    } catch (e) {
+      setError(errorWords(e));
     }
   };
   // A removed block's tab closes.
@@ -567,7 +771,7 @@ export default function App() {
         setSidebar(true);
         await loadFlow();
       } catch (e) {
-        setError(String(e));
+        setError(errorWords(e));
       }
     });
   // 施工 on a dashed block (spec 13.1): 「現在施作」 is the approval;
@@ -582,7 +786,7 @@ export default function App() {
         setSidebar(true);
         await loadFlow();
       } catch (e) {
-        setError(String(e));
+        setError(errorWords(e));
       }
     });
   const goStart = useCallback(() => openTab({ kind: "start" }), [openTab]);
@@ -607,38 +811,40 @@ export default function App() {
         run: () => openBlock(n.id),
       }));
   }, [skeleton, names]);
+  // A commit or an intent is as easy to reach as a block, by its ID or its words.
+  const tigItems: QuickItem[] = useMemo(
+    () => [
+      ...(view.rel?.commits ?? []).map((c) => ({ id: `c:${c.short}`, label: `${c.short} ${c.intent}`, detail: c.acceptance === "candidate" ? "commit · 候選" : "commit", run: () => go({ kind: "commit", ref: c.short }) })),
+      ...view.intents.map((i) => ({ id: `i:${i.short}`, label: `${i.short} ${i.text}`, detail: "意圖", run: () => go({ kind: "intent", ref: i.short }) })),
+      ...view.files.map((path) => ({ id: `f:${path}`, label: path, detail: "檔案", run: () => go({ kind: "file", path }) })),
+    ],
+    [view.rel, view.intents, view.files, go],
+  );
+  const quickItems = useMemo(() => [...blockItems, ...tigItems], [blockItems, tigItems]);
+  // Where a full-text hit opens: never a click that does nothing.
+  const openHit = (h: SearchHit) => {
+    if (h.kind === "block") openBlock(h.ref);
+    else if (h.kind === "mark" && h.ref) openBlock(h.ref.split(",")[0]);
+    else if (h.kind === "definition" || h.kind === "memory") showMemory();
+    else if (h.kind === "doc") go({ kind: "doc", path: h.ref });
+    else go({ kind: "file", path: h.ref });
+  };
+  const openHitRef = useRef(openHit);
+  openHitRef.current = openHit;
   // Full-text search ("%" in the palette): each hit opens where it belongs.
   const searchItems = useCallback(
     async (q: string): Promise<QuickItem[]> => {
       if (!client) return [];
       const hits = await client.search(q);
-      const nodes = skeleton?.nodes ?? [];
-      const ownerOf = (path: string) => {
-        let best: { block: string; len: number } | null = null;
-        for (const e of skeleton?.edges ?? []) {
-          if (e.type !== "binds") continue;
-          const a = nodes.find((n) => n.id === e.to)?.name ?? "";
-          if (a && (path === a || path.startsWith(a.replace(/\/$/, "") + "/")) && (!best || a.length > best.len)) best = { block: e.from, len: a.length };
-        }
-        return best?.block;
-      };
       const KIND: Record<string, string> = { block: "積木", definition: "名詞", memory: "記憶", mark: "施工標記", doc: "文件", code: "程式碼" };
       return hits.map((h) => ({
         id: h.id,
         label: h.title,
-        detail: `${KIND[h.kind] ?? h.kind}${h.excerpt ? " · " + h.excerpt.replace(/\s+/g, " ").slice(0, 80) : ""}`,
-        run: () => {
-          if (h.kind === "block") openBlock(h.ref);
-          else if (h.kind === "mark" && h.ref) openBlock(h.ref.split(",")[0]);
-          else if (h.kind === "definition" || h.kind === "memory") showMemory();
-          else {
-            const owner = ownerOf(h.ref);
-            if (owner) openBlock(owner);
-          }
-        },
+        detail: `${KIND[h.kind] ?? h.kind}${h.excerpt ? " · " + excerptWords(h.excerpt) : ""}`,
+        run: () => openHitRef.current(h),
       }));
     },
-    [client, skeleton],
+    [client],
   );
   // Most recently opened first (remembered here); the rest after, by name.
   const recent = load<string[]>("recentProjects", []);
@@ -670,33 +876,88 @@ export default function App() {
       run: () => agent.remote(!agent.info!.remote.on),
     });
 
+  // What TealPrint runs for this project: the status bar shows it, the palette and the search find it.
+  const [buttonList, setButtonList] = useState<ButtonList | null>(null);
+  const [buttonsChanged, setButtonsChanged] = useState(0);
+  useEffect(() => setButtonList(null), [client]);
+  useEffect(() => {
+    if (!client) return;
+    let live = true;
+    const look = () =>
+      client.buttons().then(
+        (l) => live && setButtonList(l),
+        () => {},
+      );
+    look();
+    const t = setInterval(look, 5000);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
+  }, [client, buttonsChanged]);
+  const buttonHost = useMemo(() => (client ? { client, root: project?.root ?? "", changed: () => setButtonsChanged((n) => n + 1) } : null), [client, project?.root]);
+  // Troubleshooting (spec 5.14): what a report's fixes need from the app.
+  const troubleHost: TroubleHostValue = {
+    client,
+    session,
+    go: (to, args) => {
+      if (to === "settings") openTab({ kind: "settings" });
+      else if (to === "verify") openVerify(args?.id);
+      else if (to === "problems") (setPanel(true), setPanelTab("problems"));
+      else if (to === "hands") (setActivity("project"), setSidebar(true));
+      else if (to === "models") setModelAsk((m) => ({ n: m.n + 1, query: args?.query ?? "" }));
+    },
+    ask: async (text) => {
+      if (!client) throw new Error("還沒有打開專案");
+      await client.request(text);
+      setActivity("work");
+      setSidebar(true);
+      loadFlow().catch(() => {});
+    },
+    press: (id) => openVerify(id, { start: true }),
+  };
+  const runningButtons = buttonList?.items.filter((i) => isRunning(i.run)).length ?? 0;
+
   const commands: Command[] = [
     ...agentCommands,
-    { id: "analyze", category: "專案", label: "分析拆解（AI 把還沒對照的程式寫成文句並對上 hashid，會先問你花費）", run: analyze },
+    { id: "analyze", category: "專案", label: "逆向標記（先由程式找出文句和程式的對應，不花 token；剩下的要不要讓 AI 讀，會先問你）", run: analyze },
+    { id: "force-init", category: "專案", label: "全部算成一個 hashid（文檔每一行都連到現有的程式，會先問你）", run: forceInit },
     { id: "graph", category: "檢視", label: "開啟積木圖", run: () => openTab({ kind: "graph" }) },
-    { id: "tig-log", category: "檢視", label: "開啟 tig 紀錄（文句對照的 commit）", run: () => openTab({ kind: "commit", id: "" }) },
+    { id: "tig-log", category: "檢視", label: "開啟 tig 紀錄（文句對照的 commit）", keywords: "hashid 歷史 log", run: () => openTab({ kind: "commit", id: "" }) },
+    { id: "intents", category: "檢視", label: "開啟意圖清單（包括已淘汰的）", keywords: "intent 歷史 所有意圖", run: () => openTab({ kind: "intent", id: "" }) },
+    ...(buttonList?.items ?? [])
+      .filter((b) => b.kept)
+      .map((b) => ({ id: `button:${b.id}`, category: "按鍵", label: b.title, keywords: `服務 啟動 ${b.command ?? ""} ${b.open ?? ""}`, run: () => openVerify(b.id) })),
+    { id: "docgraph", category: "檢視", label: "開啟文檔關係圖（文檔之間的連結和推算出的關係）", keywords: "關聯 連結 graph 地圖", run: () => go({ kind: "docgraph" }) },
+    { id: "back", category: "檢視", label: "上一處", keys: "Alt+←", keywords: "返回 back", run: stepBack },
+    { id: "forward", category: "檢視", label: "下一處", keys: "Alt+→", keywords: "前進 forward", run: stepForward },
+    { id: "find", category: "檢視", label: "全域搜尋（功能、積木、文句、意圖、commit、檔案、全文）", keys: "Ctrl+Shift+F", keywords: "找 search", run: openSearch },
+    { id: "reset-labels", category: "檢視", label: "重設積木標籤位置", keywords: "標籤 拖曳 還原", run: () => window.dispatchEvent(new Event(RESET_LABELS)) },
     {
       id: "tig-root",
       category: "專案",
       label: "改主文檔路徑（tig 標記寫在這份文檔）",
       run: () =>
         ask("主文檔路徑（專案裡的 Markdown 檔）", ".tealprint/tealprint.md", (root) => {
-          client?.tigSetRoot(root).then(() => setVersion((v) => v + 1)).catch((e) => setError(String(e)));
+          client?.tigSetRoot(root).then(() => touch("tig", "docs", "files")).catch((e) => setError(errorWords(e)));
         }),
     },
     { id: "search", category: "檢視", label: "全文檢索（積木、名詞、記憶、文件、程式碼）", run: () => setPalette({ mode: { kind: "quick", prefix: "%" } }) },
     { id: "mode", category: "檢視", label: mode === "3d" ? "切換成平面積木圖" : "切換成立體積木圖", run: () => setMode(mode === "3d" ? "2d" : "3d") },
     { id: "sidebar", category: "檢視", label: "顯示或隱藏側邊欄", keys: "Ctrl+B", run: () => setSidebar((v) => !v) },
     { id: "panel", category: "檢視", label: "顯示或隱藏面板", keys: "Ctrl+J", run: () => setPanel((v) => !v) },
-    { id: "problems", category: "檢視", label: "顯示問題（文句與 tig 的對照）", run: () => (setPanel(true), setPanelTab("problems")) },
-    { id: "output", category: "檢視", label: "顯示輸出（事件）", run: () => (setPanel(true), setPanelTab("output")) },
+    { id: "problems", category: "檢視", label: "顯示問題（文句與 tig 的對照）", keywords: "tig 檢視 檢查 check 沒跟上 爭議 候選", run: () => (setPanel(true), setPanelTab("problems")) },
+    { id: "output", category: "檢視", label: "顯示輸出（事件）", keywords: "互動紀錄 紀錄 log", run: () => (setPanel(true), setPanelTab("output")) },
     { id: "usage", category: "檢視", label: "顯示用量與花費", run: () => (setPanel(true), setPanelTab("usage")) },
     { id: "docs", category: "檢視", label: "顯示文檔", run: () => (setActivity("docs"), setSidebar(true)) },
     { id: "explorer", category: "檢視", label: "顯示積木", run: () => (setActivity("blocks"), setSidebar(true)) },
     { id: "files", category: "檢視", label: "顯示檔案（看實際的程式碼，標記一段提出施工）", run: () => (setActivity("files"), setSidebar(true)) },
     { id: "work", category: "檢視", label: "顯示施工", run: () => (setActivity("work"), setSidebar(true)) },
-    { id: "verify", category: "施工", label: "開啟驗證（一鍵執行施工完成的驗證）", run: () => openVerify() },
+    { id: "verify", category: "檢視", label: "開啟驗證：看專案的成果、啟動服務（由 TealPrint 執行與管理，不經過 AI）", keywords: "驗證 成果 結果 服務 按鍵 啟動服務 啟動 停止 重新啟動 port 埠 localhost 指令 執行 supervisor server dev 測試 檢視", run: () => openVerify() },
     { id: "memory", category: "檢視", label: "顯示工程記憶", run: showMemory },
+    { id: "trouble-ai", category: "排錯", label: "排錯：呼叫 AI（裝了沒、登入了沒、連不連得到；不送東西給 AI，不花錢）", keywords: "claude codex gemini 登入 login api key 失敗 錯誤 debug 呼叫 連不上", run: () => (openTab({ kind: "settings" }), setTroubleAt((t) => ({ ...t, ai: t.ai + 1 }))) },
+    { id: "trouble-tig", category: "排錯", label: "排錯：tig（啟用、鎖、斷掉或過期的標記）", keywords: "tig lock 鎖 標記 debug 錯誤", run: () => (setPanel(true), setPanelTab("problems"), setTroubleAt((t) => ({ ...t, tig: t.tig + 1 }))) },
+    { id: "trouble-buttons", category: "排錯", label: "排錯：按鍵與驗證（每個按鍵旁都有「排錯」）", keywords: "localhost 8080 埠 port 打不開 失敗 服務 啟動 debug 錯誤", run: () => openVerify() },
     { id: "welcome", category: "說明", label: "歡迎與快捷鍵", run: () => openTab({ kind: "welcome" }) },
     {
       id: "doc",
@@ -728,13 +989,13 @@ export default function App() {
       id: "constraint",
       category: "記憶",
       label: "記下一個限制…",
-      run: () => ask("工程限制：之後每次提案與施工都會遵守", "例如：核心資料不能依賴網路", (t) => client?.addMemory("Constraint", t, []).then(() => setVersion((v) => v + 1))),
+      run: () => ask("工程限制：之後每次提案與施工都會遵守", "例如：核心資料不能依賴網路", (t) => client?.addMemory("Constraint", t, []).then(() => touch("memory", "blocks"))),
     },
     {
       id: "future",
       category: "記憶",
       label: "記下一個未來方向…",
-      run: () => ask("未來方向：做架構決策時會提醒", "例如：未來要支援多人連線", (t) => client?.addMemory("FutureDirection", t, []).then(() => setVersion((v) => v + 1))),
+      run: () => ask("未來方向：做架構決策時會提醒", "例如：未來要支援多人連線", (t) => client?.addMemory("FutureDirection", t, []).then(() => touch("memory", "blocks"))),
     },
   ];
 
@@ -793,6 +1054,15 @@ export default function App() {
       if ((ctrl && e.shiftKey && e.key.toLowerCase() === "p") || e.key === "F1") {
         e.preventDefault();
         setPalette({ mode: { kind: "quick", prefix: ">" } });
+      } else if (ctrl && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        openSearch();
+      } else if (e.altKey && !ctrl && e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepBack();
+      } else if (e.altKey && !ctrl && e.key === "ArrowRight") {
+        e.preventDefault();
+        stepForward();
       } else if (ctrl && !e.shiftKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         setPalette({ mode: { kind: "quick", prefix: "" } });
@@ -887,6 +1157,10 @@ export default function App() {
         return { icon: <IconFile size={14} />, title: t.id.split("/").pop() || t.id };
       case "commit":
         return { icon: <IconList size={14} />, title: t.id ? `commit ${t.id}` : "tig 紀錄" };
+      case "intent":
+        return { icon: <IconList size={14} />, title: t.id ? `意圖 ${t.id}` : "意圖" };
+      case "docgraph":
+        return { icon: <IconLayers size={14} />, title: "文檔關係圖" };
       case "verify":
         return { icon: <IconVerify size={14} />, title: "驗證" };
       case "root":
@@ -965,6 +1239,19 @@ export default function App() {
   })();
   const sceneKept = hasBlocks && graphGroup >= 0;
   const sceneShown = sceneKept && mode === "3d" && G.activeTab(layout.groups[graphGroup])?.kind === "graph";
+  // Lit on the graph: what the pointer is on elsewhere, a construction, and what the pages shown are about.
+  const pageBlocks = useMemo(() => [...new Set([...ambient.values()].flat())], [ambient]);
+  const litOnGraph = new Set([...highlight, ...workBlocks, ...pageBlocks].flatMap((id) => [id, areaOf(id)]));
+  // Lit in the documents: all that, and what the pointer is on in the graph.
+  const litKey = [...highlight, ...pageBlocks, sceneHover ?? ""].join(",");
+  const litAnywhere = useMemo(() => new Set([...highlight, ...pageBlocks, ...(sceneHover ? [sceneHover] : [])]), [litKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const finding = useFinding({ q: panelQuery ?? "", client, view, commands, blocks: blockItems, go, openHit: (h) => openHitRef.current(h), enabled: panelQuery !== null });
+  const chooseFound = (i: number) => {
+    const it = finding.items[i];
+    if (!it) return;
+    setPanelQuery(null);
+    it.run();
+  };
 
   const editor = (tab: Tab | null) => {
     if (!tab)
@@ -1006,10 +1293,14 @@ export default function App() {
       }
       case "commit":
         return client ? (
-          <CommitPage key={tab.id} client={client} commit={tab.id} version={version} onOpen={openCommit} onOpenBlock={openBlock} onOpenFile={(path) => openTab({ kind: "file", id: path })} />
+          <CommitPage key={tab.id} client={client} commit={tab.id} version={changed("tig", "files")} onOpen={openCommit} onOpenBlock={openBlock} onOpenFile={(path) => openTab({ kind: "file", id: path })} />
         ) : null;
       case "file":
-        return client ? <FileView key={tab.id} client={client} path={tab.id} names={names} version={version} onOpenBlock={openBlock} onSent={toWork} /> : null;
+        return client ? <FileView key={tab.id} client={client} path={tab.id} names={names} version={changed("files", "tig", "blocks")} onOpenBlock={openBlock} onSent={toWork} focus={fileFocus?.path === tab.id ? fileFocus : null} /> : null;
+      case "intent":
+        return client ? <IntentPage key={tab.id} client={client} intent={tab.id} version={changed("tig", "docs")} /> : null;
+      case "docgraph":
+        return client ? <DocGraph client={client} version={changed("tig", "docs")} project={projectId} /> : null;
       case "root":
         return (
           <RootView projectName={project?.name ?? ""} skeleton={skeleton} building={building} onOpen={openBlock} onAnalyze={analyze} onGraph={() => openTab({ kind: "graph" })} />
@@ -1020,10 +1311,13 @@ export default function App() {
             <VerifyPage
               client={client}
               root={project?.root ?? ""}
-              version={version}
+              version={changed("buttons", "flow", "hands", "docs")}
               focus={verifyFocus}
+              names={names}
+              onGo={go}
               onOpenRelated={openRelated}
               onOpenChat={(id) => openTab({ kind: "vchat", id })}
+              onAnswer={(id) => openTab({ kind: "answer", id })}
               onRequested={toWork}
             />
           </div>
@@ -1037,7 +1331,7 @@ export default function App() {
             about="verifications"
             client={client}
             flow={flow}
-            version={version}
+            version={changed("chat", "blocks")}
             onOpenSession={(id) => openTab({ kind: "session", id })}
             onOpenWork={toWork}
           />
@@ -1057,7 +1351,7 @@ export default function App() {
           <div className="editor-page">
             <StartGuide
               client={client}
-              version={version}
+              version={changed("docs", "setup", "blocks", "flow")}
               onOpenDoc={(id) => openTab({ kind: "doc", id })}
               onAnalyze={analyze}
               onRequest={async (t) => {
@@ -1082,7 +1376,7 @@ export default function App() {
         return session ? (
           <div className="editor-page">
             <Suspense fallback={<div className="editor-message">載入設定…</div>}>
-              <SettingsPanel session={session} />
+              <SettingsPanel session={session} troubleAt={troubleAt.ai} />
             </Suspense>
           </div>
         ) : null;
@@ -1091,6 +1385,7 @@ export default function App() {
           <div className="be-host" key={tab.id}>
             <BlockEditor
               id={tab.id}
+              onOpenVerify={() => go({ kind: "verify", block: tab.id })}
               client={client}
               skeleton={skeleton}
               onRequest={sendRequest}
@@ -1105,6 +1400,7 @@ export default function App() {
               onFocus={(kind) => touchFocus(tab.id, kind)}
               onLook={() => lookInside(tab.id)}
               onOpenCommit={openCommit}
+              filter={blockFilter?.id === tab.id ? blockFilter : null}
               onOpenWork={() => {
                 setActivity("work");
                 setSidebar(true);
@@ -1122,7 +1418,7 @@ export default function App() {
             name={n?.name ?? tab.id}
             client={client}
             flow={flow}
-            version={version}
+            version={changed("chat", "blocks")}
             onOpenSession={(id) => openTab({ kind: "session", id })}
             onOpenWork={() => {
               setActivity("work");
@@ -1138,7 +1434,7 @@ export default function App() {
             <DocEditor
               id={tab.id}
               client={client}
-              version={version}
+              version={changed("docs", "tig", "blocks")}
               onSelectBlock={openBlock}
               onOpenFile={(path) => openTab({ kind: "file", id: path })}
               onHighlight={setHighlight}
@@ -1194,7 +1490,7 @@ export default function App() {
                   cs={cs}
                   flow={flow}
                   names={names}
-                  version={version}
+                  version={changed("flow", "chat", "hands")}
                   onClose={() => closeTab(tabKey(tab))}
                   onOpenBlock={openBlock}
                   onOpenRelated={() => openRelated(cs.id)}
@@ -1216,7 +1512,7 @@ export default function App() {
             cs={cs}
             flow={flow}
             names={names}
-            version={version}
+            version={changed("flow", "chat", "hands")}
             onClose={() => closeTab(tabKey(tab))}
             onOpenBlock={openBlock}
             onOpenRelated={() => openRelated(cs.id)}
@@ -1248,7 +1544,7 @@ export default function App() {
                   {nodes.map((n) => (
                     <button
                       key={n.id}
-                      className={`block confirmed ${n.status ?? ""} ${building.has(n.id) ? "building" : ""} ${highlight.map(areaOf).includes(n.id) ? "lit" : ""}`}
+                      className={`block confirmed ${n.status ?? ""} ${building.has(n.id) ? "building" : ""} ${litOnGraph.has(n.id) ? "lit" : ""}`}
                       style={degrees.has(n.id) ? { borderColor: DEGREE_CSS[degrees.get(n.id)!] } : undefined}
                       title={degrees.has(n.id) ? `修改程度：${DEGREE_TEXT[degrees.get(n.id)!]}` : undefined}
                       onClick={() => openBlock(n.id)}
@@ -1258,6 +1554,7 @@ export default function App() {
                       <span className="block-meta">
                         {n.status ? STATUS_TEXT[n.status] : ""}
                       </span>
+                      <BlockBadge standing={view.standings.get(n.id)} onLight={(filter) => go({ kind: "block", id: n.id, filter })} />
                       {lookButton(n.id)}
                     </button>
                   ))}
@@ -1288,7 +1585,7 @@ export default function App() {
           <DocsPanel
             client={client}
             projectName={project?.name ?? ""}
-            version={version}
+            version={changed("docs", "tig")}
             active={shownTabs.find((t) => t?.kind === "doc")?.id ?? null}
             onOpen={(id) => openTab({ kind: "doc", id })}
           />
@@ -1313,7 +1610,7 @@ export default function App() {
             client={client}
             projectName={project?.name ?? ""}
             names={names}
-            version={version}
+            version={changed("files", "tig", "blocks")}
             activePath={shownFile}
             onOpen={(path) => openTab({ kind: "file", id: path })}
             onHighlight={setHighlight}
@@ -1361,8 +1658,8 @@ export default function App() {
                 }}
                 onProjectMenu={() => setPalette({ mode: { kind: "quick", prefix: "" }, items: projectMenu })}
                 onOpenStart={() => openTab({ kind: "start" })}
-                version={version}
-                memory={<MemoryPanel client={client} skeleton={skeleton} selected={selected} version={version} />}
+                version={changed("docs", "setup")}
+                memory={<MemoryPanel client={client} skeleton={skeleton} selected={selected} version={changed("memory", "blocks")} />}
               />
             </div>
           </div>
@@ -1379,17 +1676,24 @@ export default function App() {
   ];
 
   return (
+    <TigViewProvider value={view}>
+    <GoProvider value={go}>
+    <ButtonHost.Provider value={buttonHost}>
+    <TroubleHost.Provider value={troubleHost}>
+    <SetLitProvider value={setHighlight}>
+    <LitProvider value={litAnywhere}>
+    <AmbientProvider value={setPageBlocks}>
     <DocRefProvider
       client={client}
-      version={version}
+      version={changed("docs")}
       onOpen={(hit) => {
         openTab({ kind: "doc", id: hit.doc });
         setDocFocus((f) => ({ doc: hit.doc, quote: hit.quote, n: (f?.n ?? 0) + 1 }));
       }}
     >
     <BlockRefProvider nodes={skeleton?.nodes ?? NO_NODES} onOpen={openMentioned}>
-    <TigRefProvider onOpen={openCommit}>
-    <AgentProvider client={client} version={version} onRan={() => setVersion((v) => v + 1)} onReady={setAgent}>
+    <PeekProvider>
+    <AgentProvider client={client} version={changed("setup")} onRan={() => touch()} onReady={setAgent}>
     <div className={`workbench ${buildingCS ? "busy" : ""}`}>
       <div className="titlebar">
         <span className="title-mark" title="TealPrint">
@@ -1397,7 +1701,15 @@ export default function App() {
         </span>
         {client && <AskLevel client={client} version={flow} onOpenSettings={() => showMemory()} />}
         <ActionMenu groups={menuGroups} pulse={menuPulse} />
-        <button className="command-center" onClick={() => setPalette({ mode: { kind: "quick", prefix: "" } })} title="搜尋積木（Ctrl+P），輸入 > 執行指令（Ctrl+Shift+P）">
+        <span className="title-nav">
+          <button disabled={nav.past.length === 0} onClick={stepBack} title="上一處（Alt+←）" aria-label="上一處">
+            <IconBack size={15} />
+          </button>
+          <button disabled={nav.future.length === 0} onClick={stepForward} title="下一處（Alt+→）" aria-label="下一處">
+            <IconForward size={15} />
+          </button>
+        </span>
+        <button className="command-center" onClick={() => setPalette({ mode: { kind: "quick", prefix: "" } })} title="搜尋積木、hashid、意圖（Ctrl+P），輸入 > 執行指令（Ctrl+Shift+P）">
           <IconSearch size={14} />
           <span>{project ? `TealPrint — ${project.name}` : "TealPrint"}</span>
         </button>
@@ -1584,7 +1896,7 @@ export default function App() {
                               skeleton={skeleton}
                               selected={selected}
                               building={building}
-                              highlight={new Set([...highlight, ...workBlocks].map(areaOf))}
+                              highlight={litOnGraph}
                               look={workBlocks}
                               paused={!sceneShown}
                               onSelect={(id) => id && openBlock(id)}
@@ -1593,6 +1905,11 @@ export default function App() {
                               onOpen={openInScene}
                               focus={focus}
                               degrees={degrees}
+                              tig={view.standings}
+                              onLight={(id, filter) => go({ kind: "block", id, filter })}
+                              onVerify={(id) => go({ kind: "verify", block: id })}
+                              onHover={setSceneHover}
+                              labelsKey={projectId ? `labels.${projectId}` : null}
                             />
                           </Suspense>
                           {openPath.length > 0 && scenePath()}
@@ -1629,15 +1946,22 @@ export default function App() {
                       {count > 0 && <span className="panel-count">{count}</span>}
                     </button>
                   ))}
+                  <PanelSearchBox value={panelQuery} onChange={setPanelQuery} finding={finding} onChoose={chooseFound} />
                   <span className="panel-spacer" />
                   <button className="panel-close" onClick={() => setPanel(false)} title="關閉面板（Ctrl+J）">
                     <IconClose size={14} />
                   </button>
                 </div>
                 <div className="panel-body">
-                  {panelTab === "problems" && <ProblemsPanel tig={tigReport} onOpenFile={(path) => openTab({ kind: "file", id: path })} />}
-                  {panelTab === "output" && <OutputPanel events={streamLog} />}
-                  {panelTab === "usage" && <UsagePanel client={client} version={version} />}
+                  {panelQuery?.trim() ? (
+                    <PanelSearchResults finding={finding} onChoose={chooseFound} />
+                  ) : (
+                    <>
+                      {panelTab === "problems" && <ProblemsPanel troubleAt={troubleAt.tig} onTigLog={() => openTab({ kind: "commit", id: "" })} onIntents={() => openTab({ kind: "intent", id: "" })} onDocGraph={() => go({ kind: "docgraph" })} />}
+                      {panelTab === "output" && <OutputPanel events={streamLog} />}
+                      {panelTab === "usage" && <UsagePanel client={client} version={changed("usage")} />}
+                    </>
+                  )}
                 </div>
               </div>
             </>
@@ -1649,6 +1973,9 @@ export default function App() {
         <button className="status-remote" onClick={() => setPalette({ mode: { kind: "quick", prefix: ">" } })} title="命令選單（Ctrl+Shift+P）">
           <IconCube size={13} /> TealPrint
         </button>
+        <button onClick={openSearch} title="全域搜尋：功能、積木、文句、意圖、commit、檔案、全文（Ctrl+Shift+F）">
+          <IconSearch size={13} /> 搜尋
+        </button>
         <button onClick={() => setPalette({ mode: { kind: "quick", prefix: "" }, items: projectItems })} title={project?.root ?? "切換專案"}>
           <IconProject size={13} /> {project?.name ?? "沒有專案"}
           {project?.selfHost ? "（自我託管）" : ""}
@@ -1659,6 +1986,11 @@ export default function App() {
         <button onClick={() => (setPanel(true), setPanelTab("problems"))} title="文句與 tig 的對照">
           <IconWarning size={13} /> {problemCount}
         </button>
+        {runningButtons > 0 && (
+          <button onClick={() => openVerify()} title="TealPrint 正在執行的服務與指令，都在驗證頁">
+            <IconPlay size={13} /> 執行中 {runningButtons}
+          </button>
+        )}
         {waiting > 0 && (
           <button className="status-attention" onClick={() => (setActivity("work"), setSidebar(true))} title="等你處理的提案與問題">
             <IconBell size={13} /> {waiting} 等你處理
@@ -1679,7 +2011,7 @@ export default function App() {
         {client && <PermissionModeButton client={client} mode={permMode} level={LEVEL_TEXT[handLevel] ?? handLevel} onChanged={setPermMode} onRules={() => (setActivity("project"), setSidebar(true))} />}
         <RemoteButton />
         {session ? (
-          <ModelMenu session={session} version={version} onSettings={() => openTab({ kind: "settings" })} onChanged={() => setVersion((v) => v + 1)} />
+          <ModelMenu session={session} version={changed("setup", "usage")} onSettings={() => openTab({ kind: "settings" })} onChanged={() => touch("setup", "usage")} openWith={modelAsk} />
         ) : (
           <button onClick={() => openTab({ kind: "settings" })} title="施工用的模型">
             模型
@@ -1696,12 +2028,20 @@ export default function App() {
       </footer>
 
       {client && <PermissionPrompt client={client} flow={flow} onMode={setPermMode} />}
-      {palette && <CommandPalette mode={palette.mode} commands={commands} items={palette.items ?? blockItems} search={palette.items ? undefined : searchItems} onClose={() => setPalette(null)} />}
+      {palette && <CommandPalette mode={palette.mode} commands={commands} items={palette.items ?? quickItems} search={palette.items ? undefined : searchItems} onClose={() => setPalette(null)} />}
+      <Notices />
     </div>
     </AgentProvider>
-    </TigRefProvider>
+    </PeekProvider>
     </BlockRefProvider>
     </DocRefProvider>
+    </AmbientProvider>
+    </LitProvider>
+    </SetLitProvider>
+    </TroubleHost.Provider>
+    </ButtonHost.Provider>
+    </GoProvider>
+    </TigViewProvider>
   );
 }
 

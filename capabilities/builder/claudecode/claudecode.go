@@ -32,6 +32,7 @@ import (
 	"tealprint/internal/events"
 	"tealprint/internal/llm"
 	"tealprint/internal/mcpsrc"
+	"tealprint/internal/verify"
 )
 
 // Builder runs Claude Code.
@@ -43,6 +44,9 @@ type Builder struct {
 	// HookCommand runs the hook client (TealPrint's core: "<core> builder-hook");
 	// empty means this executable with "builder-hook".
 	HookCommand []string
+	// Model is the model chosen for construction, given as --model; nil or ""
+	// leaves Claude Code its own default. A model chosen in the session comes first.
+	Model func() string
 }
 
 // Name implements build.Builder.
@@ -108,7 +112,23 @@ const rules = `
 - 結束前用 mcp__` + HandsServer + `__bind_intent 回報。
 - 使用者在施工中說的話會在工具結果後面出現，請照做。
 - 說明或提問時提到工作文檔裡的內容，用「」照原文引用那幾個字或那一節的標題，使用者可以點過去看文檔那裡。
+- 要一直跑的服務不要用 Bash 啟動。
+- ` + verify.ButtonRules + `
 `
+
+// modelFor is the model this construction starts with: the session's, else the
+// one chosen for construction, else "" (Claude Code's own default).
+func (b *Builder) modelFor(job build.Job) string {
+	if job.Tuning != nil {
+		if _, m := job.Tuning(); m != "" {
+			return m
+		}
+	}
+	if b.Model != nil {
+		return b.Model()
+	}
+	return ""
+}
 
 // Build implements build.Builder.
 func (b *Builder) Build(ctx context.Context, job build.Job, onAction func(build.Action)) (build.Outcome, error) {
@@ -160,7 +180,11 @@ func (b *Builder) Build(ctx context.Context, job build.Job, onAction func(build.
 	}
 	defer os.Remove(mcpPath)
 
-	cmd := exec.CommandContext(ctx, bin, append(append([]string{}, b.Prefix...), Args(settingsPath, mcpPath)...)...)
+	args := Args(settingsPath, mcpPath)
+	if model := b.modelFor(job); model != "" {
+		args = append(args, "--model", model) // the model chosen for construction
+	}
+	cmd := exec.CommandContext(ctx, bin, append(append([]string{}, b.Prefix...), args...)...)
 	cmd.Dir = job.Root
 	cmd.Stdin = strings.NewReader(job.Prompt + rules)
 	if len(job.Env) > 0 {

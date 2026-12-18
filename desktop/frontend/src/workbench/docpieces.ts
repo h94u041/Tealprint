@@ -99,12 +99,45 @@ export function segments(text: string, intents: { short: string; from: number; t
 }
 
 const STATES: Record<string, string> = { proposed: "推測", confirmed: "已確認", revised: "已修改", superseded: "已取代", deprecated: "已淘汰", rejected: "已否決" };
-const VIA: Record<string, string> = { direct: "直接", smooth: "暢通模式", analysis: "分析拆解", builder: "施工者", planner: "規劃", migrated: "舊標記轉來" };
+const VIA: Record<string, string> = { direct: "直接", smooth: "暢通模式", analysis: "逆向標記", reverse: "逆向標記", builder: "施工者", planner: "規劃", agent: "其他 agent", init: "全部算成一個", migrated: "舊標記轉來" };
+const WHO: Record<string, string> = { human: "你", ai: "AI", tool: "程式" };
+/** How each kind of clue reads, for what the program found. */
+const CLUES: Record<string, string> = { link: "連結", path: "路徑", word: "寫出的路徑", symbol: "程式名稱", heading: "標題和資料夾同名" };
+
+/** A line counts as matched when it is in the design, some code is agreed to go with it, and that code is accepted. */
+export function isMatched(s: { inferred?: boolean; intents?: { links?: { state: string; acceptance: string }[] }[] }): boolean {
+  return !s.inferred && !!s.intents?.some((i) => i.links?.some((l) => l.state === "confirmed" && l.acceptance === "accepted"));
+}
+
+/** How many correspondences on a line are waiting for you. */
+export function pendingLinks(s: { intents?: { links?: { state: string }[] }[] }): number {
+  return (s.intents ?? []).reduce((n, i) => n + (i.links ?? []).filter((l) => l.state === "proposed").length, 0);
+}
+
+/** Who said a correspondence, and why, in words. */
+export function linkWords(l: { state: string; by?: string; via?: string }): string {
+  const state = l.state === "confirmed" ? "已確認" : "等你確認";
+  const who = l.by ? WHO[l.by] ?? l.by : "";
+  const via = l.via ? VIA[l.via] ?? l.via : "";
+  return [state, [who, via].filter(Boolean).join("・")].filter(Boolean).join("　");
+}
+
+/** The reason on a correspondence: the program's clues in words; the AI's as it said them. */
+export function reasonWords(reason: string): string {
+  return reason
+    .split("; ")
+    .map((part) => {
+      const at = part.indexOf(": ");
+      const kind = at > 0 ? CLUES[part.slice(0, at)] : undefined;
+      return kind ? `${kind}：${part.slice(at + 2)}` : part;
+    })
+    .join("；");
+}
 
 /** What state an intent is in, and who said so, in words. */
 export function intentWords(i: { state: string; review?: boolean; by?: string; via?: string }): string {
   const state = i.review ? "改過，等你確認" : (STATES[i.state] ?? i.state);
-  const who = i.by === "human" ? "你" : i.by === "ai" ? "AI" : "";
+  const who = i.by ? WHO[i.by] ?? i.by : "";
   const via = i.via ? VIA[i.via] ?? i.via : "";
   return [state, [who, via].filter(Boolean).join("・")].filter(Boolean).join("　");
 }
@@ -119,4 +152,13 @@ export function whyWords(why?: string): string {
 }
 
 /** A sentence's key in the viewer: documents can say the same words twice. */
+/** A time from tig, the way the commits show theirs: local, to the minute. */
+export function stamp(at?: string): string {
+  if (!at) return "";
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return at;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 export const sentenceKey = (s: TigSentence) => `${s.path}#${s.line}#${s.text}`;

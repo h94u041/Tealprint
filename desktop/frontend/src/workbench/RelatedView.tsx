@@ -1,7 +1,10 @@
 import { lazy, Suspense, useMemo } from "react";
 import type { FlowNode, Skeleton } from "../api/client";
 import { ownBlocks, related } from "./related";
+import BlockBadge from "./BlockBadge";
 import { IconBlocks, IconLayers, StatusDot } from "./Icons";
+import type { TigFilter } from "./place";
+import { useGo, useTigView } from "./tigview";
 
 const BlockScene = lazy(() => import("../view3d/BlockScene"));
 
@@ -19,6 +22,9 @@ export default function RelatedView(props: {
   onBack: () => void;
 }) {
   const { cs } = props;
+  const view = useTigView();
+  const go = useGo();
+  const onLight = (id: string, filter: TigFilter) => go?.({ kind: "block", id, filter });
   const r = useMemo(() => related(props.skeleton, ownBlocks(cs.attrs)), [props.skeleton, cs]);
   const goal: string = cs.attrs.goal ?? cs.attrs.name ?? "施工";
   const own = r.skeleton.nodes.filter((n) => r.own.has(n.id));
@@ -36,6 +42,7 @@ export default function RelatedView(props: {
         <StatusDot status={n.status} />
         {n.name ?? n.id.slice(0, 8)}
       </button>
+      <BlockBadge standing={view.standings.get(n.id)} compact onLight={(f) => onLight(n.id, f)} />
       {r.area.get(n.id) && <span className="hint">在「{r.area.get(n.id)}」裡</span>}
     </li>
   );
@@ -68,6 +75,8 @@ export default function RelatedView(props: {
                 onSelect={(id) => id && open(id)}
                 focus={[...r.own]}
                 degrees={props.degrees}
+                tig={view.standings}
+                onLight={onLight}
               />
             </Suspense>
           </section>
@@ -85,6 +94,7 @@ export default function RelatedView(props: {
                     >
                       <span className="block-name">{n.name ?? n.id.slice(0, 8)}</span>
                       <span className="block-meta">{r.own.has(n.id) ? "這次" : "相連"}</span>
+                      <BlockBadge standing={view.standings.get(n.id)} onLight={(f) => onLight(n.id, f)} />
                     </button>
                   ))}
                 </div>

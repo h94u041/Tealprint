@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/h94u041/tig"
+	"tealprint/internal/docs"
 	"tealprint/internal/store"
 )
 
@@ -39,7 +41,13 @@ type Snapshot struct {
 
 // ProjectFiles lists the project's files (tig.Files).
 func ProjectFiles(ctx context.Context, root string, skip []string) ([]string, error) {
-	return tig.Files(ctx, root, skip)
+	return tig.Files(ctx, root, withoutFootprints(skip))
+}
+
+// withoutFootprints leaves TealPrint's records out of what counts as the project:
+// writing one is not a change anyone has to look at.
+func withoutFootprints(skip []string) []string {
+	return append(slices.Clone(skip), docs.FootprintDir)
 }
 
 func isGitRepo(ctx context.Context, root string) bool {

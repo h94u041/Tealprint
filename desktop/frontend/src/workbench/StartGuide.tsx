@@ -6,6 +6,8 @@ import { Shut } from "./Shut";
 import { MENU_ANCHOR } from "./ActionMenu";
 import { flyInto } from "./fly";
 import { composing } from "./ime";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // The steps before construction (spec 3.5), on the main screen: what is done,
 // and the next thing to press, lit up with one line saying why (spec 24).
@@ -109,7 +111,7 @@ export default function StartGuide(props: {
         setDoc(project);
         setQuestions(project ? f.questions.filter((q) => q.attrs.document === project.id && q.attrs.kind === "doc" && q.attrs.status === "open") : []);
       })
-      .catch((e) => alive && setError(String(e)));
+      .catch((e) => alive && setError(errorWords(e)));
     return () => {
       alive = false;
     };
@@ -130,7 +132,7 @@ export default function StartGuide(props: {
       const next = await fn();
       if (next) setSetup(next);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -138,11 +140,12 @@ export default function StartGuide(props: {
 
   if (!setup) return <div className="editor-message">{error ?? "檢查專案資料夾…"}</div>;
   const { project, readiness: r, tests } = setup;
-  const analyzed = (tig?.commits ?? 0) > (tig?.baseline ? 1 : 0);
+  const analyzed = (tig?.commits ?? 0) - (tig?.unconfirmed ?? 0) > (tig?.baseline ? 1 : 0);
   // An empty folder has nothing to draw yet: the first proposal draws its blocks.
   const docID = doc?.id ?? asked;
   const writing = doc?.status === "writing" || sent;
-  const asking = !writing && ((!doc && !!asked) || (doc?.status === "asking" && questions.length === 0));
+  // Asked for, before the list shows it: no document yet, or only the title TealPrint wrote.
+  const asking = !writing && ((!!asked && (!doc || doc.status === "new")) || (doc?.status === "asking" && questions.length === 0));
   const answering = !writing && doc?.status === "asking" && questions.length > 0;
   const docDone = !!doc && doc.version > 0 && !writing && !asking && !answering;
   const askDoc = () =>
@@ -157,12 +160,13 @@ export default function StartGuide(props: {
         setBrief("");
       }
     });
-  const notStarted = (!doc && !asked) || (doc?.status === "failed" && !asking);
+  // Not asked yet: no document, only the title TealPrint wrote (new), or asking failed.
+  const notStarted = !asking && ((!doc && !asked) || doc?.status === "failed" || doc?.status === "new");
+  const failed = doc?.status === "failed" && !asking;
 
-  const docLine =
-    doc?.status === "failed" && !asking
-      ? `沒有寫成：${doc.error ?? ""}`
-      : writing
+  const docLine = failed
+    ? "沒有寫成：原因和修法在下面，處理好再按「開始問答」"
+    : writing
         ? "TealPrint 正在依你的回答寫工作文檔…"
         : asking
           ? "TealPrint 正在讀專案、準備問題…"
@@ -202,15 +206,14 @@ export default function StartGuide(props: {
       name: "工作文檔",
       state: docDone ? "done" : "todo",
       line: docLine,
-      next:
-        (!doc && !asked) || (doc?.status === "failed" && !asking)
-          ? "按「開始問答」：TealPrint 先問你幾個關於這個專案的問題"
+      next: notStarted
+        ? "按「開始問答」：TealPrint 先問你幾個關於這個專案的問題"
           : answering
             ? "一題一題回答：選一個選項或自己輸入，最後一頁一起送出"
             : undefined,
       actions: (
         <>
-          {((!doc && !asked) || (doc?.status === "failed" && !asking)) && (
+          {notStarted && (
             <button className="primary" disabled={busy} onClick={askDoc}>
               開始問答
             </button>
@@ -226,21 +229,24 @@ export default function StartGuide(props: {
         </>
       ),
       below: notStarted ? (
-        <div className="start-intent">
-          <textarea
-            value={brief}
-            rows={3}
-            placeholder="先說說你想做什麼（可以不填，也可以換行寫長一點）：要做出什麼、給誰用、做到什麼程度算完成…"
-            onChange={(e) => setBrief(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !composing(e) && !busy) {
-                e.preventDefault();
-                askDoc();
-              }
-            }}
-          />
-          <span className="start-intent-keys">Enter 換行 · Ctrl+Enter 開始問答 · 按住 F9 說話輸入</span>
-        </div>
+        <>
+          {failed && <ErrorLine text={errorWords(doc!.error ?? "")} />}
+          <div className="start-intent">
+            <textarea
+              value={brief}
+              rows={3}
+              placeholder="先說說你想做什麼（可以不填，也可以換行寫長一點）：要做出什麼、給誰用、做到什麼程度算完成…"
+              onChange={(e) => setBrief(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !composing(e) && !busy) {
+                  e.preventDefault();
+                  askDoc();
+                }
+              }}
+            />
+            <span className="start-intent-keys">Enter 換行 · Ctrl+Enter 開始問答 · 按住 F9 說話輸入</span>
+          </div>
+        </>
       ) : asking ? (
         <WaitingAI
           key="ask"
@@ -284,14 +290,14 @@ export default function StartGuide(props: {
     },
     {
       key: "analyze",
-      name: "分析拆解（可選）",
+      name: "逆向標記（可選）",
       state: analyzed ? "done" : "optional",
       line: analyzed
         ? "文句已經對到程式；積木由對照算出來"
         : !tig?.hasFiles
           ? "資料夾還沒有程式碼：寫下文句、施工之後，積木就會長出來"
-          : "舊程式現在是一整塊。想把它拆開，可以讓 AI 寫成文句並對上 hashid（會先問你花費）",
-      actions: !analyzed && !!tig?.hasFiles && <button onClick={props.onAnalyze}>分析拆解</button>,
+          : "舊程式現在是一整塊。按下去先由程式找出文句和程式的對應，不花 token；找不到的要不要讓 AI 讀，會先問你。結果都要你確認才算數",
+      actions: !analyzed && !!tig?.hasFiles && <button onClick={props.onAnalyze}>逆向標記</button>,
     },
     {
       key: "git",
@@ -341,7 +347,7 @@ export default function StartGuide(props: {
       await flyInto(page.current, MENU_ANCHOR);
       props.onSent();
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setSending(false);
     }
@@ -393,7 +399,7 @@ export default function StartGuide(props: {
         className="hint lead"
         text={left ? `還差 ${left} 步才能施工。照順序做，發亮的是下一步。` : `${project.name} 準備好了：送出需求就開始。`}
       />
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorLine text={error} />}
       <ol className="start-steps">
         {steps.map((s) => (
           <li key={s.key} className={`${s.state} ${next === s.key ? "next" : ""}`}>

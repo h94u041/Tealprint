@@ -137,11 +137,24 @@ func (h handlers) afterBuild(ctx context.Context, p build.Project, csID string) 
 		return
 	}
 	if level == policy.IfMajor {
+		// Not big enough to ask about: it goes in now and you can still take it back.
+		if err := build.Merge(ctx, p, csID, false); err != nil {
+			if errors.Is(err, build.ErrMergeConflict) {
+				h.askConflict(ctx, p.ID, p, csID, err)
+			} else {
+				log.Printf("merge %s: %v", csID, err)
+			}
+			return
+		}
 		note(ctx, p, csID, "provisionalResult", "不重大的結果先以暫定呈現：之後的施工沿用了就轉成確定；也可以現在確認或撤回。")
 		return
 	}
-	if err := build.Confirm(ctx, p.Engine, csID); err != nil {
-		log.Printf("confirm %s by the level: %v", csID, err)
+	if err := build.ConfirmAs(ctx, p, csID, build.AcceptedByPolicy); err != nil {
+		if errors.Is(err, build.ErrMergeConflict) {
+			h.askConflict(ctx, p.ID, p, csID, err)
+		} else {
+			log.Printf("confirm %s by the level: %v", csID, err)
+		}
 		return
 	}
 	note(ctx, p, csID, "notice", "依照確認點「施工結果」的等級「"+build.LevelText(level)+"」，結果自動確認；可以撤回。")
@@ -212,7 +225,7 @@ func (h handlers) confirmProvisional(ctx context.Context, p build.Project, excep
 	})
 	sort.Strings(ids)
 	for _, id := range ids {
-		if err := build.Confirm(ctx, p.Engine, id); err != nil {
+		if err := build.ConfirmAs(ctx, p, id, build.AcceptedByPolicy); err != nil {
 			log.Printf("confirm provisional %s: %v", id, err)
 			continue
 		}

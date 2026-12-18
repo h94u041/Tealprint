@@ -13,7 +13,6 @@ import (
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/graph"
-	"tealprint/internal/memory"
 	"tealprint/internal/policy"
 )
 
@@ -70,6 +69,10 @@ func Approve(ctx context.Context, p Project, csID string) (bool, error) {
 		if err := markApproved(ctx, p, add); err != nil {
 			log.Printf("施工的意圖寫進文檔：%v", err)
 		}
+		ForgetPicture(p)
+		if err := pinWritten(ctx, p, csID, add); err != nil {
+			log.Printf("固定施工的意圖版本：%v", err)
+		}
 	}
 	ForgetPicture(p)
 	return needsBuild, nil
@@ -79,9 +82,9 @@ func markApproved(ctx context.Context, p Project, add []docs.Sentence) error {
 	if !p.Joined() {
 		return AdvanceBaseline(ctx, p, []string{docs.MainDoc(p.Root)}, "施工的意圖寫進文檔")
 	}
-	by, via, actor := tig.ByHuman, tig.ViaPlanner, events.ActorUser
+	by, via, actor := tig.ByHuman, ViaPlanner, events.ActorUser
 	if p.Decide != nil {
-		by, via, actor = tig.ByAI, tig.ViaSmooth, events.ActorTealPrint
+		by, via, actor = tig.ByAI, ViaSmooth, events.ActorTealPrint
 	}
 	repo := p.Tig()
 	var problems []error
@@ -189,31 +192,6 @@ func Supersede(ctx context.Context, en *engine.Engine, csID string) error {
 	return err
 }
 
-// Confirm is the user accepting a construction result: the blocks get their
-// new status and the memories used get positive feedback (spec 6).
-func Confirm(ctx context.Context, en *engine.Engine, csID string) error {
-	cs, err := changeSet(en, csID)
-	if err != nil {
-		return err
-	}
-	if cs.Attrs["status"] != policy.StatusBuilt {
-		return fmt.Errorf("%w: only a finished construction can be confirmed (it is %v)", ErrState, cs.Attrs["status"])
-	}
-	cmds := []engine.Command{command(engine.UpdateNode, cs.Revision, map[string]any{"id": csID, "attrs": map[string]any{"status": policy.StatusConfirmed}})}
-	if _, err := en.Execute(ctx, events.ActorUser, cmds); err != nil {
-		return err
-	}
-	var feedback []engine.Command
-	levels := PromotionLevels(ctx, en)
-	en.Projection().Read(func(g *graph.Graph, _ int64) { feedback = memory.Feedback(g, strs(cs.Attrs["memoryUsed"]), levels) })
-	if len(feedback) > 0 {
-		if _, err := en.Execute(ctx, events.ActorTealPrint, feedback); err != nil {
-			return fmt.Errorf("confirmed, but recording memory feedback failed: %w", err)
-		}
-	}
-	return nil
-}
-
 // Undo puts every file the construction changed back to how it was before
 // (ChangeSet-level rollback; spec 7, v1 construction).
 func Undo(ctx context.Context, p Project, csID string) error {
@@ -225,6 +203,9 @@ func Undo(ctx context.Context, p Project, csID string) error {
 	case policy.StatusBuilt, policy.StatusFailed:
 	default:
 		return fmt.Errorf("%w: only a finished construction can be undone (it is %v)", ErrState, cs.Attrs["status"])
+	}
+	if IsCandidate(cs) {
+		return discard(ctx, p, cs, "")
 	}
 	result, _ := cs.Attrs["result"].(map[string]any)
 	hash, _ := cs.Attrs["snapshot"].(string)
@@ -260,6 +241,7 @@ func Undo(ctx context.Context, p Project, csID string) error {
 	if err := undoCommits(ctx, p, csID, pre, events.ActorUser); err != nil {
 		log.Printf("tig: undo %s: %v", csID, err)
 	}
+	WriteFootprint(ctx, p, csID)
 	return AdvanceBaseline(ctx, p, changed, "撤回施工")
 }
 

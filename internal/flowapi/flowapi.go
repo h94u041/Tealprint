@@ -22,6 +22,7 @@ import (
 	"github.com/h94u041/tig"
 	"tealprint/internal/api"
 	"tealprint/internal/build"
+	dg "tealprint/internal/diagnose"
 	"tealprint/internal/engine"
 	"tealprint/internal/events"
 	"tealprint/internal/graph"
@@ -57,6 +58,9 @@ type Deps struct {
 	Search *search.Pool
 	// Verify runs verifications (spec 28); nil: a manager of its own.
 	Verify *verify.Manager
+	// AI checks what calling an AI needs on this computer (spec 5.14); nil:
+	// troubleshooting does not look at it.
+	AI func(ctx context.Context) []dg.Finding
 }
 
 // Mount registers the routes.
@@ -64,7 +68,7 @@ func Mount(s *api.Server, d Deps) {
 	if d.Verify == nil {
 		d.Verify = verify.NewManager()
 	}
-	h := handlers{d: d, sent: newSent()}
+	h := handlers{d: d, sent: newSent(), reports: dg.NewCache()}
 	s.SetPicture(
 		func(r *http.Request, sk projection.Skeleton) projection.Skeleton {
 			p, err := d.Project(r.Context(), r.PathValue("pid"))
@@ -83,6 +87,7 @@ func Mount(s *api.Server, d Deps) {
 	)
 	h.mountFiles(s)
 	h.mountVerify(s)
+	h.mountActions(s)
 	h.mountDocs(s)
 	h.mountRemove(s)
 	h.mountPolicy(s)
@@ -90,6 +95,7 @@ func Mount(s *api.Server, d Deps) {
 	h.mountGlossary(s)
 	h.mountReminders(s)
 	h.mountTig(s)
+	h.mountTrouble(s)
 	h.mountHistory(s)
 	h.mountRequests(s)
 	h.mountLive(s)
@@ -109,6 +115,7 @@ func Mount(s *api.Server, d Deps) {
 	s.Handle("GET /v1/projects/{pid}/usage", api.ProjectScoped, h.usage)
 	s.Handle("GET /v1/projects/{pid}/decisions", api.ProjectScoped, h.decisions)
 	s.Handle("POST /v1/projects/{pid}/changesets/{id}/replan", api.ProjectUserOnly, h.replan)
+	s.Handle("POST /v1/projects/{pid}/changesets/{id}/base", api.ProjectUserOnly, h.setBase)
 	s.Handle("POST /v1/projects/{pid}/questions/{id}/answer", api.ProjectUserOnly, h.answer)
 	s.Handle("GET /v1/projects/{pid}/memory", api.ProjectScoped, h.memory)
 	s.Handle("POST /v1/projects/{pid}/memory", api.ProjectUserOnly, h.addMemory)
@@ -133,6 +140,8 @@ type handlers struct {
 	d Deps
 	// sent: the requests just made, to tell a repeated click from a new one.
 	sent *sent
+	// reports: the troubleshooting reports just shown, so a fix is one they offered.
+	reports *dg.Cache
 }
 
 func (h handlers) project(w http.ResponseWriter, r *http.Request) (build.Project, bool) {
@@ -179,6 +188,9 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 		// Seeds are sentences, hashids and files you pointed at in the document
 		// viewer: they start the set (spec 32).
 		Seeds tig.SetInput `json:"seeds"`
+		// Verify is asking on the verification page to see a result: what becomes of it
+		// shows there, even while there is nothing to press yet.
+		Verify bool `json:"verify"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.Text == "" {
 		api.WriteError(w, http.StatusBadRequest, errors.New("text is required"))
@@ -226,7 +238,7 @@ func (h handlers) newRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id, err := h.requestSeeded(r.Context(), r.PathValue("pid"), p, req.Text, req.Scope, req.Seeds, images, req.Build, req.Queue, start)
+	id, err := h.requestSeeded(r.Context(), r.PathValue("pid"), p, req.Text, req.Scope, req.Seeds, images, req.Build, req.Queue, start, req.Verify)
 	if req.Anchor == nil && len(images) == 0 {
 		h.sent.made(key, id, time.Now())
 	}
@@ -259,12 +271,23 @@ func (h handlers) plan(pid string, in plan.Input) {
 			in.Files, _ = h.d.Files(ctx, pid)
 		}
 		// The design goes in as sentences with what tig binds them to; what the
-		// request came from starts the set (spec 32).
+		// request came from starts the set (spec 32). Edits become versions first,
+		// so what the proposal pins is what it read.
+		h.syncDocs(ctx, p)
+		if _, err := build.SyncLines(ctx, p, events.ActorUser, "文檔改過，換上新的行標記"); err != nil {
+			log.Printf("sync lines of %s: %v", pid, err)
+		}
 		in.Relations = build.Relations(ctx, p)
 		in.Seeds = build.SeedsOf(ctx, p, in.Scope, in.Seeds)
 		in.Related = h.related(ctx, p, in.Text, search.KindCode, search.KindDoc, search.KindMark)
-		cs, err := plan.Propose(ctx, h.model(p), p.Engine, p.Objects, in)
+		in.Manifests = plan.Manifests(p.Root)
+		in.Buttons = keptButtons(p)
+		cs, reply, err := plan.Propose(ctx, h.model(p), p.Engine, p.Objects, in)
 		attrs := map[string]any{"status": "planned", "changeSet": cs, "error": nil, "errorCode": nil}
+		if reply != nil {
+			// Nothing to build: it comes back as buttons, for you to press.
+			attrs = map[string]any{"status": statusAnswered, "reply": reply.Text, "actions": reply.Actions, "error": nil, "errorCode": nil}
+		}
 		if err != nil {
 			code := llm.Code(err)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -287,7 +310,7 @@ func (h handlers) plan(pid string, in plan.Input) {
 			return
 		}
 		// Something added while planning (spec 25): planned again with it.
-		if err == nil {
+		if err == nil && cs != "" {
 			if req, found := p.Engine.Projection().Detail(in.RequestID); found && len(supplementsOf(req.Node)) > supplementsIn(in) {
 				if rerr := h.replanWith(bg, pid, p, cs, nil); rerr != nil {
 					log.Printf("plan again with the supplement: %v", rerr)
@@ -296,7 +319,7 @@ func (h handlers) plan(pid string, in plan.Input) {
 			}
 		}
 		switch {
-		case err != nil:
+		case err != nil, reply != nil:
 		case d.Node.Attrs["queue"] != true && h.smooth(bg, pid, p, cs):
 			// 暢通: the AI answered or decided.
 		case d.Node.Attrs["build"] == true:
@@ -334,9 +357,16 @@ func (h handlers) buildNow(ctx context.Context, pid string, p build.Project, csI
 
 // Questions about 施工 beyond the block and about external changes, and their options.
 const (
-	kindExternal   = "external"
-	answerRecord   = "記下來（是這個積木的改動）"
-	answerRollback = "改錯了，回滾成 TealPrint 上次留下的樣子"
+	kindExternal    = "external"
+	kindStalePins   = "stale_pins"
+	kindConflict    = "merge_conflict"
+	kindBaseGone    = "base_gone"
+	answerOverwrite = "用這次施工的版本蓋過去"
+	answerUndoThis  = "丟棄這次施工"
+	answerPinLater  = "先不要"
+	answerPinPlan   = "重新規劃"
+	answerRecord    = "記下來（是這個積木的改動）"
+	answerRollback  = "改錯了，回滾成 TealPrint 上次留下的樣子"
 )
 
 // ask puts a question on a ChangeSet (optionally about blocks).
@@ -356,6 +386,9 @@ func (h handlers) ask(ctx context.Context, p build.Project, csID, kind, text str
 
 // approveAndBuild approves a proposal for the user (their click or answer) and starts building.
 func (h handlers) approveAndBuild(ctx context.Context, pid string, p build.Project, csID string) bool {
+	if h.heldByStalePins(ctx, pid, p, csID) {
+		return false
+	}
 	if h.needsBuild(p, csID) && h.docMissing(ctx, p) {
 		if cur, ok := p.Engine.Projection().Detail(csID); ok {
 			p.Engine.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, cur.Node.Revision, map[string]any{"id": csID, "attrs": map[string]any{"held": errNoProjectDoc}})})
@@ -577,15 +610,118 @@ func (h handlers) build(pid, csID string) {
 			return
 		}
 		if err := h.d.Runner.Build(withTail(h.d.Background, p, csID, stageBuild), p, csID); err != nil {
+			if errors.Is(err, build.ErrStalePins) {
+				if !h.heldByStalePins(h.d.Background, pid, p, csID) {
+					h.build(pid, csID) // it has been set right in the meantime
+				}
+				return
+			}
 			log.Printf("build %s: %v", csID, err)
 		}
 		h.afterBuild(h.d.Background, p, csID)
 	}()
 }
 
+// heldByStalePins asks what to do when what a construction was planned on has
+// changed, and reports whether it has to wait for the answer. 暢通 goes on with the
+// new words and says so.
+func (h handlers) heldByStalePins(ctx context.Context, pid string, p build.Project, csID string) bool {
+	stale, err := build.StalePins(ctx, p, csID)
+	if err != nil {
+		log.Printf("施工 %s 的依據：%v", csID, err)
+		return false
+	}
+	if len(stale) == 0 {
+		return false
+	}
+	if p.Decide != nil {
+		if err := build.RepinSmooth(ctx, p, csID, stale); err != nil {
+			log.Printf("暢通 %s: %v", csID, err)
+			return true
+		}
+		return false
+	}
+	if _, open := openOfKind(p, csID, kindStalePins); open == 0 {
+		h.ask(ctx, p, csID, kindStalePins, "這個提案依據的文句改過了："+build.StaleWords(stale)+"\n\n要怎麼做？", []string{build.AnswerPinNow, answerPinPlan, answerPinLater}, nil)
+	}
+	note(ctx, p, csID, "held", "依據的文句改過了，回答之後才會開始。")
+	return true
+}
+
+// askConflict asks what to do when a candidate and the project changed the same files.
+func (h handlers) askConflict(ctx context.Context, pid string, p build.Project, csID string, err error) {
+	if _, open := openOfKind(p, csID, kindConflict); open > 0 {
+		return
+	}
+	h.ask(ctx, p, csID, kindConflict, "這次施工進不了專案："+strings.Join(build.MergeConflictFiles(err), "、")+" 在施工期間也被改了。要怎麼做？", []string{answerPinPlan, answerOverwrite, answerPinLater}, nil)
+	h.smoothAsk(ctx, pid, p, csID)
+}
+
+// askBaseGone asks about a finished candidate whose ground was taken back.
+func (h handlers) askBaseGone(ctx context.Context, pid string, p build.Project, csID string) {
+	h.ask(ctx, p, csID, kindBaseGone, "這次施工接著的施工被撤回了，它不能再進專案。要怎麼做？", []string{answerPinPlan, answerUndoThis, answerPinLater}, nil)
+	h.smoothAsk(ctx, pid, p, csID)
+}
+
+// groundAnswer acts on the answer about a candidate that cannot go in as it is.
+func (h handlers) groundAnswer(ctx context.Context, pid string, p build.Project, csID, answer string) error {
+	switch answer {
+	case answerPinLater:
+		return nil
+	case answerUndoThis:
+		children := build.Children(p, csID)
+		if err := build.Undo(ctx, p, csID); err != nil {
+			return err
+		}
+		for _, c := range children {
+			h.askBaseGone(ctx, pid, p, c.ID)
+		}
+		return nil
+	case answerOverwrite:
+		if err := build.Merge(ctx, p, csID, true); err != nil {
+			return err
+		}
+		return build.Confirm(ctx, p, csID)
+	}
+	return h.replanWith(ctx, pid, p, csID, nil)
+}
+
+// pinAnswer acts on the answer to what changed under a construction.
+func (h handlers) pinAnswer(ctx context.Context, pid string, p build.Project, csID, answer string) error {
+	cs, ok := p.Engine.Projection().Detail(csID)
+	if !ok {
+		return errors.New("unknown ChangeSet")
+	}
+	approved := cs.Node.Attrs["status"] == policy.StatusApproved
+	switch answer {
+	case build.AnswerPinNow:
+		h.syncDocs(ctx, p) // the edits are the documents' versions before the marks follow them
+		if err := build.Repin(ctx, p, csID, events.ActorUser, answer); err != nil {
+			return err
+		}
+		if approved {
+			h.startBuild(ctx, pid, p, csID)
+			return nil
+		}
+		h.approveAndBuild(ctx, pid, p, csID)
+		return nil
+	case answerPinLater:
+		if approved {
+			return build.Withdraw(ctx, p.Engine, csID)
+		}
+		note(ctx, p, csID, "held", "") // approving it again asks again
+		return nil
+	}
+	return h.replanWith(ctx, pid, p, csID, nil) // this question and answer go with the others
+}
+
 func (h handlers) approve(w http.ResponseWriter, r *http.Request) {
 	p, ok := h.project(w, r)
 	if !ok {
+		return
+	}
+	if d, found := p.Engine.Projection().Detail(r.PathValue("id")); found && d.Node.Attrs["status"] == policy.StatusProposed && h.heldByStalePins(r.Context(), r.PathValue("pid"), p, r.PathValue("id")) {
+		api.WriteJSON(w, http.StatusOK, map[string]bool{"building": false, "stale": true})
 		return
 	}
 	if h.needsBuild(p, r.PathValue("id")) && h.docMissing(r.Context(), p) {
@@ -642,9 +778,14 @@ func (h handlers) undo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// What stands on it has to know.
+	children := build.Children(p, r.PathValue("id"))
 	if err := build.Undo(r.Context(), p, r.PathValue("id")); err != nil {
 		api.WriteError(w, status(err), err)
 		return
+	}
+	for _, c := range children {
+		h.askBaseGone(r.Context(), r.PathValue("pid"), p, c.ID)
 	}
 	// Taking back a construction that started (or was confirmed) without asking tightens that level.
 	if d, ok := p.Engine.Projection().Detail(r.PathValue("id")); ok {
@@ -654,6 +795,24 @@ func (h handlers) undo(w http.ResponseWriter, r *http.Request) {
 		if d.Node.Attrs["provisionalResult"] != nil {
 			h.learnPolicy(r.Context(), p, r.PathValue("id"), "result", false)
 		}
+	}
+	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// setBase is you changing what a proposal stands on.
+func (h handlers) setBase(w http.ResponseWriter, r *http.Request) {
+	var base plan.Base
+	if err := json.NewDecoder(r.Body).Decode(&base); err != nil {
+		api.WriteError(w, http.StatusBadRequest, err)
+		return
+	}
+	p, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	if err := build.SetBase(r.Context(), p, r.PathValue("id"), base); err != nil {
+		api.WriteError(w, status(err), err)
+		return
 	}
 	api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -727,6 +886,16 @@ func (h handlers) afterAnswer(ctx context.Context, pid string, p build.Project, 
 func (h handlers) buildAnswer(ctx context.Context, pid string, p build.Project, q map[string]any, answer string) error {
 	csID, _ := q["changeSet"].(string)
 	switch q["kind"] {
+	case kindStalePins:
+		return h.pinAnswer(ctx, pid, p, csID, answer)
+	case kindConflict, kindBaseGone:
+		return h.groundAnswer(ctx, pid, p, csID, answer)
+	case kindForceInit:
+		if answer == answerForce {
+			if _, err := build.JoinTig(ctx, p, true, events.ActorUser); err != nil {
+				return err
+			}
+		}
 	case kindAnalyze:
 		go1 := answer == answerAnalyze
 		if err := build.LearnFrom(ctx, p.Engine, build.SituationAnalyze, go1); err != nil {
@@ -791,13 +960,16 @@ func (h handlers) requestWith(ctx context.Context, pid string, p build.Project, 
 // proposal) or a queued one (it waits for approval), and where it starts
 // (spec 28: code you marked, or a verification that did not pass).
 func (h handlers) requestFull(ctx context.Context, pid string, p build.Project, text string, scope []string, images []llm.Image, buildIt, queue bool, start *requestStart) (string, error) {
-	return h.requestSeeded(ctx, pid, p, text, scope, tig.SetInput{}, images, buildIt, queue, start)
+	return h.requestSeeded(ctx, pid, p, text, scope, tig.SetInput{}, images, buildIt, queue, start, false)
 }
 
 // requestSeeded is a request starting from what you pointed at.
-func (h handlers) requestSeeded(ctx context.Context, pid string, p build.Project, text string, scope []string, seeds tig.SetInput, images []llm.Image, buildIt, queue bool, start *requestStart) (string, error) {
+func (h handlers) requestSeeded(ctx context.Context, pid string, p build.Project, text string, scope []string, seeds tig.SetInput, images []llm.Image, buildIt, queue bool, start *requestStart, verifying bool) (string, error) {
 	id := ids.New()
 	attrs := map[string]any{"name": text, "text": text, "status": "planning", "planningSince": now()}
+	if verifying {
+		attrs["verify"] = true
+	}
 	in := plan.Input{RequestID: id, Text: text, Scope: scope, Seeds: seeds}
 	if len(seeds.Sentences)+len(seeds.Commits)+len(seeds.Files) > 0 {
 		attrs["seeds"] = seeds
@@ -1395,7 +1567,12 @@ func (h handlers) confirmResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if err := build.Confirm(r.Context(), p.Engine, id); err != nil {
+	if err := build.Confirm(r.Context(), p, id); err != nil {
+		if errors.Is(err, build.ErrMergeConflict) {
+			h.askConflict(r.Context(), r.PathValue("pid"), p, id, err)
+			api.WriteJSON(w, http.StatusOK, map[string]bool{"ok": false, "conflict": true})
+			return
+		}
 		api.WriteError(w, status(err), err)
 		return
 	}

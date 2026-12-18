@@ -4,6 +4,8 @@ import type { CoreSession, LLMRoute, LLMSettings, ModelLogin, ProviderView } fro
 import { openURL } from "./AgentCommands";
 import { composing } from "./ime";
 import { IconCheck, IconClose } from "./Icons";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // The model picker (W8, item 1), as other harnesses have it: one search box,
 // the models used last first, then every model grouped by the service it goes
@@ -266,7 +268,7 @@ export default function ModelMenu(props: {
       window.dispatchEvent(new Event(MODELS_CHANGED));
       return true;
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
       return false;
     } finally {
       setBusy(false);
@@ -575,7 +577,7 @@ export default function ModelMenu(props: {
                 </div>
               </div>
             )}
-            {error && <div className="error-text">{error}</div>}
+            {error && <ErrorLine text={error} />}
             <button className="model-item more" onClick={() => (setOpen(false), onSettings ? onSettings() : window.dispatchEvent(new Event(OPEN_SETTINGS)))}>
               <span className="model-check" />
               <span>更多設定（記憶整理、讀懂專案等其他工作的模型、測試 key）…</span>
@@ -628,7 +630,7 @@ function Logins({ session }: { session: CoreSession }) {
       setWatch(Date.now() + 5 * 60_000);
       load();
     } catch (e) {
-      setNote((n) => ({ ...n, [l.name]: String(e).replace(/^Error: /, "") }));
+      setNote((n) => ({ ...n, [l.name]: errorWords(e) }));
     }
   };
 

@@ -512,8 +512,10 @@ func classify(text, subtype string) error {
 	switch {
 	case strings.Contains(low, "limit") && (strings.Contains(low, "usage") || strings.Contains(low, "reached") || strings.Contains(low, "rate")):
 		return fmt.Errorf("%w (Claude Code: %s)", llm.ErrRateLimited, text)
+	// Claude Code is only used through a subscription: its sign-in is what is
+	// wrong, never an API key.
 	case strings.Contains(low, "/login") || strings.Contains(low, "not logged in") || strings.Contains(low, "invalid api key") || strings.Contains(low, "authentication") || strings.Contains(low, "oauth"):
-		return fmt.Errorf("%w (Claude Code: %s)", llm.ErrBadKey, text)
+		return fmt.Errorf("%w (Claude Code: %s)", llm.ErrNotLoggedIn, text)
 	case strings.Contains(low, "overloaded"):
 		return fmt.Errorf("%w (Claude Code: %s)", llm.ErrOverloaded, text)
 	}

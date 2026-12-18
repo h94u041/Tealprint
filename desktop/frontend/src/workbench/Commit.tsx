@@ -1,39 +1,25 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { CommitBlock, CommitRef, CoreClient, TigCommit, TigFinding, TigReport } from "../api/client";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import type { CommitBlock, CommitRef, CoreClient, TigCommit, TigWorkView } from "../api/client";
+import { HashChip, IntentChip } from "./Chips";
+import { stamp } from "./docpieces";
 import { IconChevron } from "./Icons";
+import { composing } from "./ime";
+import { useAmbient, useGo, useSetLit, useTigView } from "./tigview";
+import { errorWords } from "./errors";
+import { pressed } from "./useAction";
+
+export { HashChip };
 
 // tig (spec 31): a sentence of the design names commits by their hashids, and
 // a commit names the changes that carried it out. A commit is never one line
 // of code, so where it leads is shown as blocks: several, or one with the
 // small ones inside it.
 
-const Ctx = createContext<((ref: string) => void) | null>(null);
-
-export function TigRefProvider(props: { onOpen: (ref: string) => void; children: ReactNode }) {
-  return <Ctx.Provider value={props.onOpen}>{props.children}</Ctx.Provider>;
-}
-
-/** A hashid: opens its commit. */
-export function HashChip({ id }: { id: string }) {
-  const open = useContext(Ctx);
-  if (!open) return <code className="hash-chip">{id}</code>;
-  return (
-    <button
-      className="hash-chip"
-      title="打開這個 commit"
-      onClick={(e) => {
-        e.stopPropagation();
-        open(id);
-      }}
-    >
-      {id}
-    </button>
-  );
-}
-
 const RESULT: Record<string, string> = { done: "完成", passed: "通過", failed: "失敗", "rolled-back": "已撤回", abandoned: "放棄", folded: "折疊", baseline: "舊程式" };
 const OP: Record<string, string> = { add: "新增", modify: "修改", delete: "刪除" };
 const ACTOR: Record<string, string> = { user: "你", "tealprint-agent": "施工者", "claude-code": "Claude Code", "tealprint-ai": "TealPrint AI" };
+const ACCEPTANCE: Record<string, string> = { candidate: "候選", accepted: "已接受", rejected: "已拒絕" };
+const WHO: Record<string, string> = { human: "你", ai: "AI", tool: "程式" };
 
 /** A file an edit changed, its diff shown on demand. */
 function ChangedFile(props: { client: CoreClient; path: string; op: string; before?: string; after?: string; onOpenFile: (path: string) => void }) {
@@ -45,7 +31,7 @@ function ChangedFile(props: { client: CoreClient; path: string; op: string; befo
       props.client
         .historyDiff({ path: props.path, op: props.op as "add" | "modify" | "delete", before: props.before, after: props.after })
         .then((r) => setDiff(r.diff))
-        .catch((e) => setDiff(`@@ ${String(e)} @@`));
+        .catch((e) => setDiff(`@@ ${errorWords(e)} @@`));
     }
   };
   return (
@@ -75,13 +61,14 @@ function ChangedFile(props: { client: CoreClient; path: string; op: string; befo
 
 /** The blocks a commit reached: a block with the small ones inside it, or several. */
 function CommitBlocks(props: { blocks: CommitBlock[]; onOpenBlock: (id: string) => void }) {
+  const setLit = useSetLit();
   const inSet = new Set(props.blocks.map((b) => b.id));
   const tops = props.blocks.filter((b) => !b.parent || !inSet.has(b.parent));
   const row = (b: CommitBlock): ReactNode => {
     const kids = props.blocks.filter((k) => k.parent === b.id);
     return (
       <li key={b.id}>
-        <button className="link" onClick={() => props.onOpenBlock(b.id)}>
+        <button className="link" onClick={() => props.onOpenBlock(b.id)} onMouseEnter={() => setLit([b.id])} onMouseLeave={() => setLit([])}>
           {b.name || b.id}
         </button>
         {kids.length > 0 && <ul className="commit-blocks">{kids.map(row)}</ul>}
@@ -123,6 +110,7 @@ function Steps(props: { client: CoreClient; commit: TigCommit; onOpenFile: (path
 
 function CommitBody(props: { client: CoreClient; commit: TigCommit; onOpenBlock: (id: string) => void; onOpenFile: (path: string) => void; onOpen: (ref: string) => void }) {
   const { commit } = props;
+  const go = useGo();
   return (
     <>
       <h3>對到的文句</h3>
@@ -130,7 +118,9 @@ function CommitBody(props: { client: CoreClient; commit: TigCommit; onOpenBlock:
         <ul className="commit-marks">
           {[...new Map(commit.marks.map((m) => [`${m.path}:${m.line}:${m.text}`, m])).values()].map((m, i) => (
             <li key={i}>
-              {m.text}
+              <button className="be-link" title="打開文檔的這一句" onClick={() => go?.({ kind: "sentence", path: m.path, line: m.line, text: m.text })}>
+                {m.text}
+              </button>
               <span className="hint mono">
                 {m.path}:{m.line}
               </span>
@@ -166,7 +156,7 @@ function Child(props: { client: CoreClient; commit: TigCommit; onOpenBlock: (id:
     <div className="commit-child">
       <button className="commit-file-toggle" onClick={() => setOpen((v) => !v)}>
         <IconChevron open={open} size={12} />
-        <code className="hash-chip">{commit.short}</code>
+        <HashChip id={commit.short} />
         <span>{commit.intent}</span>
       </button>
       {open && <CommitBody {...props} />}
@@ -181,6 +171,8 @@ function CommitRow(props: { commit: TigCommit; onOpen: (ref: string) => void }) 
     <button className="commit-row" onClick={() => props.onOpen(commit.short)}>
       <code className="hash-chip">{commit.short}</code>
       <span className="commit-row-intent">{commit.intent}</span>
+      {commit.acceptance === "candidate" && <span className="tag candidate">候選</span>}
+      {commit.acceptance === "rejected" && <span className="tag">已拒絕</span>}
       {commit.result !== "done" && <span className="tag">{RESULT[commit.result] ?? commit.result}</span>}
       {!commit.marks?.length && commit.result === "done" && <span className="tag">沒有對到文句</span>}
       <span className="hint">{commit.at}</span>
@@ -204,7 +196,7 @@ export default function CommitPage(props: {
   useEffect(() => {
     let alive = true;
     setError(null);
-    const fail = (e: unknown) => alive && setError(String(e));
+    const fail = (e: unknown) => alive && setError(errorWords(e));
     if (ref) client.tigCommit(ref).then((c) => alive && setOne(c)).catch(fail);
     else client.tigCommits().then((c) => alive && setAll(c)).catch(fail);
     return () => {
@@ -214,19 +206,95 @@ export default function CommitPage(props: {
   if (error) return <div className="editor-message error-text">{error}</div>;
   if (!ref) {
     if (!all) return <div className="editor-message">載入 tig 紀錄…</div>;
-    return (
-      <div className="editor-page commit-page">
-        <h2>tig 紀錄</h2>
-        {all.length === 0 && <div className="hint">還沒有 commit。專案加入 tig 之後，每次施工結束都會寫。</div>}
-        <div className="commit-list">
-          {all.map((c) => (
-            <CommitRow key={c.id} commit={c} onOpen={props.onOpen} />
-          ))}
-        </div>
-      </div>
-    );
+    return <CommitList commits={all} onOpen={props.onOpen} />;
   }
   if (!one) return <div className="editor-message">載入 commit…</div>;
+  return <OneCommit key={one.id} client={client} commit={one} version={version} onOpen={props.onOpen} onOpenBlock={props.onOpenBlock} onOpenFile={props.onOpenFile} />;
+}
+
+type CommitFilter = "all" | "candidate" | "unbound" | "undone";
+
+/** The list of commits, narrowed by what you are looking for. */
+function CommitList({ commits, onOpen }: { commits: TigCommit[]; onOpen: (ref: string) => void }) {
+  const [filter, setFilter] = useState<CommitFilter>("all");
+  const [q, setQ] = useState("");
+  const counts = useMemo(
+    () => ({
+      all: commits.length,
+      candidate: commits.filter((c) => c.acceptance === "candidate").length,
+      unbound: commits.filter((c) => !c.marks?.length && c.result === "done").length,
+      undone: commits.filter((c) => c.result === "rolled-back").length,
+    }),
+    [commits],
+  );
+  const words = q.trim().toLowerCase();
+  const shown = commits.filter(
+    (c) =>
+      (filter === "all" || (filter === "candidate" && c.acceptance === "candidate") || (filter === "unbound" && !c.marks?.length && c.result === "done") || (filter === "undone" && c.result === "rolled-back")) &&
+      (!words || c.short.includes(words) || c.intent.toLowerCase().includes(words) || (c.files ?? []).some((f) => f.toLowerCase().includes(words)) || (c.marks ?? []).some((m) => m.text.toLowerCase().includes(words))),
+  );
+  const TEXT: Record<CommitFilter, string> = { all: "全部", candidate: "候選", unbound: "沒有對到文句", undone: "已撤回" };
+  return (
+    <div className="editor-page commit-page">
+      <h2>tig 紀錄</h2>
+      <div className="commit-tools">
+        <div className="seg small">
+          {(Object.keys(TEXT) as CommitFilter[])
+            .filter((k) => k === "all" || counts[k] > 0)
+            .map((k) => (
+              <button key={k} className={filter === k ? "on" : ""} onClick={() => setFilter(k)}>
+                {TEXT[k]} {counts[k]}
+              </button>
+            ))}
+        </div>
+        <input className="vsc-input small" value={q} placeholder="找 hashid、改動、檔案或文句" onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => !composing(e) && e.key === "Escape" && setQ("")} />
+      </div>
+      {commits.length === 0 && <div className="hint">還沒有 commit。專案加入 tig 之後，每次施工結束都會寫。</div>}
+      {commits.length > 0 && shown.length === 0 && <div className="hint">沒有符合的 commit。</div>}
+      <div className="commit-list">
+        {shown.map((c) => (
+          <CommitRow key={c.id} commit={c} onOpen={onOpen} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** One commit: what it answers to, whether it was accepted, and what it did. */
+function OneCommit(props: { client: CoreClient; commit: TigCommit; version: number; onOpen: (ref: string) => void; onOpenBlock: (id: string) => void; onOpenFile: (path: string) => void }) {
+  const { client, commit: one, version } = props;
+  const view = useTigView();
+  const [work, setWork] = useState<TigWorkView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  useAmbient(`commit:${one.short}`, (one.blocks ?? []).map((b) => b.id));
+  useEffect(() => {
+    let alive = true;
+    client
+      .tigShow(one.short)
+      .then((r) => alive && setWork(r.work ?? null))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [client, one.short, version, tick]);
+  const acceptance = work?.acceptance ?? one.acceptance;
+  const decide = async (state: "accepted" | "rejected") => {
+    setBusy(true);
+    setNote(null);
+    try {
+      await pressed(() => client.tigDecideWork(one.short, state));
+      setNote(state === "accepted" ? "已接受。" : "已記下拒絕；程式碼沒有動，要還原請用回滾。");
+      setTick((n) => n + 1);
+      view.refresh();
+    } catch (e) {
+      setNote(errorWords(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const d = work?.decision;
   return (
     <div className="editor-page commit-page">
       <h2>
@@ -235,6 +303,36 @@ export default function CommitPage(props: {
       <div className="hint">
         {RESULT[one.result] ?? one.result} · {ACTOR[one.actor ?? ""] ?? one.actor ?? ""} · {one.at} · <span className="mono">{one.id}</span>
       </div>
+      <div className="commit-decision">
+        {acceptance && <span className={`chip ${acceptance === "candidate" ? "warn" : "muted"}`}>{ACCEPTANCE[acceptance] ?? acceptance}</span>}
+        {acceptance === "candidate" && (
+          <span className="doc-rel-actions">
+            <button className="vsc-button small" disabled={busy} onClick={() => decide("accepted")}>
+              接受
+            </button>
+            <button className="vsc-button small secondary" disabled={busy} title="只記下拒絕，不會動程式碼；要還原請用回滾" onClick={() => decide("rejected")}>
+              拒絕
+            </button>
+          </span>
+        )}
+        {d && (
+          <span className="hint">
+            {WHO[d.by ?? ""] ?? d.by ?? ""}
+            {d.at ? `・${stamp(d.at)}` : ""}
+            {d.reason ? `・${d.reason}` : ""}
+          </span>
+        )}
+        {note && <span className="hint">{note}</span>}
+      </div>
+      {!!work?.intents?.length && (
+        <div className="commit-intents">
+          <span className="fact-key">意圖</span>
+          {work.intents.map((i) => {
+            const [short, rev] = i.split("#");
+            return <IntentChip key={i} id={short} revision={Number(rev) || undefined} />;
+          })}
+        </div>
+      )}
       <CommitBody client={client} commit={one} onOpen={props.onOpen} onOpenBlock={props.onOpenBlock} onOpenFile={props.onOpenFile} />
     </div>
   );
@@ -299,32 +397,4 @@ export function ConstructionCommits(props: { commits?: CommitRef[]; docs?: strin
       {props.error && <div className="error-text">文句沒有全部綁好：{props.error}</div>}
     </div>
   );
-}
-
-/** What tig says about the design and the code, in words for people. */
-export function tigProblems(report: TigReport | null): { key: string; severity: "error" | "warning"; message: string; path?: string; line?: number }[] {
-  if (!report) return [];
-  const text = (f: TigFinding) => {
-    switch (f.code) {
-      case "broken-mark":
-        return "這句話指向的 hashid 找不到 commit";
-      case "intent-changed":
-        return `這句話改過了，但之後沒有新的改動跟上：${f.title ?? ""}`;
-      case "code-away":
-        return f.message.includes("is gone") ? "這句話對應的 commit 做出的檔案不見了" : "這句話對應的 commit 做出的檔案，之後在 commit 之外又被改了";
-    }
-    return null;
-  };
-  const out: ReturnType<typeof tigProblems> = [];
-  for (const [list, severity] of [
-    [report.broken ?? [], "error"],
-    [report.stale ?? [], "warning"],
-  ] as const) {
-    list.forEach((f, i) => {
-      const message = text(f);
-      if (message) out.push({ key: `${severity}${i}`, severity, message, path: f.path, line: f.line });
-    });
-  }
-  if (report.unbound?.length) out.push({ key: "unbound", severity: "warning", message: `有 ${report.unbound.length} 個 commit 還沒有文句對到它們：${report.unbound.join(" ")}` });
-  return out;
 }

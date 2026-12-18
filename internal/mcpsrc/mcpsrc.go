@@ -1,5 +1,5 @@
 // Package mcpsrc connects the MCP servers a project plugs in as sources (U8):
-// for example a tig's documents and footprint served by `tigprint mcp`. Their
+// for example a tig's documents and footprint served by `tigwx mcp`. Their
 // tools reach the builders (Claude Code through its MCP config, the built-in
 // agent) and the planning conversations, as reference.
 package mcpsrc

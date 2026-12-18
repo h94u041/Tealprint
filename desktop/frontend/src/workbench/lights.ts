@@ -2,7 +2,7 @@
 // the state, the number how many things are in it. Pure, so the rules are
 // easy to test.
 
-export type Tone = "fail" | "ask" | "approve" | "check" | "run";
+export type Tone = "dispute" | "fail" | "ask" | "approve" | "check" | "run";
 
 export interface Light {
   tone: Tone;
@@ -11,9 +11,10 @@ export interface Light {
   title?: string;
 }
 
-const ORDER: Tone[] = ["fail", "ask", "approve", "check", "run"];
+const ORDER: Tone[] = ["dispute", "fail", "ask", "approve", "check", "run"];
 
 const TEXT: Record<Tone, (n: number) => string> = {
+  dispute: (n) => `有爭議 ${n} 項`,
   fail: (n) => `沒有成功 ${n} 項`,
   ask: (n) => `等你回答 ${n} 題`,
   approve: (n) => `等你批准 ${n} 個提案`,
@@ -34,7 +35,7 @@ export function changeSetLight(status: string, openQuestions: number, provisiona
     case "building":
       return { tone: "run", n: 1, title: "施工中" };
     case "built":
-      return provisionalResult ? { tone: "check", n: 1, title: "暫定結果：之後的施工會讓它確定" } : { tone: "check", n: 1 };
+      return provisionalResult ? { tone: "check", n: 1, title: "暫定結果：已經在專案裡，之後的施工會讓它確定" } : { tone: "check", n: 1 };
     case "failed":
       return { tone: "fail", n: 1, title: "施工沒有成功" };
   }

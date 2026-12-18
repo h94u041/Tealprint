@@ -1,10 +1,14 @@
 import { Canvas, invalidate, useFrame, useThree } from "@react-three/fiber";
 import { Html, Line, OrbitControls } from "@react-three/drei";
-import { type ComponentProps, createContext, type RefObject, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ComponentProps, createContext, type PointerEvent as ReactPointerEvent, type RefObject, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import type { Skeleton, SkeletonNode } from "../api/client";
 import { Ring } from "../FlowPanel";
+import BlockBadge from "../workbench/BlockBadge";
+import { followDrag, loadOffsets, RESET_LABELS, saveOffsets, type Offset } from "../workbench/drag";
 import { useFloats } from "../workbench/floats";
+import type { TigFilter } from "../workbench/place";
+import type { Standing } from "../workbench/standing";
 import { layout, Placed } from "./layout";
 
 // The 3D view only displays what tig says (spec 32): nothing here is moved or
@@ -61,6 +65,16 @@ interface Props {
   look?: string[];
   /** How much pending proposals and the construction change each block (spec 13.1), the highest per block. */
   degrees?: Map<string, string>;
+  /** Where each block stands against tig: drawn on its label. */
+  tig?: Map<string, Standing>;
+  /** A square on a label was clicked: those sentences of that block. */
+  onLight?: (id: string, filter: TigFilter) => void;
+  /** The block's link to the verification page. */
+  onVerify?: (id: string) => void;
+  /** The pointer is on a block, or left it: other screens light what goes with it. */
+  onHover?: (id: string | null) => void;
+  /** Where the labels moved are remembered; absent, only until it closes. */
+  labelsKey?: string | null;
 }
 
 
@@ -215,8 +229,31 @@ function placeInside(inside: Inside, at: Placed) {
 }
 type InsidePlace = ReturnType<typeof placeInside>;
 
-export default function BlockScene({ skeleton, selected, building, highlight, paused, onSelect, openPath = [], inside = null, onOpen, focus, look, degrees }: Props) {
+export default function BlockScene({ skeleton, selected, building, highlight, paused, onSelect, openPath = [], inside = null, onOpen, focus, look, degrees, tig, onLight, onVerify, onHover, labelsKey }: Props) {
   const base = useLayout(skeleton);
+  // Labels are moved on the screen, not in the scene: blocks stay where tig puts them.
+  const [offsets, setOffsets] = useState<Record<string, Offset>>(() => loadOffsets(labelsKey));
+  useEffect(() => setOffsets(loadOffsets(labelsKey)), [labelsKey]);
+  const moveLabel = useCallback(
+    (id: string, to: Offset | null) =>
+      setOffsets((all) => {
+        const next = { ...all };
+        if (to) next[id] = to;
+        else delete next[id];
+        saveOffsets(labelsKey, next);
+        return next;
+      }),
+    [labelsKey],
+  );
+  useEffect(() => {
+    const reset = () => {
+      saveOffsets(labelsKey, {});
+      setOffsets({});
+    };
+    window.addEventListener(RESET_LABELS, reset);
+    return () => window.removeEventListener(RESET_LABELS, reset);
+  }, [labelsKey]);
+  const labels = { offsets, moveLabel, tig, onLight, onHover, onVerify };
   const visible = usePageVisible();
   const parentOf = useMemo(() => new Map(skeleton.nodes.map((n) => [n.id, n.parent])), [skeleton]);
   const areaOf = (id: string) => {
@@ -284,7 +321,7 @@ export default function BlockScene({ skeleton, selected, building, highlight, pa
         })}
       {opened && room && <Room place={room.place} inside={inside} openPath={openPath} names={names} />}
       {opened && room && inside && inside !== "loading" && (
-        <InsideBlocks inside={inside} place={room.place} selected={selected} highlight={highlight} focused={focused} onSelect={onSelect} degrees={degrees} />
+        <InsideBlocks inside={inside} place={room.place} selected={selected} highlight={highlight} focused={focused} onSelect={onSelect} degrees={degrees} labels={labels} />
       )}
       <CameraRig
         target={room ? room.place.center : lookAt ? lookAt.at : [0, topLayer * 0.8, 0]}
@@ -304,6 +341,7 @@ export default function BlockScene({ skeleton, selected, building, highlight, pa
           focus={!opened && focused.has(n.id)}
           degree={degrees?.get(n.id)}
           onSelect={() => onSelect(n.id)}
+          labels={labels}
         />
       ))}
       <OrbitControls makeDefault maxPolarAngle={Math.PI * 0.49} />
@@ -314,7 +352,17 @@ export default function BlockScene({ skeleton, selected, building, highlight, pa
   );
 }
 
+interface LabelStuff {
+  offsets: Record<string, Offset>;
+  moveLabel: (id: string, to: Offset | null) => void;
+  tig?: Map<string, Standing>;
+  onLight?: (id: string, filter: TigFilter) => void;
+  onHover?: (id: string | null) => void;
+  onVerify?: (id: string) => void;
+}
+
 interface BlockProps {
+  labels?: LabelStuff;
   node: SkeletonNode;
   at: Placed;
   /** Something else is open: this one stays as faint context and does not react. */
@@ -339,7 +387,7 @@ function short(name: string) {
 }
 
 // A glass block: faint fill, state carried by the edge lines (spec 13.1).
-function Block({ node, at, selected, progress, lit, focus, degree, onSelect, faded, onOpen, scale }: BlockProps) {
+function Block({ node, at, selected, progress, lit, focus, degree, onSelect, faded, onOpen, scale, labels }: BlockProps) {
   const planned = node.status === "planned";
   const partial = node.status === "partial";
   const edges = useMemo(() => new THREE.EdgesGeometry(new THREE.BoxGeometry(...SIZE)), []);
@@ -358,6 +406,41 @@ function Block({ node, at, selected, progress, lit, focus, degree, onSelect, fad
   };
   useEffect(() => () => window.clearTimeout(hiding.current), []);
   const pal = useContext(Palette);
+  // While it is being moved it follows the pointer; let go, it is remembered.
+  const [moving, setMoving] = useState<Offset | null>(null);
+  const placedAt = labels?.offsets[node.id];
+  const off = moving ?? placedAt;
+  // A click opens the block beside the graph, which shrinks it and moves every label.
+  // So it waits to see whether a second click is coming, or that one would land elsewhere.
+  const clickWaiting = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(clickWaiting.current), []);
+  const clickLabel = () => {
+    if (clickWaiting.current !== undefined) {
+      window.clearTimeout(clickWaiting.current);
+      clickWaiting.current = undefined;
+      if (placedAt) labels?.moveLabel(node.id, null);
+      else onOpen?.();
+      return;
+    }
+    clickWaiting.current = window.setTimeout(() => {
+      clickWaiting.current = undefined;
+      onSelect();
+    }, 260);
+  };
+  const pressLabel = (e: ReactPointerEvent) => {
+    if (e.button !== 0 || faded || (e.target as HTMLElement).closest("button,[role=button]")) return;
+    e.stopPropagation();
+    const [x0, y0] = placedAt ?? [0, 0];
+    followDrag(e, {
+      move: (dx, dy) => setMoving([x0 + dx, y0 + dy]),
+      end: (dx, dy) => {
+        setMoving(null);
+        labels?.moveLabel(node.id, [x0 + dx, y0 + dy]);
+      },
+      click: clickLabel,
+    });
+  };
+  const onLight = labels?.onLight;
 
   const opacity = (planned ? 0.6 : partial ? 0.75 : 1) * (faded ? 0.12 : 1);
   const lineWidth = selected ? 2.5 : hover ? 1.8 : 1.2;
@@ -375,8 +458,8 @@ function Block({ node, at, selected, progress, lit, focus, degree, onSelect, fad
           e.stopPropagation();
           onOpen();
         }}
-        onPointerOver={(e) => !faded && (e.stopPropagation(), setHover(true), show())}
-        onPointerOut={() => (setHover(false), hideSoon())}
+        onPointerOver={(e) => !faded && (e.stopPropagation(), setHover(true), show(), labels?.onHover?.(node.id))}
+        onPointerOut={() => (setHover(false), hideSoon(), labels?.onHover?.(null))}
       >
         <boxGeometry args={SIZE} />
         <meshBasicMaterial color={pal.line} transparent opacity={planned ? 0.015 : selected ? 0.12 : 0.05} depthWrite={false} />
@@ -396,7 +479,28 @@ function Block({ node, at, selected, progress, lit, focus, degree, onSelect, fad
       {focus && <FocusGlow edges={edges} />}
       {progress !== undefined && <BuildGlow edges={edges} color={degree ? DEGREE_COLORS[degree] : undefined} />}
       <Label center position={[0, SIZE[1] / 2 + 0.35, 0]} style={{ pointerEvents: "none" }} zIndexRange={[10, 0]}>
-        <div className={`label ${planned ? "planned" : ""} ${partial ? "partial" : ""} ${node.provisional ? "provisional" : ""} ${lit ? "lit" : ""} ${focus ? "focus" : ""} ${faded ? "faded" : ""}`}>
+        <div
+          className={`label ${planned ? "planned" : ""} ${partial ? "partial" : ""} ${node.provisional ? "provisional" : ""} ${lit ? "lit" : ""} ${focus ? "focus" : ""} ${faded ? "faded" : ""} ${moving ? "moving" : ""} ${off ? "placed" : ""}`}
+          style={{ pointerEvents: faded ? "none" : "auto", transform: off ? `translate(${off[0]}px, ${off[1]}px)` : undefined }}
+          title="點一下打開；拖曳可以移開，免得擋住其他積木；移開後點兩下放回原位"
+          onPointerDown={pressLabel}
+          onMouseEnter={() => {
+            if (faded) return;
+            setHover(true);
+            show();
+            labels?.onHover?.(node.id);
+          }}
+          onMouseLeave={() => {
+            setHover(false);
+            hideSoon();
+            labels?.onHover?.(null);
+          }}
+        >
+          {off && Math.hypot(off[0], off[1]) > 24 && (
+            <svg className="label-lead" width="1" height="1" aria-hidden="true">
+              <line x1="0" y1="0" x2={-off[0]} y2={-off[1]} />
+            </svg>
+          )}
           {progress !== undefined && <Ring value={progress} size={18} />}
           {short(node.name ?? node.id)}
           {floating?.map((f) => (
@@ -421,6 +525,27 @@ function Block({ node, at, selected, progress, lit, focus, degree, onSelect, fad
             >
               打開
             </button>
+          )}
+          {peek && labels?.onVerify && !faded && (
+            <button
+              className="label-look"
+              style={{ pointerEvents: "auto" }}
+              title="到驗證頁看這個積木的實作成果"
+              onMouseEnter={show}
+              onMouseLeave={hideSoon}
+              onClick={(e) => {
+                e.stopPropagation();
+                setPeek(false);
+                labels.onVerify?.(node.id);
+              }}
+            >
+              驗證
+            </button>
+          )}
+          {!faded && (
+            <span className="label-badge">
+              <BlockBadge standing={labels?.tig?.get(node.id)} compact onLight={onLight ? (f) => onLight(node.id, f) : undefined} />
+            </span>
           )}
         </div>
       </Label>
@@ -534,6 +659,7 @@ function InsideBlocks(props: {
   focused: Set<string>;
   degrees?: Map<string, string>;
   onSelect: (id: string | null) => void;
+  labels: LabelStuff;
 }) {
   const { inside, place } = props;
   return (
@@ -549,6 +675,7 @@ function InsideBlocks(props: {
           focus={props.focused.has(n.id)}
           degree={props.degrees?.get(n.id)}
           onSelect={() => props.onSelect(n.id)}
+          labels={props.labels}
         />
       ))}
     </>

@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { createPortal } from "react-dom";
 import type { CoreClient, LiveEntry } from "../api/client";
 import { IconClose } from "./Icons";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // The tail of a queue item's interaction with the AI (spec 23): hovering the
 // AI chip shows it, word by word while it runs; a click pins it (scroll,
@@ -236,7 +238,7 @@ function TailWindow({ client, shown, host }: { client: CoreClient; shown: Shown;
         timer = window.setTimeout(() => pull(false), t.live || fast.current ? 400 : 2000);
       } catch (e) {
         if (stop) return;
-        setError(String(e));
+        setError(errorWords(e));
         timer = window.setTimeout(() => pull(first), 2000);
       }
     };
@@ -278,7 +280,7 @@ function TailWindow({ client, shown, host }: { client: CoreClient; shown: Shown;
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1200);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
   const going = live || running;
@@ -326,7 +328,7 @@ function TailWindow({ client, shown, host }: { client: CoreClient; shown: Shown;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }}
       >
-        {error && <div className="error">{error}</div>}
+        {error && <ErrorLine text={error} />}
         {dropped > 0 && <div className="hint">較早的 {dropped} 段太長，沒有顯示。</div>}
         {entries === null && <div className="hint">載入中…</div>}
         {entries !== null && entries.length === 0 && <div className="hint">還沒有與 AI 的互動。</div>}

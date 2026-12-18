@@ -27,6 +27,10 @@ export type Tab =
   | { kind: "vchat"; id: string }
   /** A tig commit (spec 31); id "" for the list of them. */
   | { kind: "commit"; id: string }
+  /** An intent and its history; id "" for the list of them. */
+  | { kind: "intent"; id: string }
+  /** What the documents have to do with each other. */
+  | { kind: "docgraph" }
   /** A construction laid out as its own page (W4): the proposal and its conversation. */
   | { kind: "work"; id: string };
 
@@ -74,7 +78,7 @@ function tidy(l: Layout): Layout {
   };
 }
 
-const MAIN = new Set<Tab["kind"]>(["graph", "doc", "welcome", "start", "answer", "related", "file", "verify", "root"]);
+const MAIN = new Set<Tab["kind"]>(["graph", "doc", "welcome", "start", "answer", "related", "file", "verify", "root", "docgraph"]);
 
 /** The group a new tab of this kind opens in, splitting off a right group when needed. */
 function placement(l: Layout, t: Tab): { layout: Layout; group: number } {

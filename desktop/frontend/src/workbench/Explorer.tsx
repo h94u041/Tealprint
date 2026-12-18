@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import type { Skeleton, SkeletonNode } from "../api/client";
+import BlockBadge from "./BlockBadge";
 import { IconBlocks, IconChevron, IconCollapse, IconSparkle, IconSync, StatusDot } from "./Icons";
+import { useGo, useTigView } from "./tigview";
 import { useFloats } from "./floats";
 import { KIND_ORDER, KIND_TEXT } from "./kinds";
 
@@ -27,6 +29,8 @@ export default function Explorer(props: {
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [legend, setLegend] = useState(false);
   const floats = useFloats();
+  const view = useTigView();
+  const go = useGo();
 
   const { roots, children } = useMemo(() => {
     const children = new Map<string, SkeletonNode[]>();
@@ -78,6 +82,7 @@ export default function Explorer(props: {
               {f.text}
             </span>
           ))}
+          <BlockBadge standing={view.standings.get(n.id)} compact onLight={(filter) => go?.({ kind: "block", id: n.id, filter })} />
           <span className="tree-deco">
             {progress !== undefined && (
               <span className="deco-building" title="施工中">
@@ -98,7 +103,7 @@ export default function Explorer(props: {
       <div className="view-header">
         <span>積木</span>
         <span className="view-actions">
-          <button title="分析拆解：AI 讀整個專案，把還沒對照的程式寫成文句並對上 hashid（會先問你花費）" onClick={props.onAnalyze}>
+          <button title="逆向標記：先由程式找出文句和程式的對應，不花 token；剩下的要不要讓 AI 讀，會先問你" onClick={props.onAnalyze}>
             <IconSparkle size={14} />
           </button>
           <button title="全部摺疊" onClick={() => setClosed(new Set(roots.map((r) => r.id)))}>
@@ -138,6 +143,15 @@ export default function Explorer(props: {
         <div className="legend-list">
           <div>
             <StatusDot status="constructed" /> 已施工 <span className="deco-letter constructed">C</span>
+          </div>
+          <div>
+            <span className="badge-bar legend" /> 進度條：多少文句已對照（點積木看哪幾句）
+          </div>
+          <div>
+            <span className="light dispute">1</span> 有爭議
+            <span className="light fail">1</span> 沒跟上
+            <span className="light ask">1</span> 等你確認
+            <span className="light check">1</span> 候選 （點方塊看是哪幾句）
           </div>
                     <div>
             <StatusDot status="planned" /> 文句還沒有程式（虛線，可以施工）

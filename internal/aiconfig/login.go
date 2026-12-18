@@ -67,6 +67,7 @@ type logins struct {
 
 func mountLogins(s *api.Server, g *llm.Gateway) {
 	l := &logins{g: g, running: map[string]bool{}, errs: map[string]string{}, pkce: map[string]string{}}
+	sharedLogins.Store(l)
 	s.Handle("GET /v1/settings/llm/logins", api.UserOnly, func(w http.ResponseWriter, r *http.Request) {
 		api.WriteJSON(w, http.StatusOK, l.list(r.Context()))
 	})

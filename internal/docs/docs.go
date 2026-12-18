@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,6 +36,8 @@ const (
 	// OldProjectPath is where the project document was before it was renamed.
 	OldProjectPath = ".tealprint/project.md"
 	WorkDir        = ".tealprint/work"
+	// FootprintDir holds a file per construction: what happened to it (spec 36).
+	FootprintDir = ".tealprint/footprint"
 )
 
 // Kinds and statuses of documents.
@@ -42,11 +45,18 @@ const (
 	KindProject  = "project"
 	KindInferred = "inferred"
 	KindRequest  = "request"
+	// KindDetail is a document the main one links to, directly or not.
+	KindDetail = "detail"
+	// KindActions keeps the buttons that were pressed. It is not design: tig does
+	// not mark it, and editing it asks nothing.
+	KindActions = "actions"
 
 	StatusAsking  = "asking"  // questions are out
 	StatusWriting = "writing" // the model is writing
 	StatusWritten = "written"
 	StatusFailed  = "failed"
+	// StatusNew: nothing asked yet. The main document is only the title Seed wrote.
+	StatusNew = "new"
 )
 
 // Env is what writing documents needs.
@@ -162,18 +172,40 @@ func Content(ctx context.Context, objects store.Objects, n *graph.Node) string {
 	return string(data)
 }
 
-// Edit is a document the user changed outside TealPrint.
+// Edit is a document that changed outside TealPrint.
 type Edit struct {
+	// Kind is the document's kind.
+	Kind     string `json:"kind,omitempty"`
 	Document string `json:"document"`
 	Path     string `json:"path"`
 	Version  int    `json:"version"`
 	Before   string `json:"-"`
 	After    string `json:"-"`
+	// MarksOnly: only tig's marks at the line ends changed. Not a word is different,
+	// so nobody edited anything and there is nothing to ask about.
+	MarksOnly bool `json:"marksOnly,omitempty"`
+}
+
+// tigMark is how tig marks a line (see tig's lines.go): a tag people do not write.
+var tigMark = regexp.MustCompile(`[ \t]*<tig(?:[ \t]+[A-Za-z][A-Za-z0-9_-]*="[^"\n]*")*[ \t]*/>`)
+
+// sameWords reports whether two versions say the same, tig's marks aside. Writing a
+// mark also trims the spaces at the end of its line, so those do not count either.
+func sameWords(a, b string) bool {
+	words := func(s string) string {
+		lines := strings.Split(tigMark.ReplaceAllString(normalize(s), ""), "\n")
+		for i, l := range lines {
+			lines[i] = strings.TrimRight(l, " \t")
+		}
+		return strings.Join(lines, "\n")
+	}
+	return words(a) == words(b)
 }
 
 // Sync notices documents edited outside TealPrint and records each as a
-// version by the user. A project document file with no node yet (written by
-// someone else, or cloned) is taken in as the first version.
+// version by the user; when only tig's marks moved, as a version by TealPrint.
+// A project document file with no node yet (written by someone else, or cloned)
+// is taken in as the first version.
 func Sync(ctx context.Context, en *engine.Engine, objects store.Objects, root string) ([]Edit, error) {
 	var docs []graph.Node
 	hasProject := false
@@ -205,6 +237,9 @@ func Sync(ctx context.Context, en *engine.Engine, objects store.Objects, root st
 	var edits []Edit
 	for _, n := range docs {
 		if version(&n) == 0 {
+			if err := takeSeedEdit(ctx, en, objects, root, n); err != nil {
+				return edits, err
+			}
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(str(n.Attrs["path"]))))
@@ -215,11 +250,15 @@ func Sync(ctx context.Context, en *engine.Engine, objects store.Objects, root st
 		if normalize(before) == normalize(string(data)) {
 			continue
 		}
-		v, err := record(ctx, en, objects, n, string(data), events.ActorUser, "在 TealPrint 以外修改")
+		actor, reason, marksOnly := events.ActorUser, "在 TealPrint 以外修改", sameWords(before, string(data))
+		if marksOnly {
+			actor, reason = events.ActorTealPrint, "tig 更新了行標記"
+		}
+		v, err := record(ctx, en, objects, n, string(data), actor, reason)
 		if err != nil {
 			return edits, err
 		}
-		edits = append(edits, Edit{Document: n.ID, Path: str(n.Attrs["path"]), Version: v, Before: before, After: string(data)})
+		edits = append(edits, Edit{Kind: str(n.Attrs["kind"]), Document: n.ID, Path: str(n.Attrs["path"]), Version: v, Before: before, After: string(data), MarksOnly: marksOnly})
 	}
 	return edits, nil
 }

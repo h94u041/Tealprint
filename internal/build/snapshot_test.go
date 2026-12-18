@@ -40,6 +40,9 @@ func TestProjectWithoutGitBuildsAndUndoes(t *testing.T) {
 	if got := strings.Join(toStrings(res["changedFiles"]), ","); got != "src/combat/crit.ts,src/combat/damage.ts,src/map/grid.ts" {
 		t.Fatalf("changed = %s", got)
 	}
+	if err := build.Merge(ctx, p, "cs", false); err != nil {
+		t.Fatal(err)
+	}
 	if err := build.Undo(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +181,9 @@ func TestCommitExportsOnlyTheConstruction(t *testing.T) {
 	}
 	r := &build.Runner{Builder: &fakeBuilder{dir: dir}, Tokens: &tokens{}, MCPURL: func(string) string { return "" }}
 	if err := r.Build(ctx, p, "cs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := build.Merge(ctx, p, "cs", false); err != nil {
 		t.Fatal(err)
 	}
 	write(t, dir, "notes.txt", "not part of it\n")

@@ -1,17 +1,7 @@
 import { test as t } from "node:test";
 import assert from "node:assert/strict";
-import { endedInstalls, nextStep, openTarget, shows } from "./prepare.ts";
+import { endedInstalls, nextStep, openTarget } from "./prepare.ts";
 import type { CheckOut, RunStatus } from "../api/client";
-
-t("what a verification shows once it runs", () => {
-  assert.equal(shows({ kind: "command" }), "output");
-  assert.equal(shows({ kind: "command", interactive: true }), "console");
-  assert.equal(shows({ kind: "service", open: "http://localhost:5173" }), "browser");
-  assert.equal(shows({ kind: "service" }), "output");
-  assert.equal(shows({ kind: "app" }), "app");
-  assert.equal(shows({ kind: "open", open: "report.html" }), "browser");
-  assert.equal(shows({ kind: "steps" }), "none");
-});
 
 const c = (index: number, state: CheckOut["state"], install?: string): CheckOut => ({ index, what: `need ${index}`, check: "x", install, state });
 const run = (state: RunStatus["state"], started = "t1"): RunStatus => ({ state, exit: 0, started });

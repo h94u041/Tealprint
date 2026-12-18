@@ -15,6 +15,7 @@ import (
 // Mount registers the settings routes.
 func Mount(s *api.Server, g *llm.Gateway) {
 	mountLogins(s, g)
+	mountDiagnose(s, g)
 	s.Handle("GET /v1/settings/llm", api.UserOnly, func(w http.ResponseWriter, r *http.Request) {
 		api.WriteJSON(w, http.StatusOK, g.View())
 	})

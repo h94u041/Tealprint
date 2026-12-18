@@ -73,7 +73,7 @@ func TestProposalIsValidatedAndWritten(t *testing.T) {
 	  "gaps": []
 	}`
 	c := &scripted{answer: answer}
-	csID, err := plan.Propose(context.Background(), c, en, st, plan.Input{RequestID: "req", Text: "支援暴擊", Files: []string{"src/crit.ts", "src/main.ts"}})
+	csID, _, err := plan.Propose(context.Background(), c, en, st, plan.Input{RequestID: "req", Text: "支援暴擊", Files: []string{"src/crit.ts", "src/main.ts"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestQuestionsCarryTheirChoices(t *testing.T) {
 	  "questions": [{"text": "暴擊會不會影響 PvP 平衡？", "header": "PvP", "multiSelect": false, "choices": [
 	    {"label": "先不管", "description": "這次只做單機", "detail": "PvP 之後再調整，可能要重算平衡。"},
 	    {"label": "加上 PvP 上限", "description": "PvP 時暴擊倍率有上限", "detail": "多一個設定值；單機不受影響。"}]}]}`}
-	csID, err := plan.Propose(context.Background(), c, en, st, plan.Input{RequestID: "req", Text: "支援暴擊"})
+	csID, _, err := plan.Propose(context.Background(), c, en, st, plan.Input{RequestID: "req", Text: "支援暴擊"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestQuestionsCarryTheirChoices(t *testing.T) {
 func TestBadJSONFailsWithoutWriting(t *testing.T) {
 	en, st := setup(t)
 	before := en.Projection().Seq()
-	if _, err := plan.Propose(context.Background(), &scripted{answer: "not json"}, en, st, plan.Input{RequestID: "req", Text: "x"}); err == nil {
+	if _, _, err := plan.Propose(context.Background(), &scripted{answer: "not json"}, en, st, plan.Input{RequestID: "req", Text: "x"}); err == nil {
 		t.Fatal("invalid JSON accepted")
 	}
 	count := 0
@@ -214,7 +214,7 @@ func TestListingFoldsLargeProjects(t *testing.T) {
 func TestSeedsAndRelatedReachThePlanner(t *testing.T) {
 	en, st := setup(t)
 	s := &scripted{answer: `{"goal":"暴擊","risk":"low","degree":"small","sentences":[],"related":[],"files":[],"doneWhen":[],"verifyHow":[],"questions":[],"gaps":[]}`}
-	id, err := plan.Propose(context.Background(), s, en, st, plan.Input{RequestID: "req", Text: "支援暴擊",
+	id, _, err := plan.Propose(context.Background(), s, en, st, plan.Input{RequestID: "req", Text: "支援暴擊",
 		Related: "- [程式碼] src/combat/damage.go：func Crit\n",
 		Seeds:   tig.SetInput{Files: []string{"src/combat/damage.go"}}})
 	if err != nil {
@@ -229,5 +229,127 @@ func TestSeedsAndRelatedReachThePlanner(t *testing.T) {
 	d, _ := en.Projection().Detail(id)
 	if set := d.Node.Attrs["set"].(map[string]any); fmt.Sprint(set["files"]) != "[src/combat/damage.go]" {
 		t.Errorf("a seed joins the set: %v", set)
+	}
+}
+
+// What a proposal stands on: said by the model when it says something that is there,
+// otherwise on top of what changes the same files.
+// The checks a review will run are fixed when it is planned.
+func TestChecksAreFixedAtPlanning(t *testing.T) {
+	ctx := context.Background()
+	en, st := setup(t)
+	raw, _ := json.Marshal(map[string]any{"id": "checkreq", "type": "Request", "attrs": map[string]any{"text": "加暴擊"}})
+	if _, err := en.Execute(ctx, events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: raw}}); err != nil {
+		t.Fatal(err)
+	}
+	out := `{"goal":"加暴擊","risk":"low","degree":"small","sentences":[],"related":[],"files":[],"doneWhen":["會暴擊"],"verifyHow":[],"checks":["go test ./...","  ","go test ./..."],"questions":[],"gaps":[],"base":{"kind":"accepted","on":""}}`
+	csID, _, err := plan.Propose(ctx, &scripted{answer: out}, en, st, plan.Input{RequestID: "checkreq", Text: "加暴擊"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := en.Projection().Detail(csID)
+	got, _ := json.Marshal(d.Node.Attrs["checks"])
+	if string(got) != `["go test ./..."]` {
+		t.Fatalf("checks: %s", got)
+	}
+}
+
+// The codes in the lists are for the planner: what the user reads has the words. The
+// real model wrote "（S6 保留為最終目標）" into a goal.
+func TestCodesDoNotReachTheUser(t *testing.T) {
+	ctx := context.Background()
+	en, st := setup(t)
+	raw, _ := json.Marshal(map[string]any{"id": "codereq", "type": "Request", "attrs": map[string]any{"text": "刪帳號，檔案傳到 S3"}})
+	if _, err := en.Execute(ctx, events.ActorUser, []engine.Command{{Type: engine.CreateNode, Payload: raw}}); err != nil {
+		t.Fatal(err)
+	}
+	rel := &tig.Relations{Sentences: []tig.Sentence{
+		{Path: "README.md", Line: 1, Text: "會員可以登入。", Hash: "a"},
+		{Path: "README.md", Line: 2, Text: "會員可以刪除帳號。", Hash: "b"},
+		{Path: "README.md", Line: 3, Text: "會員可以換密碼。", Hash: "c"},
+	}}
+	out := `{"goal":"先做一部分（S2 保留為最終目標），S3 也要","risk":"low","degree":"small","sentences":[{"text":"S2 之前先確認。","under":"帳號"}],"related":["S2"],"files":[],
+		"doneWhen":["S1 不受影響","S99 沒有這個代號"],"verifyHow":[],"checks":[],
+		"questions":[{"text":"S2 要怎麼處理？","options":["留著 S2","不留"]}],"gaps":[],"base":{"kind":"accepted","on":""}}`
+	csID, _, err := plan.Propose(ctx, &scripted{answer: out}, en, st, plan.Input{RequestID: "codereq", Text: "刪帳號，檔案傳到 S3", Relations: rel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := en.Projection().Detail(csID)
+	got, _ := json.Marshal(d.Node.Attrs)
+	text := string(got)
+	for _, want := range []string{
+		"先做一部分（「會員可以刪除帳號。」 保留為最終目標），S3 也要", // S3 is the user's own word
+		"「會員可以刪除帳號。」 之前先確認。",
+		"「會員可以登入。」 不受影響",
+		"S99 沒有這個代號",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("no %q in %s", want, text)
+		}
+	}
+	var q string
+	en.Projection().Read(func(g *graph.Graph, _ int64) {
+		for _, n := range g.Nodes() {
+			if n.Type == "Question" {
+				q = fmt.Sprint(n.Attrs["text"], n.Attrs["options"])
+			}
+		}
+	})
+	if strings.Contains(q, "S2") || !strings.Contains(q, "「會員可以刪除帳號。」 要怎麼處理") {
+		t.Fatal(q)
+	}
+}
+
+func TestBase(t *testing.T) {
+	ctx := context.Background()
+	command := func(typ string, rev int, payload any) engine.Command {
+		raw, _ := json.Marshal(payload)
+		return engine.Command{Type: typ, ExpectedRevision: rev, Payload: raw}
+	}
+	answer := func(base string, files string) string {
+		return `{"goal":"乙","risk":"low","degree":"small","sentences":[],"related":[],"files":[` + files + `],"doneWhen":[],"verifyHow":[],"questions":[],"gaps":[]` + base + `}`
+	}
+	cases := []struct {
+		name, base, files string
+		kind, on          string
+		warn              bool
+	}{
+		{"nothing said, nothing shared", "", "", plan.BaseAccepted, "", false},
+		{"nothing said, same file", "", `"src/a.go"`, plan.BaseCandidate, "older", false},
+		{"on top", `,"base":{"kind":"candidate","on":"C1"}`, "", plan.BaseCandidate, "older", false},
+		{"instead", `,"base":{"kind":"alternative","on":"C1"}`, `"src/a.go"`, plan.BaseAlternative, "older", false},
+		{"independent, same file", `,"base":{"kind":"accepted","on":""}`, `"src/a.go"`, plan.BaseAccepted, "", true},
+		{"not there", `,"base":{"kind":"candidate","on":"C9"}`, "", plan.BaseAccepted, "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			en, st := setup(t)
+			if _, err := en.Execute(ctx, events.ActorTealPrint, []engine.Command{
+				command(engine.CreateNode, 0, map[string]any{"id": "older", "type": "ChangeSet", "attrs": map[string]any{
+					"goal": "甲", "status": policy.StatusBuilt, "candidate": true, "set": map[string]any{"files": []string{"src/a.go"}},
+				}}),
+				command(engine.CreateNode, 0, map[string]any{"id": "gone", "type": "ChangeSet", "attrs": map[string]any{
+					"goal": "已經進專案", "status": policy.StatusBuilt, "candidate": true, "merged": true, "set": map[string]any{"files": []string{"src/a.go"}},
+				}}),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s := &scripted{answer: answer(c.base, c.files)}
+			id, _, err := plan.Propose(ctx, s, en, st, plan.Input{RequestID: "req", Text: "乙", Files: []string{"src/a.go"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(s.prompt, "C1 [等使用者接受] 甲（src/a.go）") || strings.Contains(s.prompt, "已經進專案") {
+				t.Fatalf("the pool:\n%s", s.prompt)
+			}
+			d, _ := en.Projection().Detail(id)
+			b := plan.BaseOf(&d.Node)
+			warnings, _ := d.Node.Attrs["warnings"].([]any)
+			warned := len(warnings) > 0
+			if b.Kind != c.kind || b.On != c.on || warned != c.warn {
+				t.Fatalf("%+v warnings %v", b, d.Node.Attrs["warnings"])
+			}
+		})
 	}
 }

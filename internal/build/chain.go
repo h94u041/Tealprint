@@ -12,6 +12,7 @@ import (
 	"tealprint/internal/events"
 	"tealprint/internal/graph"
 	"tealprint/internal/ids"
+	"tealprint/internal/plan"
 	"tealprint/internal/policy"
 )
 
@@ -51,6 +52,7 @@ func Prerequisites(g *graph.Graph, csID string) []Prereq {
 		return nil
 	}
 	mine := setFiles(me)
+	base := plan.BaseOf(me)
 	var out []Prereq
 	for _, other := range g.Nodes() {
 		if other.Type != "ChangeSet" || other.ID == csID || !before(other, me) {
@@ -59,6 +61,14 @@ func Prerequisites(g *graph.Graph, csID string) []Prereq {
 		status := str(other.Attrs["status"])
 		failed := status == policy.StatusFailed
 		if !pending(status) && !failed {
+			continue
+		}
+		// What it stands on decides, when it says: the one it goes on top of, and
+		// nothing else. Saying nothing (from before there was a pool) goes by the files.
+		if base.Kind != "" {
+			if base.Kind == plan.BaseCandidate && base.On == other.ID {
+				out = append(out, Prereq{ID: other.ID, Goal: str(other.Attrs["goal"]), Why: "這次接在它上面", Failed: failed})
+			}
 			continue
 		}
 		var shared []string
@@ -84,11 +94,10 @@ func Prerequisites(g *graph.Graph, csID string) []Prereq {
 var chainWait = 2 * time.Second
 
 // waitTurn holds a construction until nothing it needs is unfinished and
-// there is a place for it (並行施工: inPlace says it builds in the project
-// folder). While it waits its ChangeSet says for what (waitingFor, or
-// waitingSlot: how many are building at once), for the screen. ok is false
-// when the construction is no longer approved (withdrawn) or ctx ends.
-func (r *Runner) waitTurn(ctx context.Context, p Project, csID string) (inPlace, ok bool) {
+// there is a place for it (並行施工). While it waits its ChangeSet says for what
+// (waitingFor, or waitingSlot: how many are building at once), for the screen. It
+// returns false when the construction is no longer approved (withdrawn) or ctx ends.
+func (r *Runner) waitTurn(ctx context.Context, p Project, csID string) bool {
 	shown := ""
 	defer func() {
 		if shown != "" {
@@ -105,13 +114,13 @@ func (r *Runner) waitTurn(ctx context.Context, p Project, csID string) (inPlace,
 			pre = Prerequisites(g, csID)
 		})
 		if status != policy.StatusApproved {
-			return false, false
+			return false
 		}
 		full := 0
 		if len(pre) == 0 {
 			var free bool
-			if inPlace, free, full = r.take(p); free {
-				return inPlace, true
+			if free, full = r.take(p); free {
+				return true
 			}
 		}
 		if key := fmt.Sprint(pre, full); key != shown {
@@ -120,7 +129,7 @@ func (r *Runner) waitTurn(ctx context.Context, p Project, csID string) (inPlace,
 		}
 		select {
 		case <-ctx.Done():
-			return false, false
+			return false
 		case <-r.wake(p.ID):
 		case <-time.After(chainWait):
 		}

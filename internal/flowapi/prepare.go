@@ -155,7 +155,7 @@ func (h handlers) checkRequire(w http.ResponseWriter, r *http.Request) {
 	if !h.gateCommand(w, r, p, v, need.Check, req.Allow, purposeCheck) {
 		return
 	}
-	c := checkOne(r.Context(), p, i, need, true)
+	c := checkOne(r.Context(), h.tryIn(r.Context(), p, v), i, need, true)
 	c.AI = i >= len(spec.Requires)
 	api.WriteJSON(w, http.StatusOK, map[string]any{"check": c})
 }
@@ -178,7 +178,7 @@ func (h handlers) installRequire(w http.ResponseWriter, r *http.Request) {
 	if !h.gateCommand(w, r, p, v, need.Install, req.Allow, purposeInstall) {
 		return
 	}
-	err := h.d.Verify.Start(h.d.Background, verify.Job{ID: installID(v.ID, i), Project: p.ID, Root: p.Root, Kind: verify.KindCommand,
+	err := h.d.Verify.Start(h.d.Background, verify.Job{ID: installID(v.ID, i), Project: p.ID, Root: h.tryIn(r.Context(), p, v).Root, Kind: verify.KindCommand,
 		Command: need.Install, Env: hands.Env()})
 	if errors.Is(err, verify.ErrRunning) {
 		api.WriteError(w, http.StatusConflict, errors.New("正在安裝"))

@@ -36,6 +36,13 @@ func TestLabelAndRevertChanges(t *testing.T) {
 	}
 	marks, _ := build.ReadMarks(ctx, en.Log())
 	dmg, menu, install := marks[0], marks[1], marks[2]
+	// Still a candidate: nothing is in the project to take back.
+	if c, _, err := build.CheckRevert(ctx, p, menu.Seq); err != nil || c.Cannot == "" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if err := build.Merge(ctx, p, "cs", false); err != nil {
+		t.Fatal(err)
+	}
 	if dmg.Label() != "修改 src/combat/damage.ts" {
 		t.Errorf("auto label = %q", dmg.Label())
 	}

@@ -18,7 +18,7 @@ import (
 )
 
 func TestCheck(t *testing.T) {
-	ok := []mcpsrc.Source{{Name: "tig", Command: "tigprint", Args: []string{"mcp"}}, {Name: "docs", URL: "https://example.com/mcp"}}
+	ok := []mcpsrc.Source{{Name: "tig", Command: "tigwx", Args: []string{"mcp"}}, {Name: "docs", URL: "https://example.com/mcp"}}
 	if err := mcpsrc.Check(ok); err != nil {
 		t.Fatal(err)
 	}
@@ -91,12 +91,12 @@ func TestConnectAndCall(t *testing.T) {
 	}
 }
 
-// A real local source: tig's own server (`tigprint mcp`) over stdio, in a
-// folder with a tig. Runs only when TEALPRINT_TIGPRINT names the binary.
+// A real local source: tig's own server (`tigwx mcp`) over stdio, in a
+// folder with a tig. Runs only when TEALPRINT_TIGWX names the binary.
 func TestStdioTig(t *testing.T) {
-	exe := os.Getenv("TEALPRINT_TIGPRINT")
+	exe := os.Getenv("TEALPRINT_TIGWX")
 	if exe == "" {
-		t.Skip("set TEALPRINT_TIGPRINT to a tigprint binary")
+		t.Skip("set TEALPRINT_TIGWX to a tigwx binary")
 	}
 	root := t.TempDir()
 	os.WriteFile(filepath.Join(root, "README.md"), []byte("# Demo\n\nA demo.\n"), 0o644)

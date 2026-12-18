@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/h94u041/tig"
 
@@ -32,9 +34,77 @@ func MainDoc(root string) string {
 	return c.Root
 }
 
+// Seed writes the main document of a project that has none, so tig's chain has
+// its start from the moment the project is opened. It is only the project's
+// title and not a version: 開始問答 still writes the first one, and the
+// document still waits for it. A main document that was written and then
+// removed stays removed. It reports whether it wrote the file.
+func Seed(ctx context.Context, en *engine.Engine, root, name string) (bool, error) {
+	main := MainDoc(root)
+	full := filepath.Join(root, filepath.FromSlash(main))
+	if _, err := os.Stat(full); !errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	var doc *graph.Node
+	en.Projection().Read(func(g *graph.Graph, _ int64) {
+		if n := ProjectDoc(g); n != nil {
+			c := *n
+			doc = &c
+		}
+	})
+	if doc != nil && version(doc) > 0 {
+		return false, nil
+	}
+	text := SeedText(name)
+	// The node first: a Sync between the two must not take the file in as yours.
+	if doc == nil {
+		if _, err := en.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.CreateNode, 0, map[string]any{"id": ids.New(), "type": "Document", "attrs": map[string]any{
+			"name": "專案工作文檔", "kind": KindProject, "path": main, "status": StatusNew, "seed": text,
+		}})}); err != nil {
+			return false, err
+		}
+	} else if _, err := en.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.UpdateNode, doc.Revision, map[string]any{"id": doc.ID, "attrs": map[string]any{"seed": text}})}); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(full, []byte(text), 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SeedText is the main document Seed writes: the project's name as its title.
+func SeedText(name string) string {
+	name = strings.TrimSpace(strings.ReplaceAll(name, "\n", " "))
+	if name == "" {
+		name = "專案"
+	}
+	return "# " + name + "\n"
+}
+
+// takeSeedEdit takes in the title Seed wrote once you have written in it
+// yourself, before any questions: that is your first version.
+func takeSeedEdit(ctx context.Context, en *engine.Engine, objects store.Objects, root string, n graph.Node) error {
+	seed := str(n.Attrs["seed"])
+	if seed == "" || n.Attrs["status"] == StatusAsking || n.Attrs["status"] == StatusWriting {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(str(n.Attrs["path"]))))
+	if err != nil || sameWords(seed, string(data)) {
+		return nil
+	}
+	_, err = record(ctx, en, objects, n, string(data), events.ActorUser, "從專案裡的檔案讀入")
+	return err
+}
+
 // InferredDoc is where a project's guesses wait: sentences an AI inferred, which
 // are not the design until you agree with them.
 const InferredDoc = ".tealprint/inferred.md"
+
+// ActionsDoc keeps the buttons that were pressed, to press them again.
+const ActionsDoc = ".tealprint/actions.md"
 
 // InferredDocOf is the project's inferred document.
 func InferredDocOf(root string) string {
@@ -68,6 +138,8 @@ func Refresh(ctx context.Context, en *engine.Engine, objects store.Objects, root
 		case MainDoc(root):
 		case InferredDocOf(root):
 			name, kind = "推測文檔", KindInferred
+		case ActionsDoc:
+			name, kind = "按鍵", KindActions
 		default:
 			return nil
 		}
@@ -83,8 +155,66 @@ func Refresh(ctx context.Context, en *engine.Engine, objects store.Objects, root
 	if version(doc) == 0 && doc.Attrs["status"] == StatusAsking {
 		return nil // its questions are still out: the first version comes from the answers
 	}
+	if seed := str(doc.Attrs["seed"]); version(doc) == 0 && seed != "" && sameWords(seed, string(data)) {
+		return nil // marks on the title Seed wrote: still nothing written
+	}
 	_, err = record(ctx, en, objects, *doc, string(data), actor, reason)
 	return err
+}
+
+// TakeIn makes the documents the chain reads into documents of the project. A
+// detail document is written by hand or by an agent, so nothing else would ever
+// bring it in; once in, an edit to it is a version like any other. Its first
+// version is what it says now.
+func TakeIn(ctx context.Context, en *engine.Engine, objects store.Objects, root string, paths []string) error {
+	known := map[string]bool{}
+	en.Projection().Read(func(g *graph.Graph, _ int64) {
+		for _, n := range g.Nodes() {
+			if n.Type == "Document" {
+				known[str(n.Attrs["path"])] = true
+			}
+		}
+	})
+	for _, doc := range paths {
+		if known[doc] {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(doc)))
+		if err != nil {
+			continue
+		}
+		id := ids.New()
+		if _, err := en.Execute(ctx, events.ActorTealPrint, []engine.Command{command(engine.CreateNode, 0, map[string]any{"id": id, "type": "Document", "attrs": map[string]any{
+			"name": titleOf(string(data), doc), "kind": KindDetail, "path": doc, "status": StatusWriting,
+		}})}); err != nil {
+			return err
+		}
+		d, ok := en.Projection().Detail(id)
+		if !ok {
+			continue
+		}
+		if _, err := record(ctx, en, objects, d.Node, string(data), events.ActorTealPrint, "從文檔鏈讀入"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// titleOf is what a document calls itself: its first heading, else its file's name.
+func titleOf(text, doc string) string {
+	fence := false
+	for _, line := range strings.Split(text, "\n") {
+		if t := strings.TrimSpace(line); strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			fence = !fence
+			continue
+		}
+		if !fence && strings.HasPrefix(line, "#") {
+			if t := strings.TrimSpace(strings.TrimLeft(line, "#")); t != "" {
+				return t
+			}
+		}
+	}
+	return path.Base(doc)
 }
 
 // MoveMain points the project's main document at another path. A file at the

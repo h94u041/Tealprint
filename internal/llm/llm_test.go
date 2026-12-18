@@ -163,7 +163,8 @@ func TestPresetReusesHandAddedProvider(t *testing.T) {
 
 // A Claude subscription is used only through Claude Code: a pasted
 // subscription token or the local Claude Code login sends every call there,
-// with no model (Claude Code's own default); an API key goes back to the API.
+// with the model you chose (none chosen: Claude Code's own default, never one
+// TealPrint picks); an API key goes back to the API.
 func TestSubscriptionGoesThroughClaudeCode(t *testing.T) {
 	ctx := context.Background()
 	g, err := llm.NewGateway(filepath.Join(t.TempDir(), "llm.json"), memory.New(), echo{"anthropic"}, echo{"openai-compatible"}, echo{llm.KindClaudeCode})
@@ -174,7 +175,7 @@ func TestSubscriptionGoesThroughClaudeCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp, err := g.Complete(ctx, llm.Request{Task: llm.TaskPlan})
-	if err != nil || resp.Text != "|sk-ant-oat01-abc|plan" {
+	if err != nil || resp.Text != "claude-sonnet-5-5|sk-ant-oat01-abc|plan" {
 		t.Fatalf("subscription call: %+v %v", resp, err)
 	}
 	v := g.View()
@@ -193,15 +194,38 @@ func TestSubscriptionGoesThroughClaudeCode(t *testing.T) {
 	if err := g.UsePreset("anthropic/opus-5.5", nil); err != nil {
 		t.Fatal(err)
 	}
-	if resp, _ := g.Complete(ctx, llm.Request{Task: llm.TaskPlan}); resp.Text != "|sk-ant-oat01-abc|plan" {
+	if resp, _ := g.Complete(ctx, llm.Request{Task: llm.TaskPlan}); resp.Text != "claude-opus-5-5|sk-ant-oat01-abc|plan" {
 		t.Fatalf("after preset: %+v", resp)
 	}
-	// The local login needs no key.
+	// The local login needs no key; with no model chosen, Claude Code's own.
 	if err := g.PutProvider(llm.ProviderSettings{Name: "claude", Kind: "anthropic", Auth: llm.AuthClaudeLogin}, ptr("")); err != nil {
 		t.Fatal(err)
 	}
 	if resp, err := g.Complete(ctx, llm.Request{Task: llm.TaskPlan}); err != nil || resp.Text != "||plan" {
 		t.Fatalf("login call: %+v %v", resp, err)
+	}
+	if m := g.ClaudeCodeModel(llm.TaskBuild); m != "" {
+		t.Fatalf("no model chosen, yet %q", m)
+	}
+	// The model chosen in the menu (a route) goes along, for every kind of work
+	// (2026-11-22: it was dropped, and Claude Code ran its own default instead).
+	for _, task := range []string{llm.TaskPlan, llm.TaskBuild, llm.TaskChat} {
+		if err := g.SetRoute(task, llm.Route{Provider: "claude", Model: "claude-opus-5-5"}); err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := g.Complete(ctx, llm.Request{Task: task}); err != nil || resp.Text != "claude-opus-5-5||"+task {
+			t.Fatalf("%s with a chosen model: %+v %v", task, resp, err)
+		}
+	}
+	if m := g.ClaudeCodeModel(llm.TaskBuild); m != "claude-opus-5-5" {
+		t.Fatalf("the Claude Code builder would get %q", m)
+	}
+	// A call that names its model (the session's) wins.
+	if resp, _ := g.Complete(ctx, llm.Request{Task: llm.TaskBuild, Model: "claude-sonnet-5-5"}); resp.Text != "claude-sonnet-5-5||build" {
+		t.Fatalf("the session's model: %+v", resp)
+	}
+	for _, task := range []string{llm.TaskPlan, llm.TaskBuild, llm.TaskChat} {
+		g.SetRoute(task, llm.Route{})
 	}
 	// An API key goes back to the API.
 	if err := g.PutProvider(llm.ProviderSettings{Name: "claude", Kind: "anthropic"}, ptr("sk-ant-api03-xyz")); err != nil {

@@ -3,6 +3,7 @@ import { Browser } from "@wailsio/runtime";
 import type { AgentCommand, AgentInfo, AgentRun, CoreClient } from "../api/client";
 import Markdown from "../Markdown";
 import { composing } from "./ime";
+import { errorWords } from "./errors";
 
 // The agent's commands (R1–R4): one place that runs them on the project's
 // conversation — asking first unless the command is on the project's list,
@@ -77,7 +78,7 @@ export function AgentProvider(props: { client: CoreClient | null; version: unkno
         props.onRan();
       }
     } catch (e) {
-      setResult({ line, error: String(e) });
+      setResult({ line, error: errorWords(e) });
     } finally {
       setRunning(null);
       if (alwaysToo) load();
@@ -101,7 +102,7 @@ export function AgentProvider(props: { client: CoreClient | null; version: unkno
       }
     } catch (e) {
       setPanel(false);
-      setResult({ line: "Remote Control", error: String(e) });
+      setResult({ line: "Remote Control", error: errorWords(e) });
     } finally {
       setStarting(false);
     }
@@ -111,7 +112,7 @@ export function AgentProvider(props: { client: CoreClient | null; version: unkno
   const answer = (id: string, allow: boolean) =>
     client
       ?.answerRemote(id, allow)
-      .catch((e) => setResult({ line: "Remote Control", error: String(e) }))
+      .catch((e) => setResult({ line: "Remote Control", error: errorWords(e) }))
       .finally(load);
 
   const commandOf = (text: string) => {

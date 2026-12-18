@@ -201,7 +201,7 @@ func classify(err error) error {
 	case strings.Contains(low, "quota") || strings.Contains(low, "rate limit") || strings.Contains(low, "429"):
 		return fmt.Errorf("%w (%v)", llm.ErrRateLimited, err)
 	case strings.Contains(low, "login") || strings.Contains(low, "auth") || strings.Contains(low, "credential"):
-		return fmt.Errorf("%w (%v)", llm.ErrBadKey, err)
+		return fmt.Errorf("%w (Gemini CLI: %v)", llm.ErrNotLoggedIn, err)
 	}
 	return err
 }

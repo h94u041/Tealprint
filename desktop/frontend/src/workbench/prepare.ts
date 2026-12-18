@@ -1,30 +1,7 @@
-import type { CheckOut, RunStatus, Verification } from "../api/client";
+import type { CheckOut, RunStatus } from "../api/client";
 
-// Getting a verification ready and showing it (spec 29): what pops out when
-// it runs, and the next step while something it needs is missing.
-
-/** What a verification shows once it runs. */
-export type Shows =
-  | "output" // TealPrint's output window
-  | "console" // a console window of its own (you type into it)
-  | "browser" // a new window of your default browser
-  | "app" // the program's own window
-  | "none"; // steps: followed on the verification page
-
-export function shows(v: Pick<Verification, "kind" | "interactive" | "open">): Shows {
-  switch (v.kind) {
-    case "command":
-      return v.interactive ? "console" : "output";
-    case "service":
-      return v.open ? "browser" : "output";
-    case "app":
-      return "app";
-    case "open":
-      return "browser";
-    default:
-      return "none";
-  }
-}
+// Getting a verification ready (spec 29): the next step while something it
+// needs is missing.
 
 /** The next step while getting a verification ready. */
 export type Step =

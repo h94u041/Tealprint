@@ -77,13 +77,13 @@ func (p Project) Tig() *tig.Repo {
 	} else {
 		ledger = filepath.Join(filepath.Dir(objects), "ledger")
 	}
-	return &tig.Repo{Root: p.Root, Skip: p.Skip, Objects: tigObjects{own: tig.Dir(objects), home: p.Objects}, Dir: dir, LedgerDir: ledger}
+	return &tig.Repo{Root: p.Root, Skip: withoutFootprints(p.Skip), Objects: tigObjects{own: tig.Dir(objects), home: p.Objects}, Dir: dir, LedgerDir: ledger}
 }
 
 // homeTig is the snapshots kept in TealPrint's home.
 func (p Project) homeTig() *tig.Repo {
 	adoptOldHead(p.Cache)
-	return &tig.Repo{Root: p.Root, Skip: p.Skip, Objects: p.Objects, Dir: p.Cache}
+	return &tig.Repo{Root: p.Root, Skip: withoutFootprints(p.Skip), Objects: p.Objects, Dir: p.Cache}
 }
 
 // adoptOldHead carries the head over from where TealPrint kept it before tig
@@ -110,6 +110,9 @@ type TigStatus struct {
 	HasFiles bool   `json:"hasFiles"`
 	Commits  int    `json:"commits"`
 	Baseline string `json:"baseline,omitempty"` // the short ID of the baseline commit
+	// Unconfirmed is the correspondences written down that nobody has agreed with:
+	// they count in Commits and match nothing yet.
+	Unconfirmed int `json:"unconfirmed,omitempty"`
 }
 
 // StatusOfTig reads the project's status.
@@ -129,31 +132,80 @@ func StatusOfTig(ctx context.Context, p Project) (TigStatus, error) {
 	}
 	all := commits.All()
 	st.Commits = len(all)
+	l, err := p.Tig().Ledger(ctx)
+	if err != nil {
+		return st, err
+	}
+	agreed := map[string]bool{}
+	for _, i := range l.Intents() {
+		for _, e := range l.LinksOf(i.ID) {
+			if l.LinkState(e) == tig.LinkConfirmed {
+				agreed[e.Work] = true
+			}
+		}
+	}
 	for _, w := range all {
-		if w.Result == tig.ResultBaseline {
+		switch {
+		case w.Result == tig.ResultBaseline:
 			st.Baseline = commits.Short(w.ID)
+		case w.Result == tig.ResultDescribed && !agreed[w.ID]:
+			st.Unconfirmed++
 		}
 	}
 	return st, nil
 }
 
 // JoinTig gives the project its .tig. It writes no document: documents and
-// commits come with the constructions after it. With baseline, what the
-// project already is becomes one commit that later sentences can name.
-func JoinTig(ctx context.Context, p Project, baseline bool, actor string) (TigStatus, error) {
-	if err := tig.Open(p.Root).Init(tig.Config{Root: docs.MainDoc(p.Root), Inferred: docs.InferredDoc}); err != nil {
+// commits come with the constructions after it. With force, you say it all at
+// once: what the project already is becomes one commit, and every line of the
+// documents gets a mark and goes with it.
+func JoinTig(ctx context.Context, p Project, force bool, actor string) (TigStatus, error) {
+	if err := tig.Open(p.Root).Init(tigConfig(p)); err != nil {
+		return TigStatus{}, err
+	}
+	if err := keepOutside(p); err != nil {
 		return TigStatus{}, err
 	}
 	repo := p.Tig()
 	if _, _, err := repo.Take(ctx, tig.ReasonOpen, actor); err != nil {
 		return TigStatus{}, err
 	}
-	if baseline {
-		if _, err := repo.Baseline(ctx, BaselineIntent, actor); err != nil {
+	if force {
+		res, err := repo.InitForce(ctx, tig.InitForceInput{Config: tigConfig(p), Baseline: BaselineIntent, By: tig.ByHuman, Actor: actor})
+		if err != nil {
 			return TigStatus{}, err
 		}
+		if err := recordMarked(ctx, p, res.Docs, actor, "全部算成一個 hashid，每一行寫上行標記"); err != nil {
+			return TigStatus{}, err
+		}
+		ForgetPicture(p)
 	}
 	return StatusOfTig(ctx, p)
+}
+
+// tigConfig is a new project's. What TealPrint writes about its constructions is not
+// part of the project's design, and anything reading this .tig has to know that too.
+func tigConfig(p Project) tig.Config {
+	return tig.Config{Root: docs.MainDoc(p.Root), Inferred: docs.InferredDoc, Outside: []string{docs.WorkDir, docs.FootprintDir, docs.ActionsDoc}}
+}
+
+// keepOutside adds those to a project that joined before they were there.
+func keepOutside(p Project) error {
+	repo := tig.Open(p.Root)
+	cfg, err := repo.Config()
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, dir := range []string{docs.WorkDir, docs.FootprintDir, docs.ActionsDoc} {
+		if !slices.Contains(cfg.Outside, dir) {
+			cfg.Outside, changed = append(cfg.Outside, dir), true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return repo.SetConfig(cfg)
 }
 
 // SetMainDoc changes which document is the main one.
@@ -323,9 +375,8 @@ func bindGroups(goal string, changed []string, b Binding) []BindCommit {
 // writeCommits writes the construction's commits on top of its two snapshots,
 // the hashids into the sentences, and the folds. Failing here does not fail
 // the construction: the code is there, what is missing is its binding.
-func (r *Runner) writeCommits(ctx context.Context, p Project, csID string, before, after Snapshot, changed []string, b Binding) (refs []CommitRef, written []string, err error) {
+func writeCommits(ctx context.Context, p Project, csID, actor string, before, after Snapshot, changed []string, b Binding) (refs []CommitRef, written []string, err error) {
 	repo := p.Tig()
-	actor := actorOf(r.builderFor(p))
 	smooth := p.Decide != nil
 	// The construction may have edited documents: their lines first, so what
 	// Mark finds is what the documents say now.
@@ -387,7 +438,7 @@ func (r *Runner) writeCommits(ctx context.Context, p Project, csID string, befor
 	// 暢通 (W1) answered for you already: its work stands without another look.
 	if smooth {
 		for _, w := range works {
-			if _, err := repo.Accept(ctx, tig.AcceptInput{Work: w.ID, State: tig.WorkAccepted, By: tig.ByAI, Via: tig.ViaSmooth, Actor: actor, Reason: "暢通模式"}); err != nil {
+			if _, err := repo.Accept(ctx, tig.AcceptInput{Work: w.ID, State: tig.WorkAccepted, By: tig.ByAI, Via: ViaSmooth, Actor: actor, Reason: "暢通模式"}); err != nil {
 				problems = append(problems, err)
 			}
 		}
@@ -409,9 +460,9 @@ func (r *Runner) writeCommits(ctx context.Context, p Project, csID string, befor
 	}
 	bound := map[string]bool{}
 	mark := func(doc, text, under string, ids []string) {
-		in := tig.MarkInput{Path: doc, Sentence: text, Under: under, IDs: ids, Inferred: true, By: tig.ByAI, Via: tig.ViaBuilder, Actor: actor}
+		in := tig.MarkInput{Path: doc, Sentence: text, Under: under, IDs: ids, Inferred: true, By: tig.ByAI, Via: ViaBuilder, Actor: actor}
 		if smooth {
-			in.Inferred, in.State, in.Via = false, tig.IntentConfirmed, tig.ViaSmooth
+			in.Inferred, in.State, in.Via = false, tig.IntentConfirmed, ViaSmooth
 		}
 		m, err := repo.Mark(ctx, in)
 		if err != nil {

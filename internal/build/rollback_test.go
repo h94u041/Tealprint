@@ -24,6 +24,9 @@ func TestRollBackOneBlock(t *testing.T) {
 	if err := r.Build(ctx, p, "cs"); err != nil {
 		t.Fatal(err)
 	}
+	if err := build.Merge(ctx, p, "cs", false); err != nil {
+		t.Fatal(err)
+	}
 	build.ForgetPicture(p)
 	// Someone adds a line to the same file later: it must survive the rollback.
 	write(t, dir, "src/combat/damage.ts", "export const crit = 2;\nexport const later = true;\n")

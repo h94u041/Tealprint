@@ -28,7 +28,8 @@ const (
 	// TaskUnderstand reads a project to explain it: the outline when it is taken
 	// over, and the deep analysis of one block.
 	TaskUnderstand = "understand"
-	// TaskVerify reads a failed verification's output: something missing, or the program's fault?
+	// TaskVerify reads a failed verification's output (something missing, or the
+	// program's fault?) and is the independent reading of a finished construction.
 	TaskVerify = "verify"
 	// TaskTranscribe turns what you say (F9) into text; a route's model is the speech model.
 	TaskTranscribe = "transcribe"
@@ -504,16 +505,41 @@ func (g *Gateway) save() error {
 	return os.Rename(tmp, g.path)
 }
 
-// Complete sends req to the provider routed for req.Task (or the default).
-func (g *Gateway) Complete(ctx context.Context, req Request) (Response, error) {
-	g.mu.RLock()
-	route, ok := g.settings.Routes[req.Task]
-	if !ok && req.Task == TaskChat {
+// routeFor is where a task's calls go: its route, 對話 where 規劃 goes until
+// it has its own, else the default service. g.mu is held.
+func (g *Gateway) routeFor(task string) Route {
+	route, ok := g.settings.Routes[task]
+	if !ok && task == TaskChat {
 		route, ok = g.settings.Routes[TaskPlan]
 	}
 	if !ok {
 		route = Route{Provider: g.settings.Default}
 	}
+	return route
+}
+
+// ClaudeCodeModel is the model chosen for a task when its calls go through
+// Claude Code (the route's, else the service's own); "" when none is chosen
+// or the task goes elsewhere. For what runs Claude Code itself (the Claude
+// Code builder), so it gets the same model as everything else.
+func (g *Gateway) ClaudeCodeModel(task string) string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	route := g.routeFor(task)
+	ps, found := g.find(route.Provider)
+	if !found || !(ps.Kind == KindClaudeCode || ps.ViaClaudeCode()) {
+		return ""
+	}
+	if route.Model != "" {
+		return route.Model
+	}
+	return ps.Model
+}
+
+// Complete sends req to the provider routed for req.Task (or the default).
+func (g *Gateway) Complete(ctx context.Context, req Request) (Response, error) {
+	g.mu.RLock()
+	route := g.routeFor(req.Task)
 	ps, found := g.find(route.Provider)
 	g.mu.RUnlock()
 	if !found {
@@ -555,11 +581,11 @@ func (g *Gateway) call(ctx context.Context, ps ProviderSettings, model string, r
 	if model == "" {
 		model = ps.Model
 	}
-	if model == "" {
+	// Claude Code gets the model you chose (the route's, the call's, or the
+	// service's own) as --model; with none, its own default (its settings), never
+	// one TealPrint picks for you.
+	if model == "" && kind != KindClaudeCode {
 		model = p.DefaultModel()
-	}
-	if kind == KindClaudeCode {
-		model = "" // Claude Code's own default model
 	}
 	tap.Begin(Call{Task: req.Task, Provider: ps.Name, Model: model, Sent: Sent(req)})
 	resp, err := g.callProvider(ctx, ps, p, model, req)

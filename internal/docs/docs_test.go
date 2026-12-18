@@ -141,6 +141,42 @@ func TestProjectDocumentIsAskedThenWritten(t *testing.T) {
 	}
 }
 
+// tig writing its marks is not anyone editing the document.
+func TestOnlyMarksChangingIsNotAnEdit(t *testing.T) {
+	ctx := context.Background()
+	en, st, root := setup(t)
+	path := filepath.Join(root, ".tealprint", "tealprint.md")
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	write := func(s string) []docs.Edit {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		edits, err := docs.Sync(ctx, en, st, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return edits
+	}
+	write("# 遊戲\n\n可以存檔。  \n\n| a | b |\n")
+	for _, c := range []struct {
+		what, content string
+		marksOnly     bool
+	}{
+		{"a mark added", "# 遊戲\n\n可以存檔。 <tig l=\"05df3c\"/>\n\n| a | b |\n", true},
+		{"a mark changed, with n", "# 遊戲\n\n可以存檔。 <tig l=\"6f966a\" n=\"2\"/>\n\n| a | b |\n", true},
+		{"a mark in a table", "# 遊戲\n\n可以存檔。 <tig l=\"6f966a\" n=\"2\"/>\n\n| a | b <tig l=\"4ab628\"/> |\n", true},
+		{"marks taken out", "# 遊戲\n\n可以存檔。\n\n| a | b |\n", true},
+		{"a word changed, with a mark", "# 遊戲\n\n可以讀檔。 <tig l=\"05df3c\"/>\n\n| a | b |\n", false},
+		{"a line added", "# 遊戲\n\n可以讀檔。 <tig l=\"05df3c\"/>\n\n連線對戰。\n\n| a | b |\n", false},
+	} {
+		edits := write(c.content)
+		if len(edits) != 1 || edits[0].MarksOnly != c.marksOnly {
+			t.Errorf("%s: %+v", c.what, edits)
+		}
+	}
+}
+
 // A document written by someone else (or cloned) is taken in.
 func TestAnExistingProjectDocumentIsTakenIn(t *testing.T) {
 	ctx := context.Background()
@@ -154,6 +190,78 @@ func TestAnExistingProjectDocumentIsTakenIn(t *testing.T) {
 	en.Projection().Read(func(g *graph.Graph, _ int64) { ok = docs.Written(g) })
 	if !ok {
 		t.Fatal("the existing document was not taken in")
+	}
+}
+
+// A new project gets its main document when it is opened: only its title, not
+// a version, so 開始問答 still writes the first one.
+func TestANewProjectGetsItsMainDocument(t *testing.T) {
+	ctx := context.Background()
+	en, st, root := setup(t)
+	path := filepath.Join(root, ".tealprint", "tealprint.md")
+	if wrote, err := docs.Seed(ctx, en, root, "Catsyphus"); err != nil || !wrote {
+		t.Fatalf("seed = %v %v", wrote, err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "# Catsyphus\n" {
+		t.Fatalf("main document = %q", data)
+	}
+	project := func() graph.Node {
+		var n graph.Node
+		en.Projection().Read(func(g *graph.Graph, _ int64) {
+			if d := docs.ProjectDoc(g); d != nil {
+				n = *d
+			}
+		})
+		return n
+	}
+	written := func() bool {
+		var ok bool
+		en.Projection().Read(func(g *graph.Graph, _ int64) { ok = docs.Written(g) })
+		return ok
+	}
+	if d := project(); d.Attrs["status"] != docs.StatusNew || d.Attrs["version"] != nil {
+		t.Fatalf("the document: %v", d.Attrs)
+	}
+	// Not taken in as yours, not even with tig's mark on the title.
+	os.WriteFile(path, []byte("# Catsyphus <tig l=\"05df3c\"/>\n"), 0o644)
+	if edits, err := docs.Sync(ctx, en, st, root); err != nil || len(edits) != 0 || written() {
+		t.Fatalf("sync took the title in: %+v %v", edits, err)
+	}
+	if err := docs.Refresh(ctx, en, st, root, ".tealprint/tealprint.md", events.ActorTealPrint, "同步文檔的行標記"); err != nil || written() {
+		t.Fatalf("a mark on the title made a version: %v", err)
+	}
+	// Opened again: what is there stays.
+	if wrote, _ := docs.Seed(ctx, en, root, "Catsyphus"); wrote {
+		t.Fatal("seeded twice")
+	}
+	// 開始問答 starts on the same document and writes its first version.
+	m := &model{}
+	env := docs.Env{Engine: en, Objects: st, Root: root, LLM: m}
+	docID, err := docs.Ask(ctx, env)
+	if err != nil || docID != project().ID || project().Attrs["status"] != docs.StatusAsking {
+		t.Fatalf("ask = %s %v (%v)", docID, err, project().Attrs)
+	}
+	if strings.Contains(m.prompts[0], "現在的工作文檔") {
+		t.Errorf("the title was given as a document to update:\n%s", m.prompts[0])
+	}
+
+	// Written in by you before any questions: that is your first version.
+	en2, st2, root2 := setup(t)
+	docs.Seed(ctx, en2, root2, "遊戲")
+	path2 := filepath.Join(root2, ".tealprint", "tealprint.md")
+	os.WriteFile(path2, []byte("# 遊戲\n\n## 目的\n挑戰 BOSS 的單機遊戲。\n"), 0o644)
+	if _, err := docs.Sync(ctx, en2, st2, root2); err != nil {
+		t.Fatal(err)
+	}
+	var ok bool
+	en2.Projection().Read(func(g *graph.Graph, _ int64) { ok = docs.Written(g) })
+	if !ok {
+		t.Fatal("what you wrote in the title's document was not taken in")
+	}
+	// A written main document you removed stays removed.
+	os.Remove(path2)
+	if wrote, _ := docs.Seed(ctx, en2, root2, "遊戲"); wrote {
+		t.Fatal("a removed document was written again")
 	}
 }
 

@@ -4,7 +4,7 @@
 // draws the blocks.
 
 export type MdBlock =
-  | { kind: "code"; lang: string; lines: string[] }
+  | { kind: "code"; lang: string; lines: string[]; unclosed?: boolean }
   | { kind: "table"; head: string[]; rows: string[][] }
   | { kind: "list"; ordered: boolean; items: string[] }
   | { kind: "heading"; level: number; text: string }
@@ -26,8 +26,9 @@ export function parse(text: string): MdBlock[] {
       const body: string[] = [];
       i++;
       while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++]);
+      const unclosed = i >= lines.length;
       i++;
-      out.push({ kind: "code", lang: fence[1], lines: body });
+      out.push({ kind: "code", lang: fence[1], lines: body, ...(unclosed ? { unclosed } : {}) });
       continue;
     }
     // A table: a header, a --- row, then rows.

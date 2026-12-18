@@ -5,6 +5,10 @@ import type { CoreClient, CoreSession, DocView, ProjectSetup, Skeleton } from ".
 import { IconChevron, IconFlag, IconProject, IconTrash } from "./workbench/Icons";
 import VersionsPanel from "./VersionsPanel";
 import McpSources from "./workbench/McpSources";
+import { errorWords } from "./workbench/errors";
+import { notify } from "./workbench/noticestore";
+import { pressed } from "./workbench/useAction";
+import ErrorLine from "./workbench/ErrorLine";
 
 // Setting up one project (spec 3.5): where it is, how far the steps before
 // construction are (the steps themselves are on the main screen, spec 24),
@@ -65,18 +69,20 @@ export default function ProjectPanel(props: {
   useEffect(() => {
     setSetup(null);
     setConfirmRemove(false);
-    client.setup().then(load).catch((e) => setError(String(e)));
+    client.setup().then(load).catch((e) => setError(errorWords(e)));
   }, [client]);
 
-  const act = async (fn: () => Promise<ProjectSetup | void>, changed = false) => {
+  // U4: the control pressed says 處理中 at once; done, the corner says it was saved.
+  const act = async (fn: () => Promise<ProjectSetup | void>, changed = false, ok = "已儲存專案設定。") => {
     setBusy(true);
     setError(null);
     try {
-      const next = await fn();
+      const next = await pressed(fn);
       if (next) load(next);
       if (changed) props.onChanged();
+      if (ok) notify({ tone: "ok", text: ok });
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -95,7 +101,7 @@ export default function ProjectPanel(props: {
         <span>{project.root}</span>
         <IconChevron size={12} open />
       </button>
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorLine text={error} />}
 
       <div className={`start-line ${left ? "todo" : "done"}`}>
         <IconFlag size={14} />
@@ -235,7 +241,7 @@ export default function ProjectPanel(props: {
       </Fold>
 
       <Fold id="mcp" title="MCP 來源（插頭）">
-        <McpSources sources={project.mcpSources ?? []} busy={busy} onSave={(list) => act(() => client.updateProject({ mcpSources: list }))} />
+        <McpSources sources={project.mcpSources ?? []} busy={busy} onSave={(list) => act(() => client.updateProject({ mcpSources: list }), false, "已更新 MCP 來源。")} />
       </Fold>
 
       {project.selfHost && (
@@ -251,7 +257,7 @@ export default function ProjectPanel(props: {
               <span className="hint" title="積木圖與紀錄都保留，不會動到原始碼；再開啟同一個資料夾就會回來">
                 從清單移除？紀錄都保留
               </span>
-              <button className="danger" disabled={busy} onClick={() => act(() => client.removeProject().then(props.onRemoved))}>
+              <button className="danger" disabled={busy} onClick={() => act(() => client.removeProject().then(props.onRemoved), false, "已從清單移除這個專案；再開啟同一個資料夾就會回來。")}>
                 移除
               </button>
               <button onClick={() => setConfirmRemove(false)}>取消</button>

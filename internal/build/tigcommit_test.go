@@ -88,7 +88,7 @@ func TestConstructionWritesCommitsAndMarks(t *testing.T) {
 			t.Fatalf("no mark for %s:\n%s", want, guesses)
 		}
 		s := sentenceOf(t, p, want)
-		if !s.Inferred || fmt.Sprint(s.IDs) != "["+res.Commits[i].Short+"]" || len(s.Intents) != 1 || s.Intents[0].State != tig.IntentProposed || s.Intents[0].By != tig.ByAI || s.Intents[0].Via != tig.ViaBuilder {
+		if !s.Inferred || fmt.Sprint(s.IDs) != "["+res.Commits[i].Short+"]" || len(s.Intents) != 1 || s.Intents[0].State != tig.IntentProposed || s.Intents[0].By != tig.ByAI || s.Intents[0].Via != build.ViaBuilder {
 			t.Fatalf("the guess: %+v", s)
 		}
 		if len(s.Intents[0].Commits) != 1 || acceptanceOf(t, p, s.Intents[0].Commits[0]) != tig.WorkCandidate {
@@ -235,7 +235,7 @@ func TestSmoothIsAuthorized(t *testing.T) {
 		t.Fatalf("the design:\n%s", doc)
 	}
 	s := sentenceOf(t, p, "攻擊可以暴擊")
-	if s.Inferred || s.Intents[0].State != tig.IntentConfirmed || s.Intents[0].By != tig.ByAI || s.Intents[0].Via != tig.ViaSmooth {
+	if s.Inferred || s.Intents[0].State != tig.IntentConfirmed || s.Intents[0].By != tig.ByAI || s.Intents[0].Via != build.ViaSmooth {
 		t.Fatalf("the sentence: %+v", s)
 	}
 	if acceptanceOf(t, p, s.Intents[0].Commits[0]) != tig.WorkAccepted {
@@ -260,7 +260,7 @@ func TestApprovedSentencesAreConfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := sentenceOf(t, p, "攻擊可以暴擊")
-	if s.Inferred || len(s.Intents) != 1 || s.Intents[0].State != tig.IntentConfirmed || s.Intents[0].By != tig.ByHuman || s.Intents[0].Via != tig.ViaPlanner || s.Marked == "" {
+	if s.Inferred || len(s.Intents) != 1 || s.Intents[0].State != tig.IntentConfirmed || s.Intents[0].By != tig.ByHuman || s.Intents[0].Via != build.ViaPlanner || s.Marked == "" {
 		t.Fatalf("approved: %+v", s)
 	}
 	short := s.Intents[0].Short
@@ -454,6 +454,11 @@ func TestParallelConstructionsKeepTheirCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	buildBoth(t, p, b)
+	for _, id := range []string{"a", "b"} {
+		if err := build.Merge(ctx, p, id, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	commits, err := p.Tig().Commits(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -509,6 +514,9 @@ func proposeAndRun(t *testing.T, r *build.Runner, p build.Project, _ string) str
 		t.Fatal(err)
 	}
 	if err := r.Build(ctx, p, "cs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := build.Merge(ctx, p, "cs", false); err != nil {
 		t.Fatal(err)
 	}
 	return "cs"

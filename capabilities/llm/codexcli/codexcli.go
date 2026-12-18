@@ -192,7 +192,7 @@ func classify(err error) error {
 	case strings.Contains(low, "usage limit") || strings.Contains(low, "rate limit") || strings.Contains(low, "429"):
 		return fmt.Errorf("%w (%v)", llm.ErrRateLimited, err)
 	case strings.Contains(low, "login") || strings.Contains(low, "auth") || strings.Contains(low, "401"):
-		return fmt.Errorf("%w (%v)", llm.ErrBadKey, err)
+		return fmt.Errorf("%w (Codex: %v)", llm.ErrNotLoggedIn, err)
 	}
 	return err
 }

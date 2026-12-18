@@ -81,6 +81,7 @@ func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 		Ignore         *[]string `json:"ignore"`
 		HandLevel      *string   `json:"handLevel"`
 		PermissionMode *string   `json:"permissionMode"`
+		AutoPort       *bool     `json:"autoPort"`
 		Parallel       *int      `json:"parallel"`
 		Builder        *string   `json:"builder"`
 		// AllowedCommands replaces the list (to take commands back).
@@ -123,6 +124,9 @@ func (h handlers) update(w http.ResponseWriter, r *http.Request) {
 				return errors.New("施工者權限只能是 strict、standard 或 trusted")
 			}
 			p.HandLevel = *req.HandLevel
+		}
+		if req.AutoPort != nil {
+			p.AutoPort = *req.AutoPort
 		}
 		if req.PermissionMode != nil {
 			if !slices.Contains(hands.Modes, *req.PermissionMode) {

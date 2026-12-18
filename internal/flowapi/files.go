@@ -128,7 +128,7 @@ func (h handlers) fileContent(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusInternalServerError, err)
 		return
 	}
-	api.WriteJSON(w, http.StatusOK, map[string]any{"path": rel, "block": build.OwnersOf(r.Context(), p, []string{rel})[rel],
+	api.WriteJSON(w, http.StatusOK, map[string]any{"path": rel, "block": build.OwnersOf(r.Context(), p, []string{rel})[rel], "blocks": build.BlocksOfFile(r.Context(), p, rel),
 		"size": size, "binary": binary, "truncated": truncated, "text": text})
 }
 

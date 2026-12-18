@@ -186,7 +186,7 @@ func (h handlers) dropRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if req.Attrs["status"] != policy.StatusFailed {
+	if req.Attrs["status"] != policy.StatusFailed && req.Attrs["status"] != statusAnswered {
 		api.WriteError(w, http.StatusConflict, errors.New("只有沒有成功的需求可以移除"))
 		return
 	}

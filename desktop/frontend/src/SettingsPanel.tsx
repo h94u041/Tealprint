@@ -1,10 +1,21 @@
 import { useEffect, useState } from "react";
 import { Browser } from "@wailsio/runtime";
 import { viaClaudeCode, type CoreSession, type CoreSettings, type LLMService, type LLMSettings, type ProviderView } from "./api/client";
+import Trouble from "./workbench/Trouble";
+import { troubleLit } from "./workbench/troubleview";
+import { errorWords } from "./workbench/errors";
+import { notify } from "./workbench/noticestore";
+import { pressed } from "./workbench/useAction";
+import ErrorLine from "./workbench/ErrorLine";
 
 /** Says in the user's words what went wrong and what to do (codes come from the core). */
 export function failureText(code: string | undefined, error: string, service?: LLMService): string {
   switch (code) {
+    case "not_logged_in": {
+      // A program on this computer calls the AI for you; it is not signed in.
+      const program = ["Claude Code", "Codex", "Gemini CLI"].find((p) => error.includes(p)) ?? "本機的 AI 程式";
+      return `${program} 還沒登入（或登入過期了），和 API key 無關。按「排錯」可以直接登入。`;
+    }
     case "no_credit":
       return `key 有效，但${service?.label ?? "這個服務"}的帳戶沒有額度。Claude 訂閱（Pro/Max）不包含 API 額度，要另外儲值。`;
     case "bad_key":
@@ -61,7 +72,7 @@ interface Draft {
 
 const EMPTY: Draft = { name: "claude", kind: "anthropic", baseURL: "", model: "", apiKey: "", editing: false };
 
-export default function SettingsPanel({ session }: { session: CoreSession }) {
+export default function SettingsPanel({ session, troubleAt }: { session: CoreSession; /** Asked to look into calling the AI right away. */ troubleAt?: number }) {
   const [settings, setSettings] = useState<LLMSettings | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [error, setError] = useState<string | null>(null);
@@ -74,7 +85,7 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
   const [core, setCore] = useState<CoreSettings | null>(null);
 
   useEffect(() => {
-    session.llmSettings().then(setSettings).catch((e) => setError(String(e)));
+    session.llmSettings().then(setSettings).catch((e) => setError(errorWords(e)));
     session.coreSettings().then(setCore).catch(() => setCore(null));
   }, [session]);
 
@@ -82,15 +93,17 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
     session
       .putCoreSettings({ ...core, resident })
       .then(setCore)
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(errorWords(e)));
 
-  const run = async (fn: () => Promise<LLMSettings>) => {
+  // U4: the button pressed says 處理中 at once; done, the corner says what changed.
+  const run = async (fn: () => Promise<LLMSettings>, ok?: string) => {
     setBusy(true);
     setError(null);
     try {
-      setSettings(await fn());
+      setSettings(await pressed(fn));
+      if (ok) notify({ tone: "ok", text: ok });
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -107,7 +120,7 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
       const next = await session.putProvider(draft.name.trim(), body);
       setDraft(EMPTY);
       return next;
-    });
+    }, `已儲存「${draft.name.trim()}」。`);
 
   const edit = (p: ProviderView) =>
     setDraft({ name: p.name, kind: p.kind, baseURL: p.baseURL ?? "", model: p.model ?? "", apiKey: "", editing: true });
@@ -146,14 +159,14 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
       setResult(r.ok ? { ok: true, text: "可以使用：本機 Claude Code 的登入（你的訂閱）" } : { ok: false, text: failureText(r.code, r.error ?? "", service) });
     } catch (e) {
       setResult(null);
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
   };
   // Back to the stored API key.
   const useAPIKey = () =>
-    run(() => session.putProvider(standing!.name, { kind: service.kind, baseURL: service.baseURL ?? "", model: chosen.model, auth: "api_key" }));
+    run(() => session.putProvider(standing!.name, { kind: service.kind, baseURL: service.baseURL ?? "", model: chosen.model, auth: "api_key" }), "已改用 API 金鑰。");
 
   // Save the choice, then send a tiny test request so problems show up here, not mid-work.
   const use = async () => {
@@ -172,7 +185,7 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
       );
     } catch (e) {
       setResult(null);
-      setError(String(e).includes("needs an API key") ? `請貼上 ${service.label} 的 API key` : String(e));
+      setError(errorWords(e).includes("needs an API key") ? `請貼上 ${service.label} 的 API key` : errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -182,7 +195,7 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
     <div className="detail settings">
       <h2>AI 模型與 API key</h2>
       <p className="hint">key 只存在這台電腦（用 Windows 加密），不會出現在紀錄裡，也不會再顯示出來。</p>
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorLine text={error} />}
 
       <p>
         目前使用：
@@ -196,6 +209,12 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
                 : "還沒有設定"}
         </b>
       </p>
+      <Trouble
+        kind="ai"
+        lit={troubleLit({ kind: "ai", failed: result?.ok === false || Object.values(tests).some((t) => !t.startsWith("可以使用")) })}
+        title="查呼叫 AI 需要的東西：用哪個服務、本機程式裝了沒、登入了沒、連不連得到。不會送東西給 AI，也不花錢。"
+        autoAt={troubleAt}
+      />
       {viaClaudeCode(current) && (
         <p className="hint">訂閱不直接呼叫 API：規劃、文檔、積木對話、施工都由本機的 Claude Code 代勞，它只能用 TealPrint 給的工具，照 TealPrint 的規則執行。每個積木、專案各有一段對話，在積木與施工流程裡看得到，也能在 Claude Code 的 /resume 接續。</p>
       )}
@@ -280,7 +299,7 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
                 type="radio"
                 name="default"
                 checked={settings.default === p.name}
-                onChange={() => run(() => session.setDefaultProvider(p.name))}
+                onChange={() => run(() => session.setDefaultProvider(p.name), `已把預設改成「${p.name}」。`)}
               />{" "}
               <b>{p.name}</b>
             </label>
@@ -292,7 +311,7 @@ export default function SettingsPanel({ session }: { session: CoreSession }) {
             <div className="row">
               <button onClick={() => test(p.name)} disabled={!p.hasKey && p.auth !== "claude_login" && p.auth !== "local" && p.kind !== "gemini-cli"}>測試</button>
               <button onClick={() => edit(p)}>修改</button>
-              <button onClick={() => run(() => session.deleteProvider(p.name))}>刪除</button>
+              <button onClick={() => run(() => session.deleteProvider(p.name), `已刪除「${p.name}」。`)}>刪除</button>
               {tests[p.name] && <span className="hint">{tests[p.name]}</span>}
             </div>
           </li>

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Connection as getConnection } from "../../bindings/tealprint/desktop/core";
 import { CoreClient, type RunStatus } from "../api/client";
 import { IconCheck, IconStop, IconTerminal } from "./Icons";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // A verification's output in a window of its own (spec 29): what it is,
 // how it is doing, and everything it printed, as it comes. Running it again
@@ -44,7 +46,7 @@ export default function OutputWindow(props: { project: string; id: string; title
     window.addEventListener("storage", onStorage);
     getConnection()
       .then((conn) => setClient(new CoreClient(conn, props.project)))
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(errorWords(e)));
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
@@ -65,7 +67,7 @@ export default function OutputWindow(props: { project: string; id: string; title
         })
         .catch((e) => {
           if (stop) return;
-          setError(String(e));
+          setError(errorWords(e));
           timer = setTimeout(look, 3000);
         });
     look();
@@ -108,7 +110,7 @@ export default function OutputWindow(props: { project: string; id: string; title
             {copied ? <IconCheck size={13} /> : null} {copied ? "已複製" : "複製輸出"}
           </button>
           {running && client && (
-            <button className="vsc-button secondary" onClick={() => client.stopVerification(props.id).catch((e) => setError(String(e)))}>
+            <button className="vsc-button secondary" onClick={() => client.stopVerification(props.id).catch((e) => setError(errorWords(e)))}>
               <IconStop size={13} /> 停止
             </button>
           )}
@@ -116,7 +118,7 @@ export default function OutputWindow(props: { project: string; id: string; title
       </div>
       {run?.error && <div className="output-note error-line">{run.error}</div>}
       {run?.console && <div className="output-note hint">這個驗證在另開的命令列視窗裡執行，輸出在那個視窗。</div>}
-      {error && <div className="output-note error-line">{error}</div>}
+      {error && <ErrorLine text={error} className="output-note" />}
       <pre
         className="output-text"
         ref={pre}

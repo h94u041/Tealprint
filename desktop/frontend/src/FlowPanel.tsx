@@ -7,18 +7,26 @@ import Fold from "./workbench/Fold";
 import { DocText } from "./workbench/DocRefs";
 import FlowHead from "./workbench/FlowHead";
 import RemoveButton from "./workbench/RemoveButton";
+import ReviewBox from "./workbench/ReviewBox";
 import { useAgent, useSlashMenu } from "./workbench/AgentCommands";
-import { IconClose, IconWarning } from "./workbench/Icons";
+import { IconClose, IconPlay, IconWarning } from "./workbench/Icons";
+import TextButton, { useSuggestedButtons } from "./workbench/TextButton";
 import { ConstructionCommits, HashChip } from "./workbench/Commit";
 import type { TigSet } from "./api/client";
 import Lights from "./workbench/SquareLights";
 import { changeSetLight, sumLights, type Light, type Tone } from "./workbench/lights";
 import { WaitingAI } from "./workbench/Questions";
 import { Expand, FoldMark, Shut } from "./workbench/Shut";
-import type { ActionEvent, CoreClient, Flow, FlowNode, Skeleton } from "./api/client";
+import type { ActionEvent, ButtonSpec, CoreClient, Flow, FlowNode, Skeleton } from "./api/client";
 import Reminders from "./Reminders";
+import Trouble from "./workbench/Trouble";
+import { troubleLit } from "./workbench/troubleview";
 import { composing } from "./workbench/ime";
 import ModelMenu from "./workbench/ModelMenu";
+import { errorWords } from "./workbench/errors";
+import ErrorLine from "./workbench/ErrorLine";
+import { notify } from "./workbench/noticestore";
+import { pressed } from "./workbench/useAction";
 
 // The construction loop (spec 7): request -> proposal -> your answers and
 // approval -> construction -> your confirmation. Every decision here is yours.
@@ -31,7 +39,7 @@ const STATUS: Record<string, string> = {
   proposed: "提案，等你批准",
   approved: "已批准，準備施工",
   building: "施工中",
-  built: "施工完成，等你確認",
+  built: "施工完成，等你接受",
   failed: "施工沒有成功",
   confirmed: "已確認",
   rejected: "已退回",
@@ -140,14 +148,16 @@ function Work(props: FlowProps) {
     return m;
   }, [skeleton]);
 
-  const act = async (fn: () => Promise<unknown>) => {
+  // U4: the button pressed says 處理中 at once; done, the corner says what it did.
+  const act = async (fn: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
     setError(null);
     try {
-      await fn();
+      await pressed(fn);
       await reload();
+      if (ok) notify({ tone: "ok", text: ok });
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -170,6 +180,8 @@ function Work(props: FlowProps) {
   const failedRequests = flow.requests.filter(
     (r, i) => r.attrs.status === "failed" && (i === 0 || r.attrs.errorCode === "interrupted" || r.attrs.errorCode === "timeout"),
   );
+  // Requests that came back as buttons: nothing to build.
+  const answered = flow.requests.filter((r) => r.attrs.status === "answered");
   const active = flow.changeSets.filter((c) => ACTIVE.has(c.attrs.status));
   const old = flow.changeSets.filter((c) => !ACTIVE.has(c.attrs.status));
   // Items with an interaction with the AI; a proposal's tail starts with its request's planning.
@@ -184,7 +196,17 @@ function Work(props: FlowProps) {
       urgent: false,
       running: true,
       lights: [PLANNING],
-      render: (inStack: boolean) => <PlanningCard key={r.id} r={r} client={client} names={names} busy={busy} inStack={inStack} onCancel={() => act(() => client.cancelRequest(r.id))} />,
+      render: (inStack: boolean) => <PlanningCard key={r.id} r={r} client={client} names={names} busy={busy} inStack={inStack} onCancel={() => act(() => client.cancelRequest(r.id), "已取消這個需求。")} />,
+    })),
+    ...answered.map((r) => ({
+      id: r.id,
+      feature: featureNames(r.attrs.scope ?? [], names),
+      urgent: true,
+      running: false,
+      lights: [],
+      render: (inStack: boolean) => (
+        <ReplyCard key={r.id} r={r} names={names} busy={busy} inStack={inStack} onOpenVerify={props.onOpenVerify} onDrop={() => act(() => client.dropRequest(r.id), "已移除這個回覆。")} />
+      ),
     })),
     ...failedRequests.map((r) => ({
       id: r.id,
@@ -200,8 +222,8 @@ function Work(props: FlowProps) {
           busy={busy}
           inStack={inStack}
           ai={tailed.has(r.id) && <AITail id={r.id} running={false} />}
-          onDrop={() => act(() => client.dropRequest(r.id))}
-          onRetry={() => act(() => client.retryRequest(r.id))}
+          onDrop={() => act(() => client.dropRequest(r.id), "已移除這個需求。")}
+          onRetry={() => act(() => client.retryRequest(r.id), "已重新交給 AI 規劃。")}
         />
       ),
     })),
@@ -266,7 +288,7 @@ function Work(props: FlowProps) {
           ) : (
             <p className="hint">這個施工已經刪除，或還在載入。</p>
           )}
-          {error && <div className="error-text">{error}</div>}
+          {error && <ErrorLine text={error} />}
         </div>
       </div>
     );
@@ -334,7 +356,7 @@ function Work(props: FlowProps) {
                         commit {String(cs.attrs.commit).slice(0, 7)}
                       </span>
                     ) : (
-                      <button className="link" disabled={busy} onClick={() => act(() => client.commit(cs.id))} title="只提交這次施工改到的檔案，訊息是提案的目標">
+                      <button className="link" disabled={busy} onClick={() => act(() => client.commit(cs.id), "已輸出成 commit。")} title="只提交這次施工改到的檔案，訊息是提案的目標">
                         輸出成 commit
                       </button>
                     ))}
@@ -358,9 +380,10 @@ function Work(props: FlowProps) {
 }
 
 /** The box for a request, kept at the bottom of the side bar (spec 26). */
-function Compose({ client, empty, busy, error, act }: { client: CoreClient; empty: boolean; busy: boolean; error: string | null; act: (fn: () => Promise<unknown>) => void }) {
+function Compose({ client, empty, busy, error, act }: { client: CoreClient; empty: boolean; busy: boolean; error: string | null; act: (fn: () => Promise<unknown>, ok?: string) => void }) {
   const [text, setText] = useState("");
   const [pictures, setPictures] = useState<{ mediaType: string; data: string }[]>([]);
+  const suggested = useSuggestedButtons(client, text);
   const box = useRef<HTMLTextAreaElement>(null);
   // It grows with what is typed, up to about eight lines.
   useLayoutEffect(() => {
@@ -404,12 +427,21 @@ function Compose({ client, empty, busy, error, act }: { client: CoreClient; empt
         setText("");
         setPictures([]);
       }),
+      "已送出需求，AI 開始規劃。",
     );
   };
   return (
     <div className="flow-compose detail flow">
       {slash.menu}
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorLine text={error} />}
+      {suggested.length > 0 && (
+        <div className="compose-buttons">
+          <div className="hint">這個按鍵已經有了，按下去由 TealPrint 執行，不用等 AI：</div>
+          {suggested.map((b) => (
+            <TextButton key={b.id} spec={b} />
+          ))}
+        </div>
+      )}
       {pictures.length > 0 && (
         <div className="thumbs">
           {pictures.map((p, i) => (
@@ -591,6 +623,43 @@ function PlanningCard({ r, client, names, busy, inStack, onCancel }: { r: FlowNo
   );
 }
 
+/** A request that needed nothing built: what the planner said and the buttons, for you to press. TealPrint runs them. */
+function ReplyCard(props: { r: FlowNode; names: Map<string, string>; busy: boolean; inStack: boolean; onDrop: () => void; onOpenVerify: (id: string) => void }) {
+  const { r, busy } = props;
+  const [open, setOpen] = useState(true);
+  const actions: ButtonSpec[] = r.attrs.actions ?? [];
+  return (
+    <div className="card mini reply">
+      <MiniHead
+        icon={open ? <FoldMark open /> : <IconPlay size={13} />}
+        feature={featureNames(r.attrs.scope ?? [], props.names)}
+        goal={requestWords(String(r.attrs.text ?? ""))}
+        ai={null}
+        inStack={props.inStack}
+        open={open}
+        onToggle={() => setOpen((v) => !v)}
+        end={null}
+      />
+      {open && (
+        <>
+          <div className="reply-text">{String(r.attrs.reply ?? "")}</div>
+          {actions.map((a, i) => (
+            <TextButton key={i} spec={a} />
+          ))}
+          <div className="row">
+            <button className="text-button-link" onClick={() => props.onOpenVerify(r.id)} title="結果都在驗證頁看">
+              到驗證頁查看
+            </button>
+            <button disabled={busy} onClick={props.onDrop} title="從工作清單和驗證頁移除；按過的按鍵還留在驗證頁">
+              移除
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 /** A request whose planning failed: one line with a red light; opened, why and what to do. */
 function FailedCard(props: { r: FlowNode; names: Map<string, string>; busy: boolean; inStack: boolean; ai: ReactNode; onDrop: () => void; onRetry: () => void }) {
   const { r, busy } = props;
@@ -610,14 +679,14 @@ function FailedCard(props: { r: FlowNode; names: Map<string, string>; busy: bool
       {open && (
         <>
           <div className="warn-box">{failureText(r.attrs.errorCode, String(r.attrs.error ?? ""))}</div>
-          <div className="row">
+          <Trouble kind="request" id={r.id} lit={troubleLit({ kind: "request", status: "failed" })} retry={async () => props.onRetry()}>
             <button disabled={busy} onClick={props.onDrop} title="從工作清單移除這個需求">
               移除
             </button>
             <button disabled={busy} onClick={props.onRetry} title="照原本的內容再規劃一次">
               重新送出
             </button>
-          </div>
+          </Trouble>
         </>
       )}
     </div>
@@ -633,7 +702,7 @@ function ChangeSetCard(props: {
   names: Map<string, string>;
   client: CoreClient;
   busy: boolean;
-  act: (fn: () => Promise<unknown>) => void;
+  act: (fn: () => Promise<unknown>, ok?: string) => void;
   reload: () => Promise<void>;
   buildEvents: ActionEvent[];
   /** It has an interaction with the AI to read. */
@@ -670,6 +739,13 @@ function ChangeSetCard(props: {
   const a = cs.attrs;
   const open = flow.questions.filter((q) => q.attrs.changeSet === cs.id && q.attrs.status === "open");
   const building = a.status === "approved" || a.status === "building";
+  // 候選池: it finished and is not in the project yet.
+  const candidate = a.candidate === true && a.merged !== true;
+  const hasResult = !!a.tigAfter;
+  const base: Base | undefined = a.base?.kind ? a.base : undefined;
+  const parent = base?.kind === "candidate" ? flow.changeSets.find((c) => c.id === base.on) : undefined;
+  const parentGone = candidate && parent?.attrs.status === "undone";
+  const waitingOnParent = candidate && !!parent && !parentGone && parent.attrs.merged !== true;
   // 「現在施作」: the last answer plans it again and builds it.
   const now = flow.requests.find((r) => r.id === a.request)?.attrs.build === true;
   // Answered, not yet planned again.
@@ -687,7 +763,7 @@ function ChangeSetCard(props: {
         title="問題都回答了：依回答重新提案"
         onClick={(e) => {
           e.stopPropagation();
-          act(() => client.replan(cs.id));
+          act(() => client.replan(cs.id), "已請 AI 依回答重新提案。");
         }}
       >
         重新提案
@@ -712,7 +788,7 @@ function ChangeSetCard(props: {
       events={props.buildEvents}
       onSay={(t) => client.say(cs.id, t, [])}
       extra={
-        <button className="danger" disabled={busy} onClick={() => act(() => client.stop(cs.id))} title={a.status === "approved" ? "還在排隊、沒有開始：直接取消" : "施工者的模型呼叫與指令立刻中止；之後可以撤回"}>
+        <button className="danger" disabled={busy} onClick={() => act(() => client.stop(cs.id), a.status === "approved" ? "已取消排隊。" : "已停止施工；之後可以撤回。")} title={a.status === "approved" ? "還在排隊、沒有開始：直接取消" : "施工者的模型呼叫與指令立刻中止；之後可以撤回"}>
           {a.status === "approved" ? "取消排隊" : "停止施工"}
         </button>
       }
@@ -742,8 +818,23 @@ function ChangeSetCard(props: {
         tone={light?.tone}
         onHighlight={props.onHighlight}
         onOpenMemory={props.onOpenMemory}
+        pool={flow.changeSets.filter((c) => c.id !== cs.id && inPool(c))}
+        act={act}
+        busy={busy}
       />
+      {((a.actions ?? []) as ButtonSpec[]).map((b, i) => (
+        <TextButton key={i} spec={b} />
+      ))}
       {a.status === "built" && a.provisionalResult && <div className="notice-box">暫定結果：{a.provisionalResult}</div>}
+      {candidate && (a.status === "built" || hasResult) && (
+        <div className="notice-box">
+          {a.status === "failed" ? "這次施工沒有成功，留下的結果在候選池，專案沒有變；要用它做到的部分才按「還是接受」。" : "這次施工還在候選池，專案還沒有變；接受之後才會合併進專案。"}
+          {parentGone ? `它接的「${base?.goal}」已經撤回了，不能進專案。` : waitingOnParent ? `它接在「${base?.goal}」上，要先接受那一個。` : ""}
+        </div>
+      )}
+      {hasResult && (a.status === "built" || a.status === "failed" || a.status === "confirmed") && (
+        <ReviewBox client={client} changeSet={cs.id} review={a.review} checks={a.checks} />
+      )}
 
       {/* Its questions are answered on the main screen, one at a time (spec 27). */}
       {open.length > 0 && (
@@ -756,7 +847,10 @@ function ChangeSetCard(props: {
       )}
       {progress}
       {(a.status === "built" || a.status === "failed") && (
-        <BuildResult result={a.result ?? {}} names={names} onFix={(text, block) => act(() => client.request(text, block ? [block] : undefined))} />
+        <BuildResult result={a.result ?? {}} names={names} onFix={(text, block) => act(() => client.request(text, block ? [block] : undefined), "已變成修正需求，AI 開始規劃。")} />
+      )}
+      {(a.status === "failed" || a.status === "building") && (
+        <Trouble kind="build" id={cs.id} lit={troubleLit({ kind: "build", status: a.status })} onChanged={() => void props.reload()} />
       )}
 
       <div className="row">
@@ -777,22 +871,22 @@ function ChangeSetCard(props: {
           </button>
         )}
         {replanReady && (
-          <button disabled={busy} onClick={() => act(() => client.replan(cs.id))}>
+          <button disabled={busy} onClick={() => act(() => client.replan(cs.id), "已請 AI 依回答重新提案。")}>
             依回答重新提案
           </button>
         )}
         {(a.status === "waiting_answers" || a.status === "proposed") && (
-          <button disabled={busy} onClick={() => act(() => client.reject(cs.id))}>
+          <button disabled={busy} onClick={() => act(() => client.reject(cs.id), "已退回這個提案。")}>
             退回
           </button>
         )}
         {a.status === "proposed" && (
-          <button className="primary" disabled={busy} onClick={() => act(() => client.approve(cs.id))}>
+          <button className="primary" disabled={busy} onClick={() => act(() => client.approve(cs.id), (a.items ?? []).length > 0 ? "已批准，開始施工。" : "已批准。")}>
             {(a.items ?? []).length > 0 ? "批准並施工" : "批准"}
           </button>
         )}
         {building && (
-          <button className="danger" disabled={busy} onClick={() => act(() => client.stop(cs.id))} title={a.status === "approved" ? "還在排隊、沒有開始：直接取消" : "施工者的模型呼叫與指令立刻中止；之後可以撤回"}>
+          <button className="danger" disabled={busy} onClick={() => act(() => client.stop(cs.id), a.status === "approved" ? "已取消排隊。" : "已停止施工；之後可以撤回。")} title={a.status === "approved" ? "還在排隊、沒有開始：直接取消" : "施工者的模型呼叫與指令立刻中止；之後可以撤回"}>
             {a.status === "approved" ? "取消排隊" : "停止施工"}
           </button>
         )}
@@ -800,19 +894,24 @@ function ChangeSetCard(props: {
           (confirmUndo ? (
             <>
               <button onClick={() => setConfirmUndo(false)}>取消</button>
-              <button className="danger" disabled={busy} onClick={() => act(() => client.undo(cs.id))}>
-                確定還原檔案
+              <button className="danger" disabled={busy} onClick={() => act(() => client.undo(cs.id), candidate ? "已丟棄這次施工。" : "已把這次施工改到的檔案還原。")}>
+                {candidate ? "確定丟棄" : "確定還原檔案"}
               </button>
             </>
           ) : (
-            <button disabled={busy} onClick={() => setConfirmUndo(true)} title="把這次施工改到的檔案還原成施工前的樣子">
-              撤回這次施工
+            <button disabled={busy} onClick={() => setConfirmUndo(true)} title={candidate ? "這次施工還沒有進專案，丟掉就沒了" : "把這次施工改到的檔案還原成施工前的樣子"}>
+              {candidate ? "丟棄這次施工" : "撤回這次施工"}
             </button>
           ))}
         {!building && <RemoveButton client={client} id={cs.id} busy={busy} act={act} />}
-        {a.status === "built" && (
-          <button className="primary" disabled={busy} onClick={() => act(() => client.confirm(cs.id))}>
-            確認結果
+        {(a.status === "built" || (a.status === "failed" && candidate && hasResult)) && (
+          <button
+            className="primary"
+            disabled={busy || waitingOnParent || parentGone}
+            onClick={() => act(() => client.confirm(cs.id), candidate || a.status === "failed" ? "已接受，這次施工合併進專案了。" : "已確認這次施工的結果。")}
+            title={waitingOnParent ? `要先接受「${base?.goal}」` : parentGone ? `「${base?.goal}」已經撤回了` : a.status === "failed" ? "沒有成功，還是要它做到的部分：合併進專案" : candidate ? "合併進專案，它的改動和文句關聯從此算數" : "已經在專案裡了，確認它沒問題"}
+          >
+            {a.status === "failed" ? "還是接受" : candidate ? "接受，合併進專案" : "確認結果"}
           </button>
         )}
       </div>
@@ -837,6 +936,10 @@ function ProposalBody(props: {
   tone?: Tone;
   onHighlight: (blocks: string[]) => void;
   onOpenMemory: () => void;
+  /** What it can stand on besides the project. */
+  pool: FlowNode[];
+  act: (f: () => Promise<unknown>, ok?: string) => void;
+  busy: boolean;
 }) {
   const { cs, names } = props;
   const a = cs.attrs;
@@ -875,7 +978,7 @@ function ProposalBody(props: {
           </span>
         )}
         {a.major && <span className="cs-chip bad">重大變更</span>}
-        {cs.provisional && (
+        {cs.provisional && (a.status === "proposed" || a.status === "waiting_answers") && (
           <span className="cs-chip" title="AI 提出，還沒有確認">
             暫定
           </span>
@@ -1001,6 +1104,7 @@ function ProposalBody(props: {
           </ul>
         </div>
       )}
+      {a.base?.kind && <BaseChoice cs={cs} client={props.client} pool={props.pool} act={props.act} busy={props.busy} />}
       {set && <SetSummary set={set} />}
       {doneWhen.length > 0 && (
         <button className={`done-tab ${done ? "on" : ""}`} onClick={() => setDone((v) => !v)} aria-expanded={done} title={done ? "收起完成條件" : "看完成條件與驗證方式：怎樣算施工完成、之後怎麼親自檢查"}>
@@ -1018,6 +1122,18 @@ function ProposalBody(props: {
               <li key={i}>{d}</li>
             ))}
           </ul>
+          {(a.checks ?? []).length > 0 && (
+            <>
+              <div className="cs-done-title sub">獨立驗證要跑的檢查（TealPrint 自己跑，不是施工者跑）</div>
+              <ul>
+                {(a.checks as string[]).map((d) => (
+                  <li key={d}>
+                    <code>{d}</code>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
           {verifyHow.length > 0 && (
             <>
               <div className="cs-done-title sub">驗證方式（施工完成後在「驗證」分頁一鍵執行）</div>
@@ -1101,6 +1217,68 @@ interface TermFinding {
 
 /** What the builder is handed (spec 32): the sentences, hashids and files of this
  * construction, not the whole project. */
+/** What a construction stands on (候選池): the planner proposes, you can change it while it is a proposal. */
+interface Base {
+  kind: "accepted" | "candidate" | "alternative";
+  on?: string;
+  goal?: string;
+  why?: string;
+}
+
+/** On its way, or finished and not accepted: something else can stand on it. */
+function inPool(c: FlowNode): boolean {
+  const a = c.attrs;
+  return a.status === "approved" || a.status === "building" || (a.status === "built" && a.candidate === true && a.merged !== true);
+}
+
+function baseWords(b: Base): string {
+  if (b.kind === "candidate") return `接在「${b.goal}」上：它的改動這次看得到，它被撤回時這次也不能進專案`;
+  if (b.kind === "alternative") return `和「${b.goal}」二選一：從同樣的地方開始，接受一個，另一個就丟棄`;
+  return "接在目前的專案上，和其他施工無關";
+}
+
+function BaseChoice(props: { cs: FlowNode; client: CoreClient; pool: FlowNode[]; act: (f: () => Promise<unknown>, ok?: string) => void; busy: boolean }) {
+  const a = props.cs.attrs;
+  const base: Base = a.base;
+  const proposal = a.status === "proposed" || a.status === "waiting_answers";
+  if (!proposal) {
+    // Once it is finished, the notice on the card says what is left to do.
+    if (base.kind === "accepted" || (a.status !== "approved" && a.status !== "building")) return null;
+    return <div className="cs-base">{baseWords(base)}</div>;
+  }
+  // What it stands on now stays a choice even if it left the pool.
+  const others = props.pool.some((c) => c.id === base.on) || !base.on ? props.pool : [...props.pool, { id: base.on, attrs: { goal: base.goal } } as unknown as FlowNode];
+  if (others.length === 0) return <div className="cs-base">{baseWords(base)}</div>;
+  const value = base.kind === "accepted" ? "accepted" : `${base.kind}:${base.on}`;
+  return (
+    <label className="cs-base">
+      <span>接在哪裡</span>
+      <select
+        className="vsc-input"
+        value={value}
+        disabled={props.busy}
+        title={base.why ? `${baseWords(base)}（${base.why}）` : baseWords(base)}
+        onChange={(e) => {
+          const [kind, on] = e.target.value.split(":");
+          props.act(() => props.client.setBase(props.cs.id, { kind, on }));
+        }}
+      >
+        <option value="accepted">目前的專案（和其他施工無關）</option>
+        {others.map((c) => (
+          <option key={"c" + c.id} value={`candidate:${c.id}`}>
+            接在「{String(c.attrs.goal ?? "")}」上
+          </option>
+        ))}
+        {others.map((c) => (
+          <option key={"a" + c.id} value={`alternative:${c.id}`}>
+            和「{String(c.attrs.goal ?? "")}」二選一
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function SetSummary({ set }: { set: TigSet }) {
   const sentences = set.sentences ?? [];
   const commits = set.commits ?? [];

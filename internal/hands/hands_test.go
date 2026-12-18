@@ -26,6 +26,9 @@ func TestDecide(t *testing.T) {
 		{"go test ./... 2>&1", "", hands.Allow, hands.ClassBuild},
 		{"npm run build && npm test", "", hands.Allow, hands.ClassBuild},
 		{"dotnet format", "", hands.Allow, hands.ClassBuild},
+		{"npm start", "", hands.Allow, hands.ClassBuild},
+		{"pnpm start", "", hands.Allow, hands.ClassBuild},
+		{"yarn start", "", hands.Allow, hands.ClassBuild},
 		{`go build -o C:\work\game\bin\app.exe .`, "", hands.Allow, hands.ClassBuild},
 		{"echo ok > out.txt", "", hands.Allow, hands.ClassBuild},
 		// Strict asks for everything but reading.

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { CoreClient, Flow, FlowNode } from "../api/client";
 import { IconCheck, IconHand } from "./Icons";
 import { composing } from "./ime";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // Permissions as Claude Code has them (item 2): a mode the builder works in,
 // switched from the status bar at any time — during construction too — and a
@@ -37,7 +39,7 @@ export function PermissionModeButton(props: { client: CoreClient; mode: string; 
       props.onChanged(key);
       setOpen(false);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -60,7 +62,7 @@ export function PermissionModeButton(props: { client: CoreClient; mode: string; 
               </span>
             </button>
           ))}
-          {error && <div className="error-text">{error}</div>}
+          {error && <ErrorLine text={error} />}
           <button className="model-item more" onClick={() => (setOpen(false), props.onRules())}>
             <span className="model-check" />
             <span>施工者權限的細部規則（嚴格、標準、信任；允許過的指令）…</span>
@@ -95,7 +97,7 @@ export function PermissionPrompt(props: { client: CoreClient; flow: Flow | null;
     try {
       await props.client.answer(q.id, text);
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -107,7 +109,7 @@ export function PermissionPrompt(props: { client: CoreClient; flow: Flow | null;
       await props.client.updateProject({ permissionMode: "bypass" });
       props.onMode("bypass");
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -142,7 +144,7 @@ export function PermissionPrompt(props: { client: CoreClient; flow: Flow | null;
           回覆
         </button>
       </div>
-      {error && <div className="error-text">{error}</div>}
+      {error && <ErrorLine text={error} />}
     </div>
   );
 }

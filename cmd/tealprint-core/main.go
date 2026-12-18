@@ -146,7 +146,8 @@ func run() error {
 		root, opts := rt.Info.Root, scanOptions(rt.Info)
 		var builder build.Builder // nil: the runner's built-in coding agent
 		if rt.Info.Builder == project.BuilderClaudeCode {
-			builder = &claudecode.Builder{} // held to the same rules through its hooks
+			// Held to the same rules through its hooks, with the model chosen for construction.
+			builder = &claudecode.Builder{Model: func() string { return gateway.ClaudeCodeModel(llm.TaskBuild) }}
 		}
 		p := build.Project{ID: id, Root: root, Engine: rt.Engine, Objects: rt.Store, Builder: builder,
 			// Snapshots: the folders that are not the project's own files, and
@@ -167,6 +168,17 @@ func run() error {
 			Sources: mcpsrc.On(rt.Info.MCPSources),
 			// 暢通 (W1): the AI decides in the user's place.
 			Decide: smoothDecider(rt.Info.Smooth, gateway),
+			AutoPort: func() bool {
+				info, _ := reg.Get(id)
+				return info.AutoPort
+			},
+			SetAutoPort: func(on bool) error {
+				_, err := reg.Update(id, func(p *project.Info) error {
+					p.AutoPort = on
+					return nil
+				})
+				return err
+			},
 			Remember: func(command string) error {
 				_, err := reg.Update(id, func(p *project.Info) error {
 					p.AllowedCommands = append(p.AllowedCommands, command)
@@ -190,6 +202,10 @@ func run() error {
 				log.Printf("project document of %s: %v", id, err)
 			} else if len(moved) > 0 {
 				build.AdvanceBaseline(ctx, p, moved, "專案總文檔改名成 tealprint.md")
+			}
+			// A project with no main document gets one: its title, until 開始問答 writes it.
+			if _, err := docs.Seed(ctx, p.Engine, root, rt.Info.Name); err != nil {
+				log.Printf("main document of %s: %v", id, err)
 			}
 			// Lines edited while it was closed, and old bold marks, come up to date.
 			if _, err := build.SyncLines(ctx, p, events.ActorTealPrint, "同步文檔的行標記"); err != nil {
@@ -257,6 +273,8 @@ func run() error {
 		Search: retrieval,
 		// Verifications you run (spec 28) stop when the core ends.
 		Verify: verifier,
+		// Troubleshooting looks at what calling an AI needs (spec 5.14).
+		AI: aiconfig.Diagnose(gateway),
 	}
 	defer verifier.StopAll()
 	flowapi.Mount(server, flow)

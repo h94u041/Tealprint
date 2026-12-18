@@ -1,5 +1,7 @@
 import type { Skeleton } from "../api/client";
+import BlockBadge from "./BlockBadge";
 import { IconBlocks, IconSparkle, StatusDot } from "./Icons";
+import { useGo, useSetLit, useTigView } from "./tigview";
 import { useFloats } from "./floats";
 import { KIND_ORDER, KIND_TEXT } from "./kinds";
 
@@ -15,6 +17,9 @@ export default function RootView(props: {
   onGraph: () => void;
 }) {
   const floats = useFloats();
+  const view = useTigView();
+  const go = useGo();
+  const setLit = useSetLit();
   const first = (props.skeleton?.nodes ?? []).filter((n) => n.type === "Block" && !n.parent);
   const ofKind = (k: string) => first.filter((n) => n.origin === k).sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
 
@@ -37,8 +42,8 @@ export default function RootView(props: {
         {props.building.size > 0 && <span className="root-building">施工中 {props.building.size} 個</span>}
       </div>
       <div className="root-actions">
-        <button className="vsc-button small" onClick={props.onAnalyze} title="AI 讀整個專案，把還沒對照的程式寫成文句並對上 hashid；會先問你花費">
-          <IconSparkle size={13} /> 分析拆解
+        <button className="vsc-button small" onClick={props.onAnalyze} title="先由程式找出文句和程式的對應，不花 token；剩下的要不要讓 AI 讀，會先問你">
+          <IconSparkle size={13} /> 逆向標記
         </button>
         <button className="vsc-button secondary small" onClick={props.onGraph}>
           看積木圖
@@ -54,7 +59,7 @@ export default function RootView(props: {
                   const progress = props.building.get(n.id);
                   return (
                     <li key={n.id}>
-                      <button className="root-item" onClick={() => props.onOpen(n.id)}>
+                      <button className="root-item" onClick={() => props.onOpen(n.id)} onMouseEnter={() => setLit([n.id])} onMouseLeave={() => setLit([])}>
                         <StatusDot status={n.status} />
                         <span className="root-name">{n.name ?? n.id}</span>
                         {floats.get(n.id)?.map((f) => (
@@ -63,6 +68,7 @@ export default function RootView(props: {
                           </span>
                         ))}
                         {progress !== undefined && <span className="root-building">施工中 {Math.round(progress * 100)}%</span>}
+                        <BlockBadge standing={view.standings.get(n.id)} onLight={(filter) => go?.({ kind: "block", id: n.id, filter })} />
                       </button>
                     </li>
                   );

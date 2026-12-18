@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import type { CoreClient, RollbackPlan, RollbackResult } from "../api/client";
+import { errorWords } from "./errors";
+import { notify } from "./noticestore";
+import { pressed } from "./useAction";
 
 // Rolling back one block (spec 8): first what it involves — its changes,
 // the ones other features also contain, the same batches' changes to other
@@ -21,7 +24,7 @@ export default function RollbackBlock(props: { client: CoreClient; blockId: stri
     client
       .rollbackPlan(blockId)
       .then(setPlan)
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(errorWords(e)));
   useEffect(() => {
     setResult(null);
     load();
@@ -36,14 +39,15 @@ export default function RollbackBlock(props: { client: CoreClient; blockId: stri
     setError(null);
     try {
       if (mode === "ai") {
-        await client.rollback(blockId, { mode, shared, batch });
+        await pressed(() => client.rollback(blockId, { mode, shared, batch }));
+        notify({ tone: "ok", text: "已交給 AI 回滾這個積木，在「施工」看得到進度。" });
         props.onRequest();
       } else {
-        setResult((await client.rollback(blockId, { mode, shared, batch })) as RollbackResult);
+        setResult((await pressed(() => client.rollback(blockId, { mode, shared, batch }))) as RollbackResult);
         load();
       }
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     } finally {
       setBusy(false);
     }

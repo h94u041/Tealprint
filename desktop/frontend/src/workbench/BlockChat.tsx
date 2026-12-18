@@ -4,6 +4,8 @@ import Markdown from "../Markdown";
 import { DocText } from "./DocRefs";
 import { composing } from "./ime";
 import ModelMenu from "./ModelMenu";
+import { errorWords } from "./errors";
+import ErrorLine from "./ErrorLine";
 
 // 積木對話 (E9): a conversation like any other — analyze, propose, construct —
 // whose object is one block; its marks and label go with every turn. The AI
@@ -15,7 +17,7 @@ const CS_STATUS: Record<string, string> = {
   proposed: "等你批准",
   approved: "已批准",
   building: "施工中",
-  built: "施工完成，等你確認",
+  built: "施工完成，等你接受",
   confirmed: "已確認",
   failed: "失敗",
   rejected: "已拒絕",
@@ -56,7 +58,7 @@ export default function BlockChat(props: {
         setMessages(r.messages);
         setBusy(r.busy);
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(errorWords(e)));
 
   useEffect(() => {
     load();
@@ -88,7 +90,7 @@ export default function BlockChat(props: {
       setBusy(true);
       await load();
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
   const send = async (m: ChatMessage) => {
@@ -98,7 +100,7 @@ export default function BlockChat(props: {
       await load();
       props.onOpenWork();
     } catch (e) {
-      setError(String(e));
+      setError(errorWords(e));
     }
   };
 
@@ -194,7 +196,7 @@ export default function BlockChat(props: {
         {busy && <div className="msg system">TealPrint AI 正在看…</div>}
       </div>
       <div className="session-input">
-        {error && <div className="error-text">{error}</div>}
+        {error && <ErrorLine text={error} />}
         <div className="row">
           <textarea
             rows={2}

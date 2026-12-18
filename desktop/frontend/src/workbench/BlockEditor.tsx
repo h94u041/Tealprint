@@ -1,15 +1,23 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { CoreClient, NodeDetail, Skeleton, TigSentence } from "../api/client";
 import { detailKey } from "../api/client";
 import ParametersPanel from "../ParametersPanel";
 import RollbackBlock from "./RollbackBlock";
+import BlockBadge from "./BlockBadge";
+import { DocChip, HashChip, IntentChip } from "./Chips";
 import { BlockCommits } from "./Commit";
 import BuildChoice from "./BuildChoice";
 import ClaudeTalk from "./ClaudeTalk";
 import Reminders from "../Reminders";
-import { IconChat, IconChevron, IconSparkle, StatusDot } from "./Icons";
+import { IconChat, IconChevron, IconSparkle, IconVerify, StatusDot } from "./Icons";
+import { countForBlock } from "./verifyview";
 import { composing } from "./ime";
+import { sentenceKey } from "./docpieces";
 import { KIND_TEXT } from "./kinds";
+import type { TigFilter } from "./place";
+import { FILTER_TEXT, inFilter } from "./standing";
+import { useTigView } from "./tigview";
+import { errorWords } from "./errors";
 
 // One block opened in the editor. A block is what tig says belongs together
 // (spec 32): its sentences, its hashids and its files, each leading to where it
@@ -28,6 +36,8 @@ export default function BlockEditor(props: {
   onOpenSentence: (s: TigSentence) => void;
   onOpenFile: (path: string) => void;
   onOpenChat: () => void;
+  /** The verification page, only what is about this block. */
+  onOpenVerify: () => void;
   /** Review a reminder: the memory panel. */
   onOpenMemory: () => void;
   /** In Focus now (spec 5.4), and putting it in or out yourself. */
@@ -36,8 +46,16 @@ export default function BlockEditor(props: {
   /** Go into the block in the graph. */
   onLook: () => void;
   onOpenCommit: (ref: string) => void;
+  /** Came here from a square: shows those sentences (n changes on every jump). */
+  filter?: { filter: TigFilter; n: number } | null;
 }) {
   const { id, client, skeleton } = props;
+  const view = useTigView();
+  const [filter, setFilter] = useState<TigFilter>(props.filter?.filter ?? "all");
+  useEffect(() => {
+    if (props.filter) setFilter(props.filter.filter);
+  }, [props.filter?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  const related = useMemo(() => new Map((view.rel?.sentences ?? []).map((s) => [sentenceKey(s), s])), [view.rel]);
   const [detail, setDetail] = useState<NodeDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const self = skeleton?.nodes.find((n) => n.id === id);
@@ -50,9 +68,20 @@ export default function BlockEditor(props: {
     client
       .cachedNode(id, key, abort.signal)
       .then(setDetail)
-      .catch((e) => !abort.signal.aborted && setErr(String(e)));
+      .catch((e) => !abort.signal.aborted && setErr(errorWords(e)));
     return () => abort.abort();
   }, [id, key, client]);
+
+  // How many things can be looked at for this block, shown on its link to them.
+  const [verifications, setVerifications] = useState(0);
+  useEffect(() => {
+    const abort = new AbortController();
+    client.verifications(abort.signal).then(
+      (stages) => setVerifications(countForBlock(stages, id)),
+      () => {},
+    );
+    return () => abort.abort();
+  }, [id, rev, client]);
 
   if (err) return <div className="editor-message error-text">{err}</div>;
   if (!detail || detail.node.id !== id) return <div className="editor-message">載入積木…</div>;
@@ -65,6 +94,11 @@ export default function BlockEditor(props: {
   const shared = (a.shared ?? []) as { block: string; files: string[] }[];
   const nameOf = (b: string) => skeleton?.nodes.find((n) => n.id === b)?.name ?? b;
   const dashed = self?.status === "planned";
+  const standing = view.standings.get(id);
+  const stateOf = (s: TigSentence) => view.states.get(sentenceKey(s));
+  const filters = (["all", "pending", "candidate", "trouble", "disputed", "open"] as TigFilter[]).filter((f) => f === "all" || sentences.some((s) => inFilter(stateOf(s), f)));
+  const shownSentences = sentences.filter((s) => inFilter(stateOf(s), filter));
+  const docsHere = [...new Set(sentences.map((s) => s.path))];
 
   return (
     <div className="block-editor">
@@ -74,28 +108,36 @@ export default function BlockEditor(props: {
             <StatusDot status={self?.status} />
             <h1>{name}</h1>
             <span className={`be-badge ${self?.status ?? ""}`}>{KIND_TEXT[kind] ?? kind}</span>
-            {top && (
-              <span className="be-head-actions">
-                <button
-                  className={`vsc-button secondary ${props.inFocus ? "in-focus" : ""}`}
-                  onClick={() => props.onFocus(props.inFocus ? "remove" : "pin")}
-                  title={props.inFocus ? "現在在 Focus（你最近關注的）：碰到它的提案提高一級確認。按一下移出" : "放進 Focus：碰到它的提案提高一級確認"}
-                >
-                  {props.inFocus ? "移出 Focus" : "加入 Focus"}
-                </button>
-                <button className="vsc-button secondary" onClick={props.onOpenChat} title="和 AI 討論這個積木：它只拿到這塊的文句、hashid 和檔案">
-                  <IconChat size={14} /> 積木對話
-                </button>
+            <span className="be-head-actions">
+              {top && (
+                <>
+                  <button
+                    className={`vsc-button secondary ${props.inFocus ? "in-focus" : ""}`}
+                    onClick={() => props.onFocus(props.inFocus ? "remove" : "pin")}
+                    title={props.inFocus ? "現在在 Focus（你最近關注的）：碰到它的提案提高一級確認。按一下移出" : "放進 Focus：碰到它的提案提高一級確認"}
+                  >
+                    {props.inFocus ? "移出 Focus" : "加入 Focus"}
+                  </button>
+                  <button className="vsc-button secondary" onClick={props.onOpenChat} title="和 AI 討論這個積木：它只拿到這塊的文句、hashid 和檔案">
+                    <IconChat size={14} /> 積木對話
+                  </button>
+                </>
+              )}
+              <button className="vsc-button secondary" onClick={props.onOpenVerify} title="到驗證頁看這個積木的實作成果；還沒有的話可以直接提出">
+                <IconVerify size={14} /> 驗證{verifications > 0 ? ` ${verifications}` : ""}
+              </button>
+              {top && (
                 <button className="vsc-button secondary" onClick={props.onLook} title="在積木圖裡進到這個積木">
                   打開
                 </button>
-              </span>
-            )}
+              )}
+            </span>
           </div>
           <div className="be-facts">
             <div>
               <span className="fact-key">對照</span>
               {sentences.length} 句文句 · {(a.commits as string[] | undefined)?.length ?? 0} 個 hashid · {files.length} 個檔案
+              <BlockBadge standing={standing} onLight={setFilter} />
             </div>
           </div>
         </div>
@@ -116,20 +158,44 @@ export default function BlockEditor(props: {
 
         {sentences.length > 0 && (
           <Section title={`文句（${sentences.length}）`} open>
-            <ul className="be-sentences">
-              {sentences.map((s) => (
-                <li key={`${s.path}#${s.line}#${s.text}`}>
-                  <button className="be-link" title={`${s.path}:${s.line}`} onClick={() => props.onOpenSentence(s)}>
-                    {s.text}
+            {filters.length > 1 && (
+              <div className="seg small be-filter">
+                {filters.map((f) => (
+                  <button key={f} className={filter === f ? "on" : ""} onClick={() => setFilter(f)}>
+                    {FILTER_TEXT[f]} {f === "all" ? sentences.length : sentences.filter((s) => inFilter(stateOf(s), f)).length}
                   </button>
-                  {s.ids?.map((h) => (
-                    <span key={h} className="hash-chip">
-                      {h}
-                    </span>
-                  ))}
-                </li>
-              ))}
+                ))}
+              </div>
+            )}
+            {shownSentences.length === 0 && <div className="hint">這個積木沒有這類的文句了。</div>}
+            <ul className="be-sentences">
+              {shownSentences.map((s) => {
+                const st = stateOf(s);
+                const full = related.get(sentenceKey(s)) ?? s;
+                return (
+                  <li key={`${s.path}#${s.line}#${s.text}`}>
+                    <button className="be-link" title={`${s.path}:${s.line}`} onClick={() => props.onOpenSentence(s)}>
+                      {s.text}
+                    </button>
+                    {st?.disputed && <span className="tag state dispute">有爭議</span>}
+                    {!!st?.stale.length && <span className="tag state fail" title={st.stale.join("\n")}>沒跟上</span>}
+                    {st?.pending && <span className="tag state ask">等你確認</span>}
+                    {!st?.matched && !st?.pending && !st?.stale.length && !st?.disputed && <span className="tag">還沒對照</span>}
+                    {full.intents?.map((i) => <IntentChip key={i.ref} id={i.short} revision={i.revision} />)}
+                    {st?.disputes.filter((d) => !full.intents?.some((i) => i.short === d)).map((d) => <IntentChip key={d} id={d} />)}
+                    {s.ids?.map((h) => <HashChip key={h} id={h} candidate={st?.candidates.includes(h)} />)}
+                  </li>
+                );
+              })}
             </ul>
+          </Section>
+        )}
+
+        {docsHere.length > 0 && (
+          <Section title={`涉及的文檔（${docsHere.length}）`} open>
+            <div className="chip-row">
+              {docsHere.map((p) => <DocChip key={p} path={p} />)}
+            </div>
           </Section>
         )}
 

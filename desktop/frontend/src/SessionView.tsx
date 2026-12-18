@@ -7,6 +7,7 @@ import { useAgent, useSlashMenu } from "./workbench/AgentCommands";
 import { Expand, Shut } from "./workbench/Shut";
 import { composing } from "./workbench/ime";
 import { IconClose, IconFile, IconHand } from "./workbench/Icons";
+import { errorWords } from "./workbench/errors";
 
 // The conversation of one construction, like a Claude Code session: what you
 // asked (pictures included), what the builder says and does, its questions,
@@ -117,7 +118,7 @@ export default function SessionView(props: {
       if (done) setNote(done);
       await props.onChanged();
     } catch (e) {
-      setNote(String(e));
+      setNote(errorWords(e));
     } finally {
       setBusy(false);
     }
@@ -352,7 +353,7 @@ function statusText(s: string) {
       proposed: "等你批准",
       approved: "準備施工",
       building: "施工中",
-      built: "施工完成，等你確認",
+      built: "施工完成，等你接受",
       failed: "施工沒有成功",
       confirmed: "已確認",
       rejected: "已退回",

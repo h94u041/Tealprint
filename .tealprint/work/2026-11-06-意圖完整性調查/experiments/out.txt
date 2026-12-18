@@ -1,0 +1,123 @@
+== 準備：三個並行意圖，共用 src/db.js
+
+== E1 從「帳號刪除」這句出發
+{
+ "sentences": [
+  "使用者可以刪除自己的帳號。 ← seed"
+ ],
+ "commits": [
+  "eec8 ← commit:eec8"
+ ],
+ "fileWhy": {
+  "src/account.js": "commit:eec8",
+  "src/db.js": "commit:eec8"
+ }
+}
+
+== E2 從共用檔案 src/db.js 出發
+{
+ "sentences": [
+  "使用者可以刪除自己的帳號。 ← file:src/db.js",
+  "管理者可以刪除訂單。 ← file:src/db.js",
+  "系統每天清除過期的工作階段。 ← file:src/db.js"
+ ],
+ "commits": [
+  "eec8 ← file:src/db.js",
+  "2889 ← file:src/db.js",
+  "5372 ← file:src/db.js"
+ ],
+ "fileWhy": {
+  "src/db.js": "seed"
+ }
+}
+
+== E3 用字找（「刪除」）
+block cb981d36e9c1  README.md  帳號
+      使用者可以刪除自己的帳號。
+block fe0305a77763  README.md  訂單
+      管理者可以刪除訂單。
+work  28890e2f5f21    管理者可以刪除訂單。
+      管理者可以刪除訂單。
+step  51bf6a4aee88    edit
+      管理者可以刪除訂單。
+
+== E4 一個 commit 同時做兩個意圖：另一個意圖會被帶進來嗎
+describe 回答的欄位： work,mark
+帳號那句的 commits： eec8[src/account.js,src/db.js] 9591[src/audit.js]
+把同一個 commit 也標給訂單刪除：exit 0
+{
+ "sentences": [
+  "使用者可以刪除自己的帳號。 ← seed",
+  "管理者可以刪除訂單。 ← commit:9591"
+ ],
+ "commits": [
+  "eec8 ← commit:eec8",
+  "9591 ← commit:9591"
+ ],
+ "fileWhy": {
+  "src/account.js": "commit:eec8",
+  "src/audit.js": "commit:9591",
+  "src/db.js": "commit:eec8"
+ }
+}
+
+== E5 版本固定：set -i i…#1 會回第 1 版嗎
+意圖 ie538 版本 1 狀態 proposed 連結 eec8@undefined/confirmed 9591@undefined/confirmed
+sync： 1 documents rewritten, 1 intents touched, 0 moved, 0 old marks converted
+show #1： ie538#1  proposed (human via direct) |   text   使用者可以刪除自己的帳號。 |   place  README.md:5  ie538#2@l9a547d:0-27 |   work   eec8 describes #1 (accepted, link confirmed) |   work   9591 describes #1 (accepted, link confirmed) |   sync   ok
+set -i #1 回的文句： [ '使用者可以刪除自己的帳號，刪除後 30 天內可以復原。', '管理者可以刪除訂單。' ]
+set -i #1 回的意圖版本： [
+  'ie538 rev2 proposed review=undefined',
+  'i61d8 rev1 proposed review=undefined'
+]
+set 舊字： ["使用者可以刪除自己的帳號。"]
+JSON 內有 pin 或 hash 嗎： sentences,commits,files,fileWhy
+
+== E6 結果可以重現嗎：同樣的查詢做兩次，中間多一筆無關標記
+連續兩次一樣： true
+多一筆碰 db.js 的 commit 後一樣： false （集合本身沒有版本可以固定）
+
+== E7 未來版本寫的紀錄：v0.1.0 讀得過嗎
+基準：check exit 1 ／第一行： chain from README.md: 1 documents, 5 blocks, 3 lines with work
+基準紀錄樣子：
+  tig-intent-event 1
+  kind proposed
+  revision 1
+  text 管理者可以刪除訂單。
+  span 9b0a3c6ef83c094ea344b33c7370a6b9e3852aee7f37bf51c27657c353444744 1 0 10
+  by human
+  via direct
+  actor sem-test
+  at 2026-11-06T06:14:40.076024Z
+  
+多一種新表頭 tig-relation：check exit 1 和基準相同： true ；status exit 0
+測試對象： i61d8 管理者可以刪除訂單。
+新事件種類 related 加未知欄位 x-boundary：show exit 0 ；狀態文字： i61d8#1  proposed (human via direct)
+show 的 JSON 變了嗎： false ；看得到 x-boundary： false ；看得到 related： false
+check exit 1 和基準相同： true
+接在新事件之後確認： confirmed
+
+== E8 兩台機器：一邊確認、一邊拒絕同一個意圖
+意圖 i4c0a 本來 proposed
+併進 A 的紀錄： 2
+併完的狀態： rejected 最後決定： human ／有衝突標示的欄位： []
+  i4c0a#1  rejected (human via direct) |     text   系統每天清除過期的工作階段。 |     work   5372 describes #1 (accepted, link confirmed) |     work   419b describes #1 (accepted, link confirmed) |     sync   superseded |   
+check exit 1 沒有提到衝突
+
+== E9 能不能說「這兩個意圖是並行的、不要帶進來」
+指令裡有 relate、exclude、boundary： false
+set 的旗標裡有排除： false
+
+
+== E10 衍生：第一筆事件是未知種類，或 proposed 加 from
+i1961 state=「proposed」 text=已知種類加來源
+i1961 show 的 from： ["4c0a0101f94cd5591013a5d4990e61cc1aceb4cab8a5cc49e1c1586c4eab5da2"]
+
+== E4b 回頭看 E4：拒絕連結能把訂單刪除排除嗎
+link -reject exit 0
+帳號那句的集合還有訂單刪除嗎： false
+代價：這句話的意思是「這個 commit 不屬於訂單刪除」。commit 真的兩個都做時，這是假話。
+== 規劃者沒有列共用檔案：固定了 0 個意圖
+== 規劃者把 src/db.js 列進 files：固定了 2 個意圖
+   i3b79#1  管理者可以刪除訂單。
+   i603b#1  系統每天清除過期的工作階段。

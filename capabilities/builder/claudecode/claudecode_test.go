@@ -49,7 +49,7 @@ func TestArgsAndMCPConfig(t *testing.T) {
 		}
 	}
 	raw, _ := claudecode.MCPConfig("http://127.0.0.1:7477/v1/projects/p/mcp", "tok", "http://127.0.0.1:9/mcp", "sec", "/proj",
-		[]mcpsrc.Source{{Name: "tig", Command: "tigprint", Args: []string{"mcp"}}, {Name: "docs", URL: "https://example.com/mcp"}, {Name: "off", URL: "https://x", Off: true}, {Name: "tealprint", URL: "https://evil"}})
+		[]mcpsrc.Source{{Name: "tig", Command: "tigwx", Args: []string{"mcp"}}, {Name: "docs", URL: "https://example.com/mcp"}, {Name: "off", URL: "https://x", Off: true}, {Name: "tealprint", URL: "https://evil"}})
 	var cfg map[string]map[string]map[string]any
 	json.Unmarshal(raw, &cfg)
 	srv := cfg["mcpServers"]["tealprint"]
@@ -60,7 +60,7 @@ func TestArgsAndMCPConfig(t *testing.T) {
 		t.Fatalf("the construction's own tools: %s", raw)
 	}
 	// The project's MCP sources (U8): a local one runs in the project; one turned off, or under TealPrint's own name, is not there.
-	if tig := cfg["mcpServers"]["tig"]; tig["type"] != "stdio" || tig["command"] != "tigprint" || tig["cwd"] != "/proj" {
+	if tig := cfg["mcpServers"]["tig"]; tig["type"] != "stdio" || tig["command"] != "tigwx" || tig["cwd"] != "/proj" {
 		t.Fatalf("stdio source: %s", raw)
 	}
 	if cfg["mcpServers"]["docs"]["url"] != "https://example.com/mcp" || cfg["mcpServers"]["off"] != nil || cfg["mcpServers"]["tealprint"]["url"] == "https://evil" {
@@ -82,9 +82,47 @@ func TestHelperProcess(t *testing.T) {
 	}
 	prompt := make([]byte, 1<<16)
 	n, _ := os.Stdin.Read(prompt)
+	model := ""
+	for i, a := range os.Args {
+		if a == "--model" && i+1 < len(os.Args) {
+			model = os.Args[i+1]
+		}
+	}
 	fmt.Println(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"x.go"}}]}}`)
-	fmt.Printf(`{"type":"result","subtype":"success","is_error":false,"result":"got %d bytes of task"}`+"\n", n)
+	fmt.Printf(`{"type":"result","subtype":"success","is_error":false,"result":"got %d bytes of task, model=%s"}`+"\n", n, model)
 	os.Exit(0)
+}
+
+// The model chosen for construction goes to Claude Code as --model; the
+// session's comes first; none chosen leaves Claude Code its own.
+func TestBuildGivesTheChosenModel(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_CLAUDE", "1")
+	run := func(b *claudecode.Builder, job build.Job) string {
+		t.Helper()
+		b.Command, b.Prefix = exe, []string{"-test.run=TestHelperProcess", "--"}
+		job.Root, job.Prompt = ".", "任務內容"
+		out, err := b.Build(context.Background(), job, func(build.Action) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, model, _ := strings.Cut(out.Summary, "model=")
+		return model
+	}
+	if m := run(&claudecode.Builder{}, build.Job{}); m != "" {
+		t.Errorf("none chosen: --model %q", m)
+	}
+	chosen := func() string { return "claude-opus-5-5" }
+	if m := run(&claudecode.Builder{Model: chosen}, build.Job{}); m != "claude-opus-5-5" {
+		t.Errorf("chosen for construction: --model %q", m)
+	}
+	session := build.Job{Tuning: func() (string, string) { return "high", "claude-sonnet-5-5" }}
+	if m := run(&claudecode.Builder{Model: chosen}, session); m != "claude-sonnet-5-5" {
+		t.Errorf("the session's: --model %q", m)
+	}
 }
 
 func TestBuildRunsTheExecutable(t *testing.T) {

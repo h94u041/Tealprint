@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,8 +27,11 @@ import (
 // from the start. Like git init it asks nothing and records no commit: the code
 // already there is simply not bound to anything yet.
 func OpenTig(ctx context.Context, p Project, actor string) error {
-	if p.Root == "" || tig.Open(p.Root).Exists() {
+	if p.Root == "" {
 		return nil
+	}
+	if tig.Open(p.Root).Exists() {
+		return keepOutside(p)
 	}
 	_, err := JoinTig(ctx, p, false, actor)
 	return err
@@ -318,6 +322,32 @@ func OwnersOf(ctx context.Context, p Project, files []string) map[string]string 
 	for _, f := range files {
 		if bs := pic.Of("", f); len(bs) > 0 {
 			out[f] = bs[0].ID
+		}
+	}
+	return out
+}
+
+// BlocksOfFile is every block a file is in: a file can be in several.
+func BlocksOfFile(ctx context.Context, p Project, file string) []string {
+	pic, _ := PictureOf(ctx, p)
+	out := []string{}
+	for _, b := range pic.Of("", file) {
+		out = append(out, b.ID)
+	}
+	return out
+}
+
+// DocumentsOf is the documents the relations read, the guesses left out: those
+// are a document of their own, with its own place.
+func DocumentsOf(ctx context.Context, p Project) []string {
+	_, rel := PictureOf(ctx, p)
+	if rel == nil {
+		return nil
+	}
+	var out []string
+	for _, s := range rel.Sentences {
+		if !s.Inferred && !slices.Contains(out, s.Path) {
+			out = append(out, s.Path)
 		}
 	}
 	return out

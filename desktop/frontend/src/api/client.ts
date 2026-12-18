@@ -82,15 +82,19 @@ export interface Batch {
 export interface DocView {
   id: string;
   name: string;
-  kind: "project" | "request" | "block" | "inferred";
+  kind: "project" | "request" | "block" | "inferred" | "detail" | "actions";
   path: string;
-  status: "asking" | "writing" | "written" | "failed";
+  /** new: only the title TealPrint wrote when the project was opened; nothing asked yet. */
+  status: "new" | "asking" | "writing" | "written" | "failed";
   version: number;
   summary?: string;
   error?: string;
   changeSet?: string;
   blocks: string[];
-  content: string;
+  /** What TealPrint keeps: only from doc(id), or docs({ content: true }). */
+  content?: string;
+  /** The file as it is in the folder now (what tig's line numbers count): only from doc(id). */
+  text?: string;
 }
 
 export interface DocVersion {
@@ -176,6 +180,8 @@ export interface StreamEvent {
   type: string;
   stream: string;
   actor: string;
+  /** What happened; a node event's says which node (and its type, when it is made). */
+  payload?: unknown;
 }
 
 export interface Connection {
@@ -477,6 +483,8 @@ export interface FileContent {
   binary: boolean;
   truncated: boolean;
   text: string;
+  /** Every block the file is in: a file can be in several. */
+  blocks?: string[];
 }
 
 /** A function or block marked in the code: where a request starts, not its limit. */
@@ -486,6 +494,86 @@ export interface CodeAnchor {
   start: number;
   end: number;
   label?: string;
+}
+
+/** A button: what an agent offers instead of doing it, run by TealPrint when you press it. */
+export interface ButtonSpec {
+  kind: "service" | "command" | "app" | "open" | "steps";
+  title: string;
+  command?: string;
+  open?: string;
+  dir?: string;
+  where?: string;
+  steps?: { do: string; expect: string }[];
+}
+
+/** Troubleshooting (spec 5.14): one shape for every place that can fail. */
+export type TroubleKind = "button" | "request" | "build" | "tig" | "ai";
+export type TroubleStatus = "ok" | "bad" | "warn" | "info";
+
+/** Something you can press; says is what pressing it changes. */
+export interface TroubleFix {
+  id: string;
+  label: string;
+  says: string;
+  kind: "edit" | "stop" | "holder" | "login" | "ask" | "go" | "retry" | "copy";
+  args?: Record<string, string>;
+}
+
+export interface TroubleFinding {
+  check: string;
+  title: string;
+  status: TroubleStatus;
+  seen?: string;
+  cause?: string;
+  lines?: string[];
+  fixes?: TroubleFix[];
+}
+
+export interface TroubleReport {
+  kind: TroubleKind;
+  subject: string;
+  title: string;
+  at: string;
+  findings: TroubleFinding[];
+  summary: string;
+  worst: TroubleStatus;
+}
+
+export interface ButtonItem extends ButtonSpec {
+  id: string;
+  /** It is in the buttons' document. */
+  kept: boolean;
+  run?: RunStatus;
+}
+
+export interface ButtonList {
+  items: ButtonItem[];
+  /** A taken port is moved without asking. */
+  autoPort: boolean;
+  /** The buttons' document. */
+  doc: string;
+}
+
+/** The question about a port that is taken. */
+export interface PortBusy {
+  port: number;
+  address: string;
+  holder?: { pid: number; name: string };
+  /** TealPrint itself runs what is on it. */
+  managed?: string;
+  /** Why it cannot be replaced. */
+  why?: string;
+  /** A port nothing is on (0: none nearby). */
+  free: number;
+}
+
+export interface PortChoice {
+  choice: "replace" | "other" | "free";
+  pid?: number;
+  number?: number;
+  /** 之後不需詢問. */
+  always?: boolean;
 }
 
 /** A verification's last run. */
@@ -501,6 +589,13 @@ export interface RunStatus {
   ended?: string;
   /** It runs in a console window of its own; its output is there. */
   console?: boolean;
+  /** What it actually runs and where it is: a port may have been moved. */
+  command?: string;
+  open?: string;
+  /** Something done about this run you should know of. */
+  note?: string;
+  /** What a command left behind: the files it changed. */
+  produced?: string[];
   /** The AI's reading of the run when it failed (spec 29). */
   diagnosis?: Diagnosis;
 }
@@ -540,9 +635,47 @@ export interface HandAsk {
   class: string;
 }
 
+/** One thing the independent review judged (spec 35). */
+export interface ReviewItem {
+  kind: "new" | "related" | "done";
+  ref?: string;
+  text: string;
+  verdict: "conformant" | "partial" | "divergent" | "unknown";
+  why?: string;
+  evidence?: { source: string; quote: string }[];
+}
+
+export interface Review {
+  status: "running" | "done" | "failed";
+  stage?: string;
+  at?: string;
+  model?: string;
+  error?: string;
+  items?: ReviewItem[];
+  unexplained?: { file: string; what: string }[];
+  checks?: { command: string; ran: boolean; ok: boolean; exit?: number; output?: string; reason?: string }[];
+  notShown?: string[];
+  testsChanged?: string[];
+  relatedLeftOut?: number;
+  dropped?: number;
+}
+
+/** A planned check the rules ask about before it runs. */
+export interface ReviewAsk {
+  command: string;
+  decision: string;
+  class?: string;
+  reason?: string;
+}
+
 /** A way to verify a construction yourself (spec 28). */
 export interface Verification {
   id: string;
+  /** Who offered it, for how it is run: none a construction's verification, button a button, live something running with nowhere else to be. */
+  source?: "button" | "live";
+  /** It is in the buttons' document. */
+  kept?: boolean;
+  dir?: string;
   title: string;
   kind: "command" | "service" | "app" | "open" | "steps";
   command?: string;
@@ -559,11 +692,25 @@ export interface Verification {
   installs?: Record<string, RunStatus>;
 }
 
-/** A construction that can be verified: a stage. */
+/** Something that can be verified, whatever offered it: a stage. */
 export interface Stage {
-  changeSet: string;
+  id: string;
+  /** What a construction left, what you asked to see, the buttons you kept, or what else runs. */
+  source: "changeSet" | "request" | "kept" | "live";
+  /** The blocks it is about. */
+  blocks?: string[];
+  /** What the planner said, for a request. */
+  reply?: string;
+  changeSet?: string;
   goal: string;
   status: string;
+  /** Still out of the project: it is tried in a copy of what it left. */
+  candidate?: boolean;
+  /** It left something to take. */
+  hasResult?: boolean;
+  /** The independent reading of it, and what that runs. */
+  review?: Review;
+  checks?: string[];
   verifyHow: string[];
   items: Verification[];
 }
@@ -715,6 +862,8 @@ export interface HistoryChange {
 
 /** Where a project stands with tig (spec 31). */
 export interface TigStatus {
+  /** Correspondences written down that nobody has agreed with: they match nothing yet. */
+  unconfirmed?: number;
   joined: boolean;
   root: string;
   hasFiles: boolean;
@@ -756,6 +905,100 @@ export interface TigSentenceIntent {
   from: number;
   to: number;
   commits?: string[];
+  /** All that is said about code going with it, decided or not. */
+  links?: TigSentenceLink[];
+  /** What is said about it and other intents, decided or not. */
+  relations?: TigIntentRelation[];
+  /** Decisions on it were taken apart and nobody has settled them. */
+  disputed?: boolean;
+}
+
+/** What is said about an intent and another one. */
+export interface TigIntentRelation {
+  kind: string;
+  /** The other intent's short ID. */
+  with: string;
+  /** It was said of this intent, from the other one. */
+  incoming?: boolean;
+  state: string;
+  by?: string;
+  via?: string;
+  actor?: string;
+  reason?: string;
+  at?: string;
+}
+
+/** One thing that happened to an intent. */
+export interface TigIntentEvent {
+  id: string;
+  parent?: string;
+  kind: string;
+  revision: number;
+  text?: string;
+  by?: string;
+  via?: string;
+  actor?: string;
+  reason?: string;
+  source?: string;
+  at: string;
+}
+
+/** Decisions on the same state of an intent, taken by people who had not seen each other's. */
+export interface TigIntentFork {
+  after: string;
+  events: TigIntentEvent[];
+}
+
+/** An intent as a list shows it. */
+export interface TigIntentRow {
+  short: string;
+  text: string;
+  state: string;
+  revision: number;
+  review?: boolean;
+  disputed?: boolean;
+  by?: string;
+  via?: string;
+}
+
+/** An intent with everything that happened to it. */
+export interface TigIntentHistory extends TigIntentRow {
+  id: string;
+  actor?: string;
+  log?: TigIntentEvent[];
+  forks?: TigIntentFork[];
+}
+
+/** Where an intent is in the documents. */
+export interface TigPlace {
+  path: string;
+  line: number;
+  ref: string;
+}
+
+/** A commit on an intent. */
+export interface TigWorkOfIntent {
+  short: string;
+  kind: string;
+  revision: number;
+  acceptance: string;
+  state: string;
+  by?: string;
+  via?: string;
+  reason?: string;
+}
+
+/** One commit said to go with an intent. */
+export interface TigSentenceLink {
+  commit: string;
+  kind: string;
+  /** proposed: someone says so, nobody has agreed. confirmed: it stands. */
+  state: string;
+  acceptance: string;
+  by?: string;
+  via?: string;
+  reason?: string;
+  files?: string[];
 }
 
 /** What tig answers about an intent's reference. */
@@ -767,6 +1010,31 @@ export interface TigIntentView {
   text: string;
   sync: string;
   previous?: { ref: string; text: string; reason?: string };
+  by?: string;
+  via?: string;
+  actor?: string;
+  places?: TigPlace[];
+  works?: TigWorkOfIntent[];
+  from?: string[];
+  relations?: TigIntentRelation[];
+  rejected?: TigIntentRelation[];
+  forks?: TigIntentFork[];
+}
+
+/** What tig answers about a commit's reference. */
+export interface TigWorkView {
+  short: string;
+  acceptance: string;
+  decision?: { state: string; by?: string; via?: string; actor?: string; reason?: string; at?: string };
+  /** The intents it goes with, each with its revision: i7f3a#2. */
+  intents?: string[];
+}
+
+/** What the documents say about each other. */
+export interface TigDocGraph {
+  docs: { path: string; title: string; main?: boolean; inferred?: boolean; orphan?: boolean; files?: number }[];
+  links: { from: string; to: string; under?: string[] }[];
+  missing?: { path: string; line?: number; message: string }[];
 }
 
 export interface TigCommitLink {
@@ -787,10 +1055,9 @@ export interface TigCommitLink {
 /** Everything the document viewer shows (spec 32). */
 export interface TigRelations {
   root: string;
-  docs: Record<string, string>;
   sentences: TigSentence[];
   commits: TigCommitLink[];
-  blocks: { id: string; name: string; kind: string; dashed: boolean }[];
+  blocks: { id: string; name: string; kind: string; dashed: boolean; commits?: string[] }[];
 }
 
 /** Where a set starts from. */
@@ -823,6 +1090,8 @@ export interface TigCommit {
   short: string;
   intent: string;
   result: string;
+  /** candidate, accepted or rejected. */
+  acceptance?: string;
   actor?: string;
   at: string;
   files?: string[];
@@ -841,6 +1110,8 @@ export interface CommitRef {
 }
 
 export interface TigFinding {
+  /** The text block of the document it is about. */
+  block?: string;
   path?: string;
   title?: string;
   line?: number;
@@ -849,9 +1120,11 @@ export interface TigFinding {
 }
 
 export interface TigReport {
+  closed?: boolean;
   marks?: number;
   broken?: TigFinding[];
   stale?: TigFinding[];
+  undesigned?: string[];
   unbound?: string[];
 }
 
@@ -1102,6 +1375,11 @@ export class CoreSession {
     return this.call<Versions>("PUT", "/v1/versions/current", { id });
   }
 
+  /** What calling an AI needs on this computer; nothing is sent to the service. */
+  diagnoseAI() {
+    return this.call<TroubleReport>("POST", "/v1/diagnose/ai");
+  }
+
   testProvider(name: string) {
     return this.call<{ ok: boolean; model?: string; code?: string; error?: string }>("POST", `/v1/settings/llm/providers/${encodeURIComponent(name)}/test`);
   }
@@ -1124,6 +1402,9 @@ export class CoreSession {
   }
 }
 
+/** GETs started in this task, by URL: shared by whoever asks for the same one now. */
+const sameMoment = new Map<string, Promise<unknown>>();
+
 /** Calls scoped to one project (spec 3.5). */
 export class CoreClient {
   private readonly base: string;
@@ -1137,7 +1418,23 @@ export class CoreClient {
     return new CoreSession(this.conn);
   }
 
-  private async get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  /**
+   * The same GET asked for by several screens at the same moment (one render's
+   * effects) goes out once and they share the answer (2026-11-20 P1). Only within
+   * the same task: a later ask, after something changed, always gets its own.
+   */
+  private get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    if (signal) return this.fetchJSON<T>(path, signal);
+    const key = this.base + path;
+    const was = sameMoment.get(key);
+    if (was) return was as Promise<T>;
+    const p = this.fetchJSON<T>(path);
+    sameMoment.set(key, p);
+    setTimeout(() => sameMoment.delete(key), 0);
+    return p;
+  }
+
+  private async fetchJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
     const resp = await fetch(this.base + path, {
       headers: { Authorization: `Bearer ${this.conn.token}` },
       signal,
@@ -1251,6 +1548,8 @@ export class CoreClient {
     handLevel?: string;
     /** The permission mode (item 2): "", acceptEdits, plan or bypass. */
     permissionMode?: string;
+    /** A taken port is moved without asking. */
+    autoPort?: boolean;
     /** How many constructions build at once (並行施工, 1–4). */
     parallel?: number;
     builder?: string;
@@ -1396,6 +1695,31 @@ export class CoreClient {
     return this.get<{ intent?: TigIntentView }>(`/tig/show?ref=${encodeURIComponent(ref)}`);
   }
 
+  /** What a reference means: an intent, a line, a commit or an event. */
+  tigShow(ref: string) {
+    return this.get<{ ref: string; kind: string; intent?: TigIntentView; work?: TigWorkView; line?: { hash: string; text: string; places?: TigPlace[]; intents?: string[] }; event?: TigIntentEvent & { short: string } }>(`/tig/show?ref=${encodeURIComponent(ref)}`);
+  }
+
+  /** Every intent, whatever became of it. */
+  tigIntents() {
+    return this.get<TigIntentRow[]>("/tig/intents");
+  }
+
+  /** An intent and everything that happened to it. */
+  tigIntentLog(ref: string) {
+    return this.get<TigIntentHistory>(`/tig/intents/${encodeURIComponent(ref)}/log`);
+  }
+
+  /** What the documents say about each other: only what is written down. */
+  tigDocGraph() {
+    return this.get<TigDocGraph>("/tig/docgraph");
+  }
+
+  /** Your decision on what two intents have to do with each other. */
+  tigRelate(from: string, to: string, kind: string, state: "confirmed" | "rejected", reason?: string) {
+    return this.post<unknown>("/tig/relate", { from, to, kind, state, reason });
+  }
+
   /** Your decision on what a sentence means. */
   tigDecideIntent(intent: string, action: "confirm" | "reject" | "retire", reason?: string) {
     return this.post<unknown>("/tig/intent", { intent, action, reason });
@@ -1406,9 +1730,19 @@ export class CoreClient {
     return this.post<unknown>("/tig/accept", { work, state, reason });
   }
 
-  /** 分析拆解: the AI writes sentences for the code not bound yet; asks about spending first. */
+  /** Your decision on whether some code goes with a sentence. */
+  tigDecideLink(intent: string, work: string, state: "confirmed" | "rejected", reason?: string) {
+    return this.post<unknown>("/tig/link", { intent, work, state, reason });
+  }
+
+  /** 逆向標記: the program proposes what the lines point at; the AI's part asks first. */
   tigAnalyze() {
-    return this.post<{ question?: string; started: boolean }>("/tig/analyze");
+    return this.post<{ question?: string; started: boolean; proposed: number; openLines: number; openFiles: number }>("/tig/analyze");
+  }
+
+  /** All the code as one hashid and every line goes with it; asks first. */
+  tigForceInit() {
+    return this.post<{ question: string }>("/tig/force-init");
   }
 
   /** A construction from what you picked in the document viewer: now, or into the queue. */
@@ -1449,6 +1783,11 @@ export class CoreClient {
     return this.post<{ request: string }>("/requests", { text, ...(scope?.length ? { scope } : {}), ...(images?.length ? { images } : {}) });
   }
 
+  /** Asking to see a result: what becomes of it shows on the verification page. */
+  requestVerify(text: string, scope?: string[]) {
+    return this.post<{ request: string }>("/requests", { text, verify: true, ...(scope?.length ? { scope } : {}) });
+  }
+
   /** A request that starts from a function or block marked in the code (spec 28). */
   requestFrom(text: string, anchor: CodeAnchor) {
     return this.post<{ request: string }>("/requests", { text, anchor });
@@ -1461,6 +1800,74 @@ export class CoreClient {
 
   fileContent(path: string, signal?: AbortSignal) {
     return this.get<FileContent>(`/files/content?path=${encodeURIComponent(path)}`, signal);
+  }
+
+  /** The buttons this project keeps, and whatever else is running. */
+  buttons(signal?: AbortSignal) {
+    return this.get<ButtonList>("/buttons", signal);
+  }
+
+  /** How a button is doing: what it is called here, and its last run. */
+  buttonStatus(spec: ButtonSpec) {
+    return this.post<ButtonItem>("/buttons/status", spec);
+  }
+
+  /** Pressing a button: the hands rules may ask, a taken port is asked about; otherwise TealPrint runs it. */
+  /** A file of the project as bytes, for a result to draw; a verification looks where it runs. */
+  async resultFile(path: string, verification?: string) {
+    const query = `path=${encodeURIComponent(path)}${verification ? `&verification=${encodeURIComponent(verification)}` : ""}`;
+    const resp = await fetch(`${this.base}/results/file?${query}`, { headers: { Authorization: `Bearer ${this.conn.token}` } });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => null);
+      throw new Error(body?.error ?? `${resp.status}`);
+    }
+    return resp.blob();
+  }
+
+  /** Why a web address will not show inside a page ("": nothing says so). */
+  frameRefusal(url: string) {
+    return this.post<{ refusal: string }>("/frame", { url }).then((r) => r.refusal);
+  }
+
+  /** Brings the window of what a button runs forward. */
+  focusButton(id: string) {
+    return this.post<{ focused: boolean }>(`/buttons/${encodeURIComponent(id)}/focus`, {}).then((r) => r.focused);
+  }
+
+  /** Brings the window of what a verification runs forward. */
+  focusVerification(id: string) {
+    return this.post<{ focused: boolean }>(`/verifications/${encodeURIComponent(id)}/focus`, {}).then((r) => r.focused);
+  }
+
+  pressButton(spec: ButtonSpec, more: { allow?: "once" | "always"; port?: PortChoice; restart?: boolean } = {}) {
+    return this.post<{ id?: string; started?: boolean; shown?: boolean; ask?: HandAsk; busy?: PortBusy; address?: string; note?: string }>("/buttons/run", { ...spec, ...more });
+  }
+
+  addButton(spec: ButtonSpec) {
+    return this.post<ButtonItem>("/buttons", spec);
+  }
+
+  removeButton(id: string) {
+    return this.post<{ ok: boolean }>("/buttons/remove", { id });
+  }
+
+  stopButton(id: string) {
+    return this.post<{ stopped: boolean }>(`/buttons/${encodeURIComponent(id)}/stop`, {});
+  }
+
+  /** Looks into why something does not work; changes nothing. */
+  diagnose(kind: TroubleKind, id = "") {
+    return this.post<TroubleReport>("/diagnose", { kind, id });
+  }
+
+  /** Presses a fix the last report offered (edit, stop, holder). An edit answers with the rewritten button. */
+  diagnoseFix(kind: TroubleKind, id: string, fix: string) {
+    return this.post<{ done: boolean; id?: string; button?: ButtonSpec }>("/diagnose/fix", { kind, id, fix });
+  }
+
+  /** A run with its output ({} when it never ran). */
+  buttonOutput(id: string) {
+    return this.get<Partial<RunStatus>>(`/buttons/${encodeURIComponent(id)}/run`);
   }
 
   /** Stages and their verifications, newest first (spec 28). */
@@ -1479,10 +1886,12 @@ export class CoreClient {
    * missing the checks come back (prepare) instead. One that opens something
    * comes back as open: opening is the app's.
    */
-  runVerification(id: string, allow?: "once" | "always", skipChecks?: boolean) {
-    return this.post<{ started?: boolean; ask?: HandAsk; prepare?: CheckOut[]; open?: boolean }>(`/verifications/${encodeURIComponent(id)}/run`, {
+  runVerification(id: string, allow?: "once" | "always", skipChecks?: boolean, port?: PortChoice, restart?: boolean) {
+    return this.post<{ started?: boolean; ask?: HandAsk; prepare?: CheckOut[]; open?: boolean; busy?: PortBusy }>(`/verifications/${encodeURIComponent(id)}/run`, {
       ...(allow ? { allow } : {}),
       ...(skipChecks ? { skipChecks } : {}),
+      ...(port ? { port } : {}),
+      ...(restart ? { restart } : {}),
     });
   }
 
@@ -1543,9 +1952,14 @@ export class CoreClient {
     return this.post<{ request: string }>(`/${about}/${encodeURIComponent(id)}/chat/${seq}/send`, {});
   }
 
-  /** Working documents (spec 7): the project document and request documents. */
-  docs() {
-    return this.get<{ documents: DocView[]; required: boolean }>("/docs");
+  /** Working documents (spec 7): the project document and request documents. Without their texts unless asked. */
+  docs(o?: { content?: boolean }) {
+    return this.get<{ documents: DocView[]; required: boolean }>(o?.content ? "/docs?content=1" : "/docs");
+  }
+
+  /** One working document with its texts: what TealPrint keeps (content) and the file now (text). */
+  doc(id: string) {
+    return this.get<DocView>(`/docs/${encodeURIComponent(id)}`);
   }
 
   /** Starts the project document: TealPrint reads the project and asks. */
@@ -1668,8 +2082,23 @@ export class CoreClient {
     return this.post(`/changesets/${id}/reject`);
   }
 
+  /** Accepts a construction. A clash with the project comes back as a question. */
   confirm(id: string) {
     return this.post(`/changesets/${id}/confirm`);
+  }
+
+  /** Reads a finished construction independently. What the rules ask about comes back first. */
+  review(id: string, allow?: "once" | "skip") {
+    return this.post<{ started?: boolean; ask?: ReviewAsk[] }>(`/changesets/${id}/review`, allow ? { allow } : {});
+  }
+
+  stopReview(id: string) {
+    return this.post<{ stopped: boolean }>(`/changesets/${id}/review/stop`);
+  }
+
+  /** Changes what a proposal stands on. */
+  setBase(id: string, base: { kind: string; on?: string }) {
+    return this.post(`/changesets/${id}/base`, base);
   }
 
   /** Exports a confirmed construction to Git as one commit. */

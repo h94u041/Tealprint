@@ -44,6 +44,9 @@ TealPrint 是 **Self-Hosting AI Engineering Harness**：讓 AI 在有結構、�
 
 1. **加入專案**：選資料夾。TealPrint 檢查是否為 Git repo（施工的快照與撤回都靠 Git，可以一鍵 `git init` 並建立第一次 commit）、偵測測試指令。
 2. **工作文檔**：TealPrint 讀專案（檔案清單、README、積木圖）提出 3～6 個問題；回答完，它寫出 `.tealprint/tealprint.md`。**沒有這份文檔就不能施工**（核心強制）。
+   - 打開一個沒有主文檔的專案時，TealPrint 先在主文檔的位置寫一份只有專案名稱標題的文檔（狀態 `new`），讓 tig 的文檔鏈從一開始就有起點。
+   - 這份標題不算版本，也不算你寫的：「開始問答」照樣出現，問答後寫成第一版。你在問答前自己寫進去的字，才是你的第一版。
+   - 寫好過、後來被刪掉的主文檔不會再被寫回來。這件事在 TealPrint 做，不在 tig 的 `Init`：tig 不寫文檔。
 3. **積木圖**：AI 掃描程式碼提出積木圖（功能區 → 功能），你批准後建立。之後的漂移偵測會找出沒有歸屬的檔案並自動歸到預設積木。
 4. **需求**：在「施工」送出需求（可以附圖、可以鎖定在某個積木）。規劃 AI 對照積木圖寫出提案（ChangeSet）；有歧義就提問題。
 5. **批准**：依左上「提問程度」：預設重大才問，不重大的提案自己開始施工（寫明在提案上，可以停止或撤回）；碰到 Focus（你最近一直關注的積木）提高一級。你的回答會調整等級。施工前若發現在 TealPrint 以外的修改，每個積木問一題。
@@ -111,7 +114,7 @@ TealPrint 是 **Self-Hosting AI Engineering Harness**：讓 AI 在有結構、�
 ### 5.9 AI 模型與檢索
 - **檢索**（`internal/search`、`capabilities/search/fts`）：SQLite FTS5（trigram，兩個字的詞用子字串），索引積木、名詞、記憶、施工標記、工作文檔與程式碼，依版本增量更新；規劃帶入和需求相關的內容，積木對話帶入相關的名詞、記憶、標記、文件與程式碼；名詞的別名一起展開。命令選單輸入 `%` 全文檢索。
 - LLM Gateway（`internal/llm`）：一個介面接任何服務；依任務路由（plan、build…）；預設清單可以直接貼 API key（key 用 Windows DPAPI 加密，不寫進紀錄、不回傳給客戶端）。Anthropic：串流、工具、圖片、prompt caching（系統提示與自動快取）。OpenAI 相容：工具、圖片、`api.openai.com` 用 `max_completion_tokens`。失敗會分類（沒額度、key 錯誤…）。
-- **Claude 訂閱經由 Claude Code 代勞**（`capabilities/llm/claudecode`）：key 欄位貼訂閱 token（`claude setup-token`，`sk-ant-oat…`）或選「用本機 Claude Code 的登入」就平替，所有工作改由 `claude -p` 完成，不指定模型。Claude Code 的內建工具關閉，呼叫端的工具經 MCP 交回 TealPrint 照原本的規則執行（和施工者一樣受管）。花費標成訂閱。
+- **Claude 訂閱經由 Claude Code 代勞**（`capabilities/llm/claudecode`）：key 欄位貼訂閱 token（`claude setup-token`，`sk-ant-oat…`）或選「用本機 Claude Code 的登入」就平替，所有工作改由 `claude -p` 完成。模型照你選的：模型選單給這項工作選了模型（路由、施工中調的模型、或這個服務設定的模型），就用 `--model` 交給 Claude Code，問答、規劃、對話、內建施工者和 Claude Code 施工者都一樣；沒有選才用 Claude Code 自己設定裡的預設，TealPrint 不替你挑（2026-11-22：以前閘道把選的模型丟掉，實際一直跑 Claude Code 自己的預設）。Claude Code 的內建工具關閉，呼叫端的工具經 MCP 交回 TealPrint 照原本的規則執行（和施工者一樣受管）。花費標成訂閱。
 - **AI 對話紀錄**（`internal/convo`）：每個積木一個 Claude Code 對話、專案一個；接續時帶入積木新的施工標記與已確認的施工，專案對話帶入積木對話的摘要；每一輪是 `AIConversation` 事件，在積木編輯器與施工流程看得到，也能在 Claude Code 的 `/resume` 接續。
 
 ### 5.9.1 常駐與結束
@@ -127,6 +130,44 @@ TealPrint 是 **Self-Hosting AI Engineering Harness**：讓 AI 在有結構、�
 - **暫定清單**（底部面板）：所有暫定的積木、Contract、名詞與線，逐項確認、修改（打開它所在的地方）或回滾（新的移除，改過的回到上次確認的內容）。確認節點時一起確認它和已確定節點之間的線。
 - 積木編輯器：概覽、讓 AI 施作（鎖定在這個積木）、虛線積木的「施工」、內部功能、依賴、參數頁、像 git graph 的變動歷史、施工標記、危險區域（移除積木）。
 - 工作文檔分頁：閱讀、修改、所有版本。
+
+### 5.12 按鍵與服務
+- 規劃者不能執行任何東西，施工者的指令有時間上限，所以「開服務給我測試」不經過 AI：AI 在回覆裡留文字按鍵，使用者按了，由 TealPrint 程式自己執行與管理（`internal/verify`、`internal/flowapi/actions.go`）。
+- **按鍵**：Markdown 裡語言為 `tealprint` 的圍欄區塊，欄位有 `kind`（service／command／app／open／steps）、`title`、`command`、`open`、`dir`、`where`、`step`。別的工具看到的是可讀的文字。按鍵一律顯示完整指令，沒按不會執行，還沒寫完的圍欄只是文字；執行的就是畫面上顯示的。
+- **留存**：按過才留到 `.tealprint/actions.md`（側欄的「按鍵」），可以再按，也可以直接改；它不是設計，tig 不標記，手改不會問要不要施工。AI 提到但沒被按的，只留在那次對話。
+- **權限**：每次按都過手的規則：拒絕的不執行並記錄、要問的就地問、允許的才執行；換了埠的指令重新判定。施工者與 AI 的 token 不能按。
+- **管理**：啟動、狀態、輸出、停止、重新啟動。核心結束時一起停止（正常關閉與桌面程式被強制結束都一樣；常駐模式關視窗不算結束，核心與服務都還在）；當掉不自己重新啟動，顯示失敗與最後一行，可以變成修正需求。入口：驗證頁（5.13）、命令選單的「開啟驗證」、面板搜尋、狀態列的「執行中 N」，需求框打到已留存的按鍵時也會直接出現。所有按鍵按下去都跳到驗證頁；「在瀏覽器打開」一律保留成連結。
+- **埠被占用**：先問，並顯示是誰占用（名稱、PID）：換掉（按了才停，TealPrint 自己與系統程式不能換，目前只有 Windows）、另外指定、之後不需詢問直接找空的埠（每個專案一個設定，可在驗證頁取消）。另一個埠靠改寫指令裡的埠號並加環境變數 `PORT`；指令裡沒寫埠號時明講。施工驗證的服務走同一條路。
+
+### 5.13 驗證頁：看專案的成果
+- 不管專案做的是什麼、是誰提出的，要看成果都在這一頁。「服務與按鍵」頁已併入：啟動、停止、輸出、留下的按鍵、埠的設定都在這裡。
+- **一個接口**：頁面只認得結果長什麼樣子。`workbench/verifyview.ts` 的 `viewsOf`（純函式）算出某一項現在有哪些檢視：網頁 `web`、檔案 `file`（Markdown、文字、圖片、PDF、HTML）、輸出 `output`、視窗 `window`、主控台 `console`；`workbench/Results.tsx` 負責畫。要支援新的結果只加一種檢視，其他地方不改。
+- **四種來源**：`GET verifications` 回傳的階段帶 `source`：`changeSet`（施工留下的）、`request`（回覆裡的按鍵，以及在這裡提出、還沒有東西可按的）、`kept`（`actions.md` 留下的）、`live`（其他正在跑的）。順序是正在跑的、留下的，再來是施工與需求由新到舊。按鍵的 ID 由內容算出，所以文檔、回覆、這一頁是同一次執行。
+- **提出驗證**：頁面上有提出驗證的框，也可以在需求框直接講；不寫內容就由 AI 找出怎麼驗證。回覆後自動跳到這一頁並定位到那幾項，指令還是要按過才執行。這裡提出的需求帶 `verify`，頁面會說它的下落：AI 正在找（可看進度、取消）、失敗（可再試一次）、只有回覆沒有按鍵、AI 要先問你（回答問題）、AI 認為要先施工（到施工看）。
+- **積木**：每個積木（含積木圖上的標籤）都有「驗證」連結，打開只列這個積木的，可以取消篩選看全部；在篩選中提出的需求鎖定這個積木。跳到篩選範圍內的東西時篩選留著，其他情況解除。
+- **檢視的規則**：網頁等位址有回應才嵌入，太早載入會停在錯誤頁，重新啟動時重新載入。指令跑完列出它新產生的檔案（略過隱藏資料夾與 `node_modules`、`vendor` 等）。桌面程式的畫面不放進頁面，只給文字連結：沒在跑是「開啟」，在跑是「切到它的視窗」（目前只有 Windows）。輸出逐行解碼，不是 UTF-8 的行照主控台字碼頁轉換（繁中 Windows 的指令輸出是 Big5）。
+- **安全**：網頁只有按過才載入。嵌入的網頁放在 `sandbox` 裡，不能把 TealPrint 導走；TealPrint 自己的來源不嵌；對方以 `X-Frame-Options` 或 CSP 拒絕嵌入時明講並給「在瀏覽器打開」。專案的 HTML 檔只給 `allow-scripts`，讀不到 TealPrint 的 token。`results/file` 只有使用者的 token 能用，不出專案資料夾，檔案型別由檔名決定。
+
+### 5.14 排錯
+- **通用一套**：會失敗的地方（按鍵與驗證、需求呼叫 AI、施工、tig、呼叫 AI 的設定）都用同一個「排錯」按鍵與同一種報告（`internal/diagnose`）。報告逐項說查了什麼、看到什麼、原因、可以怎麼修；最糟的排最前面，可以「複製報告」。新的地方只加檢查，報告、畫面、修法的按法都不變。
+- **時機**：「排錯」一直按得到，按了才查，不會自己跑；一開始不亮，有東西可查時才亮（按過按鍵、判定過結果、需求呼叫 AI 失敗、施工失敗或驗證沒過、tig 有問題、AI 測試失敗）。亮不亮由 `workbench/troubleview.ts` 的 `troubleLit`（純函式）決定。命令選單有「排錯：呼叫 AI」「排錯：tig」「排錯：按鍵與驗證」。
+- **按了才改**：查的時候不改任何東西。每個修法先寫出按下去會改什麼；核心只套用它剛給過的報告裡的修法（30 分鐘內，`TroubleFixed` 記下來）。改寫按鍵寫回 `actions.md` 原來的位置（沒留存的就留存），停掉舊的，再照平常的路按新的一次（手的規則、埠照常問）；被取代的舊按鍵直接從驗證頁移除（文檔裡換掉；施工驗證標 `replacedBy`，回覆裡的按鍵記進需求的 `replaced`）；停止占用埠的程式先確認還是同一個 PID 與名稱；登入、到某處看、再送一次、複製安裝指令在畫面上做；原因不確定的只給「交給 AI 修」：把報告當成需求送出，AI 看過程式提出怎麼改，核准才改。
+- **按鍵查什麼**：執行的情形（多快結束、結束碼）、AI 對失敗輸出的判讀、指令在這個 shell 的寫法（Windows 的 cmd 不認「名稱=值 指令」、`export`、`$名稱`、單引號、`./` 開頭，`set 名稱=值 &&` 會把空白算進值；看得出正確寫法時給改寫）、找不到的程式、輸出裡的錯誤（找不到程式、埠被占用、編譯錯誤、缺套件、npm、當掉、權限、路徑；記錄的時間不算埠）、程式實際在聽的埠和按鍵寫的埠（Windows 讀程式和它啟動的程式在聽的埠；其他系統讀輸出）、位址有沒有回應（拒絕、逾時、404 時再問首頁、5xx、要登入）、是不是別的程式在回應、能不能嵌入。占用埠的是 TealPrint 自己在跑的，修法是停掉那一顆；是別的程式，照「換掉」的規則。
+- **AI 查什麼**：用哪個服務、本機程式（Claude Code、Codex、Gemini CLI）裝了沒與版本、登入了沒（和 API key 無關的話直接講）、訂閱 token 與 API key 存了沒（不顯示）、連不連得到那個主機，以及這個專案最近一次呼叫 AI 的結果。不送東西給 AI，不花錢。Claude Code 的登入失敗回 `not_logged_in`，不再說成 API key 無效。
+- **模型不被接受**（2026-11-22）：Claude Code 說「issue with the selected model (X)」時，需求的報告和 AI 的報告都說出模型 X，並說它從哪裡來：是 Claude Code 自己設定（`~/.claude/settings.json`，或 `CLAUDE_CONFIG_DIR`）裡的模型（模型選單沒有替這項工作選模型），還是模型選單選的、以 `--model` 交給它的。設定檔只讀 `model` 這一欄。
+  - 修法有兩個，都在畫面上做：「複製更新指令」（`npm install -g @anthropic-ai/claude-code@latest`，只複製，不執行），和「到模型選單選模型」（打開狀態列的模型選單並搜尋 Claude Code）。
+  - 「開始施工前」的問答失敗時，下面用同一行錯誤顯示中文、「詳細」和「排錯」。
+- **預防**：規劃者讀不到程式，所以提示裡給「執行環境」（作業系統、按鍵用 `cmd /C` 或 `sh -c`、cmd 的寫法），「專案的啟動線索」先列程式裡說它在哪裡聽的那一段（例如 `getenv("CHATBOSS_ADDR", ":3664")`）與它讀的環境變數名稱。只給那一段運算式，不給整個檔案；`.env`、名稱像祕密的檔案與變數、測試、`node_modules`、`vendor` 不讀。
+
+### 5.15 畫面的更新與回饋（2026-11-20）
+- **依事件更新**：事件種類對應到要更新的資料（`workbench/changes.ts`：blocks、flow、docs、tig、files、buttons、hands、usage、setup、chat、memory），畫面只重抓跟它有關的；節點事件看節點的種類。不認得的事件一律全部更新。`changes.test.ts` 掃 Go 原始碼，有事件種類沒對應就失敗。
+- **打開不載兩次**：事件串流裡、第一次骨架的序號以前的事件只記進輸出，不觸發重抓。同一刻（同一次畫面的 effect）要的同一個 GET 只發一次（`api/client.ts`）。
+- **外部修改**：核心不監看檔案；TealPrint 視窗重新拿到焦點時（最多每 2 秒一次）更新文檔、檔案與 tig。
+- **回應瘦身**：`GET docs` 不帶全文，`?content=1` 才帶；一份文檔用 `GET docs/{id}`。`tig/relations` 不再帶文檔全文。
+- **錯誤說中文**（`workbench/errors.ts`）：已知的錯誤翻成一句中文，原文收在「詳細」，可複製；呼叫 AI 的錯誤旁邊接「排錯」。畫面程式不直接顯示 `String(e)`（`errors.test.ts` 檢查）。
+- **同一顆按鍵**：同標題、同種類的按鍵只列一顆（在跑的那顆，否則最新的），其他收在「之前的寫法（N）」。
+- **長說明收成圖示**（`workbench/Facts.tsx`）：驗證項目只留標題、狀態和動作；要看什麼、位址、指令、互動、原理各是一個圖示，指著看摘要，點了展開。頁首說明收在標題旁的 ⓘ。
+- **動作的回饋**（`workbench/useAction.ts`、`noticestore.ts`、`Notices.tsx`）：按下去馬上變成「處理中」並不能重按；完成時按鈕出現勾號、那一列閃一下；右下角說做了什麼（4 秒，可復原的 8 秒，錯誤留到關掉）。移除按鍵、新增按鍵附「復原」。
 
 ## 6. 架構
 
@@ -177,17 +218,20 @@ TealPrint 是 **Self-Hosting AI Engineering Harness**：讓 AI 在有結構、�
 
 ### 7.1 主要的事件類型
 - domain：節點與邊的建立、更新、確認、移除。
-- action：`ToolActionRecorded`（工具動作與結果）、`BuildProgress`、`BuilderReported`、`HandGate`、`ChangeMarked`（施工標記：blocks、op、path、command、label、detail 物件、preview、external、snapshot）、`ChangeLabeled`、`ChangeReverted`、`UserSaid`、`SessionTuned`、`LLMCalled`、`LLMUsage`（訂閱的標 `billing`）、`AIConversation`（Claude Code 對話的一輪）、`BaselineTaken`（外部修改的基準）、`DocumentWritten`（工作文檔的版本）。
+- action：`ToolActionRecorded`（工具動作與結果）、`BuildProgress`、`BuilderReported`、`HandGate`、`ChangeMarked`（施工標記：blocks、op、path、command、label、detail 物件、preview、external、snapshot）、`ChangeLabeled`、`ChangeReverted`、`UserSaid`、`SessionTuned`、`LLMCalled`、`LLMUsage`（訂閱的標 `billing`）、`AIConversation`（Claude Code 對話的一輪）、`BaselineTaken`（外部修改的基準）、`DocumentWritten`（工作文檔的版本）、`ActionStarted`／`ActionStopped`／`ActionEnded`（按鍵與服務）、`PortReplaced`（換掉占用埠的程式）、`TroubleFixed`（按了排錯報告裡的修法：哪一份報告、哪個修法、它說會改什麼）。
 
 ### 7.2 HTTP API（全部在 `/v1`）
 - 專案：`GET/POST /projects`、`PATCH/DELETE /projects/{pid}`、`GET /projects/{pid}/setup`、`POST /projects/{pid}/git`。
 - 圖：`GET skeleton`、`GET nodes/{id}`、`GET types`、`POST commands`、`GET stream`（SSE）、`GET verify`、`GET drift`、`POST drift/adopt`、`GET export`、`POST import`、`POST clients`。
-- 流程：`POST requests`（`scope` 鎖定積木、`build` = 從積木按施工、`images`）、`GET flow`、`POST changesets/{id}/approve|reject|confirm|undo|replan|stop|messages`、`PUT changesets/{id}/session`、`GET changesets/{id}/usage`、`GET usage`、`POST questions/{id}/answer`、`GET actions`。
+- 流程：`POST requests`（`scope` 鎖定積木、`build` = 從積木按施工、`images`、`verify` = 從驗證頁提出）、`GET flow`、`POST changesets/{id}/approve|reject|confirm|undo|replan|stop|messages`、`PUT changesets/{id}/session`、`GET changesets/{id}/usage`、`GET usage`、`POST questions/{id}/answer`、`GET actions`。
 - 積木：`GET blocks/{id}/marks|history|parameters|removal`、`POST blocks/{id}/parameters|remove|resolve`。
 - 標記：`POST marks/{seq}/blocks|label|revert`、`GET marks/{seq}/revert`。
 - 參數：`PUT/DELETE parameters/{id}`。
 - 記憶與 Policy：`GET/POST memory`、`POST memory/{id}/object`、`GET policy`。
-- 工作文檔：`GET docs`、`POST docs/project/ask`、`POST docs/{id}/write`、`PUT docs/{id}`、`GET docs/{id}/versions`。
+- 工作文檔：`GET docs`（不帶全文，`?content=1` 才帶）、`GET docs/{id}`（全文與磁碟上的檔案）、`POST docs/project/ask`、`POST docs/{id}/write`、`PUT docs/{id}`、`GET docs/{id}/versions`。
+- 按鍵與服務：`GET/POST buttons`、`POST buttons/status|run|remove`、`GET buttons/{id}/run`、`POST buttons/{id}/stop|focus`。
+- 驗證頁：`GET verifications`、`POST verifications/{id}/focus`（切到它的視窗）、`POST frame`（這個位址肯不肯被嵌入）、`GET results/file?path=&verification=`（專案裡的檔案）。
+- 排錯：`POST diagnose`（`kind` 是 button／request／build／tig／ai，`id`；只查不改）、`POST diagnose/fix`（`kind`、`id`、`fix`：剛給過的報告裡的修法，核心只做 edit／stop／holder）；不屬於專案的 `POST /diagnose/ai`。
 - 物件：`GET objects/{hash}`。
 - 設定：`GET /settings/llm`、`PUT /settings/llm/default|preset|routes/{task}|providers/{name}`、`DELETE providers/{name}`、`POST providers/{name}/test`。
 - 版本：`GET /versions`、`POST /versions/build`、`PUT /versions/current`。
@@ -195,7 +239,7 @@ TealPrint 是 **Self-Hosting AI Engineering Harness**：讓 AI 在有結構、�
 
 ### 7.3 檔案與資料夾
 - 使用者資料：`%AppData%/TealPrint`（專案清單、設定、每個專案的事件資料庫與物件）。
-- 專案裡：`.tealprint/tealprint.md`（專案總文檔，以前叫 project.md）、`.tealprint/work/*.md`（需求工作文檔）。
+- 專案裡：`.tealprint/tealprint.md`（專案總文檔，以前叫 project.md）、`.tealprint/work/*.md`（需求工作文檔）、`.tealprint/actions.md`（留下的按鍵）。
 
 ## 8. 限制與決策
 
